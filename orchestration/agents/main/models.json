@@ -1,0 +1,20 @@
+{
+  "providers": {
+    "lmstudio": {
+      "baseUrl": "http://192.168.71.25:1234/v1",
+      "api": "openai-completions",
+      "apiKey": "none",
+      "compat": {
+        "supportsDeveloperRole": false,
+        "supportsReasoningEffort": false
+      },
+      "models": [
+        {
+          "id": "qwen/qwen3.6-35b-a3b",
+          "contextWindow": 24576,
+          "maxTokens": 4096
+        }
+      ]
+    }
+  }
+}

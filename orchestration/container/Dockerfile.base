@@ -1,0 +1,67 @@
+# Base Dockerfile for nanoclaw-pi agents
+# 使用此 Dockerfile 作為所有代理人的基礎 image
+#
+# 每個代理人可以 FROM 此 image 並安裝自己的常駐程式或工具：
+#
+#   FROM nanoclaw-pi-base:latest
+#   # 安裝代理人所需的額外工具
+#   RUN npm install -g my-special-tool
+#   # 或複製代理人專屬常駐程式
+#   COPY daemon.js /app/daemon.js
+#   # 擴充 entrypoint
+#   COPY my-entrypoint.sh /entrypoint.sh
+
+# syntax=docker/dockerfile:1
+FROM node:22-alpine
+
+ENV TZ=Asia/Taipei
+ENV NODE_ENV=production
+ENV PI_SKIP_VERSION_CHECK=1
+ENV PI_TELEMETRY=0
+
+RUN apk add --no-cache \
+    bash \
+    ca-certificates \
+    git \
+    ripgrep \
+    curl \
+    tzdata \
+    procps \
+    && cp /usr/share/zoneinfo/$TZ /etc/localtime \
+    && echo $TZ > /etc/timezone
+
+# 建立所有目錄（root 身份）並設定擁有者
+RUN mkdir -p \
+    /app \
+    /workspace \
+    /sessions \
+    /shared \
+    /agent-config/skills \
+    /agent-config/extensions \
+    && chown -R node:node /app /workspace /sessions /agent-config
+
+# 複製 entrypoint（root 身份）
+COPY entrypoint.sh /entrypoint.sh
+RUN sed -i 's/\r$//' /entrypoint.sh && chmod +x /entrypoint.sh
+
+# 切換至 node 使用者
+WORKDIR /app
+USER node
+
+# 複製 container runner 程式碼
+COPY --chown=node:node runner/package*.json ./
+RUN --mount=type=cache,target=/root/.npm,uid=1000 \
+    npm install --ignore-scripts --include=dev
+
+COPY --chown=node:node runner/src ./src
+COPY --chown=node:node runner/tsconfig.json ./
+
+# 編譯 TypeScript
+RUN ./node_modules/.bin/tsc
+
+# 刪除 devDependencies，減小 image 大小
+RUN npm prune --omit=dev
+
+EXPOSE 9999
+WORKDIR /workspace
+ENTRYPOINT ["/entrypoint.sh"]

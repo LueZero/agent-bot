@@ -1,0 +1,366 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ─────────────────────────────────────────────────────────────
+ * nanoclaw-pi-web — 工業科技 HUD 主題
+ * 深太空工業美學：深邃底色 + 電光藍主調 + 精緻光暈
+ * ───────────────────────────────────────────────────────────── */
+
+/* ─── Light theme（預設） ─── */
+:root {
+  --th-bg:           #f0f4fa;
+  --th-surface:      #ffffff;
+  --th-surface-2:    #f8fafd;
+  --th-subtle:       #eef2f8;
+  --th-hover:        #e3eaf5;
+  --th-border:       #dce4f0;
+  --th-border-2:     #c5d1e8;
+  --th-text:         #0c1526;
+  --th-text-2:       #2d4060;
+  --th-text-3:       #5a7399;
+
+  /* 電光藍主調 */
+  --th-primary:      #1a56db;
+  --th-primary-2:    #1347c8;
+  --th-primary-soft: #eaf1ff;
+  --th-accent:       #2563eb;
+  --th-accent-soft:  #dbeafe;
+  --th-ring:         #93c5fd;
+
+  --th-ok:           #059669;
+  --th-warn:         #d97706;
+  --th-danger:       #dc2626;
+  --th-info:         #0284c7;
+
+  /* 光暈 */
+  --th-glow-primary: rgba(26, 86, 219, 0.18);
+  --th-glow-accent:  rgba(37, 99, 235, 0.12);
+
+  --th-shadow:       0 1px 3px rgba(12, 21, 38, .07), 0 4px 16px -6px rgba(12, 21, 38, .09);
+}
+
+/* ─── Dark theme ─── */
+.dark {
+  --th-bg:           #060d18;          /* 深太空黑 */
+  --th-surface:      #0c1628;          /* 深海軍藍 surface */
+  --th-surface-2:    #101e35;          /* 次層 surface */
+  --th-subtle:       #0c1628;
+  --th-hover:        #172340;          /* hover */
+  --th-border:       #1c2e4a;          /* 藍調邊框 */
+  --th-border-2:     #253d62;          /* 較明顯邊框 */
+  --th-text:         #dce8f8;          /* 帶藍調白 */
+  --th-text-2:       #7da4cc;          /* 次要文字 */
+  --th-text-3:       #3d587a;          /* 輔助文字 */
+
+  /* 電光藍 */
+  --th-primary:      #4c9eff;
+  --th-primary-2:    #70b5ff;
+  --th-primary-soft: #0a1a35;
+  --th-accent:       #a78bfa;          /* 紫藍輔助 */
+  --th-accent-soft:  #100e28;
+  --th-ring:         #4c9eff;
+
+  --th-ok:           #34d399;
+  --th-warn:         #fbbf24;
+  --th-danger:       #f87171;
+  --th-info:         #38bdf8;
+
+  /* 光暈 */
+  --th-glow-primary: rgba(76, 158, 255, 0.3);
+  --th-glow-accent:  rgba(167, 139, 250, 0.25);
+
+  --th-shadow:       0 1px 4px rgba(0, 0, 0, .5), 0 4px 16px -6px rgba(0, 0, 0, .6);
+}
+
+@layer base {
+  html {
+    width: 100%;
+    min-height: 100%;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11", "tnum";
+  }
+  body {
+    margin: 0;
+    width: 100%;
+    min-height: 100%;
+    overflow-x: hidden;
+    color: var(--th-text);
+    background-color: var(--th-bg);
+    font-family: 'Inter', 'Noto Sans TC', system-ui, -apple-system, sans-serif;
+    font-size: clamp(14px, 0.9rem + 0.1vw, 15px);
+    line-height: 1.55;
+    transition: background-color .25s ease, color .25s ease;
+  }
+  #root { min-height: 100%; }
+
+  /* 自訂 Scrollbar */
+  ::-webkit-scrollbar { width: 5px; height: 5px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb {
+    background: var(--th-border-2);
+    border-radius: 999px;
+  }
+  ::-webkit-scrollbar-thumb:hover { background: var(--th-text-3); }
+  * { scrollbar-width: thin; scrollbar-color: var(--th-border-2) transparent; }
+}
+
+/* ─────────────────────────────────────────────────────────────
+ * HUD 角框 & 光暈 utilities
+ * ───────────────────────────────────────────────────────────── */
+@layer utilities {
+  /* HUD 角框：四角點綴 */
+  .hud-frame::before,
+  .hud-frame::after {
+    content: '';
+    position: absolute;
+    width: 10px;
+    height: 10px;
+    border-color: var(--th-primary);
+    border-style: solid;
+    opacity: 0.6;
+    pointer-events: none;
+    z-index: 1;
+  }
+  .hud-frame::before {
+    top: 4px; left: 4px;
+    border-width: 1.5px 0 0 1.5px;
+    border-radius: 3px 0 0 0;
+  }
+  .hud-frame::after {
+    bottom: 4px; right: 4px;
+    border-width: 0 1.5px 1.5px 0;
+    border-radius: 0 0 3px 0;
+  }
+
+  /* 氖光描邊 */
+  .neon-ring {
+    box-shadow: 0 0 0 1px var(--th-primary),
+                0 0 12px -2px var(--th-glow-primary);
+  }
+
+  /* 科技格線背景（Login 用） */
+  .tech-grid {
+    background-image:
+      linear-gradient(rgba(76, 158, 255, 0.04) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(76, 158, 255, 0.04) 1px, transparent 1px);
+    background-size: 32px 32px;
+  }
+  .dark .tech-grid {
+    background-image:
+      linear-gradient(rgba(76, 158, 255, 0.06) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(76, 158, 255, 0.06) 1px, transparent 1px);
+    background-size: 32px 32px;
+  }
+
+  /* 玻璃態 */
+  .glass {
+    background: rgba(255, 255, 255, 0.6);
+    backdrop-filter: blur(16px) saturate(1.5);
+    -webkit-backdrop-filter: blur(16px) saturate(1.5);
+  }
+  .dark .glass {
+    background: rgba(12, 22, 40, 0.75);
+    backdrop-filter: blur(20px) saturate(1.4);
+    -webkit-backdrop-filter: blur(20px) saturate(1.4);
+  }
+
+  /* 主色漸層文字 */
+  .text-gradient {
+    background: linear-gradient(135deg, var(--th-primary), var(--th-accent));
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+  }
+
+  /* 動態上線狀態脈動 */
+  .pulse-online {
+    animation: pulseOnline 2.5s ease-in-out infinite;
+  }
+
+  /* shimmer loading */
+  .shimmer {
+    background: linear-gradient(90deg,
+      var(--th-subtle) 25%,
+      var(--th-hover) 50%,
+      var(--th-subtle) 75%);
+    background-size: 200% 100%;
+    animation: shimmerSlide 1.8s linear infinite;
+  }
+}
+
+@keyframes pulseOnline {
+  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.6); }
+  50%       { opacity: 0.7; box-shadow: 0 0 0 4px rgba(52, 211, 153, 0); }
+}
+@keyframes shimmerSlide {
+  0%   { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+@keyframes fadeSlideIn {
+  from { opacity: 0; transform: translateX(-6px); }
+  to   { opacity: 1; transform: translateX(0); }
+}
+@keyframes scaleIn {
+  from { opacity: 0; transform: scale(0.95); }
+  to   { opacity: 1; transform: scale(1); }
+}
+
+/* ─────────────────────────────────────────────────────────────
+ * Highlight.js dark mode override
+ * light 模式由 github.min.css 提供，dark 模式手動覆蓋
+ * ───────────────────────────────────────────────────────────── */
+.dark .hljs {
+  background: #0d1117;
+  color: #e6edf3;
+}
+.dark .hljs-comment, .dark .hljs-quote { color: #8b949e; font-style: italic; }
+.dark .hljs-keyword, .dark .hljs-selector-tag, .dark .hljs-built_in { color: #ff7b72; }
+.dark .hljs-string, .dark .hljs-doctag, .dark .hljs-attr { color: #a5d6ff; }
+.dark .hljs-number, .dark .hljs-literal, .dark .hljs-variable { color: #79c0ff; }
+.dark .hljs-title, .dark .hljs-section, .dark .hljs-selector-id { color: #d2a8ff; }
+.dark .hljs-type, .dark .hljs-class .hljs-title { color: #ffa657; }
+.dark .hljs-tag, .dark .hljs-name { color: #7ee787; }
+.dark .hljs-attribute { color: #79c0ff; }
+.dark .hljs-meta, .dark .hljs-subst { color: #e6edf3; }
+.dark .hljs-deletion { background: #67060c; color: #ffdcd7; }
+.dark .hljs-addition { background: #04260f; color: #aff5b4; }
+
+/* ─────────────────────────────────────────────────────────────
+ * AI 訊息 Prose 增強：表格、程式碼、引言、分隔線等
+ * ───────────────────────────────────────────────────────────── */
+.ai-message {
+  /* 段落間距 */
+  p + p { margin-top: 0.6em; }
+
+  /* 程式碼區塊美化 */
+  pre {
+    border-radius: 0.5rem;
+    border: 1px solid var(--th-border);
+    font-size: 0.8rem;
+    line-height: 1.6;
+    overflow-x: auto;
+    margin: 0.75em 0;
+  }
+  pre code.hljs {
+    border-radius: 0.5rem;
+    padding: 0.9em 1em;
+  }
+
+  /* 行內程式碼 */
+  :not(pre) > code {
+    background: var(--th-subtle);
+    border: 1px solid var(--th-border);
+    border-radius: 0.3em;
+    padding: 0.1em 0.35em;
+    font-size: 0.82em;
+    color: var(--th-primary);
+    font-weight: 500;
+  }
+  .dark :not(pre) > code {
+    background: #1e293b;
+    color: #a5d6ff;
+  }
+
+  /* 表格美化 */
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.82rem;
+    margin: 0.75em 0;
+  }
+  th {
+    background: var(--th-subtle);
+    font-weight: 600;
+    text-align: left;
+    padding: 0.45em 0.7em;
+    border: 1px solid var(--th-border);
+    color: var(--th-text-2);
+  }
+  td {
+    padding: 0.4em 0.7em;
+    border: 1px solid var(--th-border);
+    vertical-align: top;
+  }
+  tr:nth-child(even) td {
+    background: var(--th-subtle);
+  }
+
+  /* 引言 */
+  blockquote {
+    border-left: 3px solid var(--th-primary);
+    margin: 0.6em 0;
+    padding: 0.3em 0.8em;
+    background: var(--th-primary-soft);
+    border-radius: 0 0.4em 0.4em 0;
+    color: var(--th-text-2);
+    font-style: normal;
+  }
+
+  /* 清單 */
+  ul, ol { padding-left: 1.4em; margin: 0.4em 0; }
+  li { margin: 0.2em 0; }
+  li > p { margin: 0; }
+
+  /* 標題層次 */
+  h1 { font-size: 1.15em; font-weight: 700; margin: 0.8em 0 0.3em; }
+  h2 { font-size: 1.05em; font-weight: 700; margin: 0.7em 0 0.25em; border-bottom: 1px solid var(--th-border); padding-bottom: 0.2em; }
+  h3 { font-size: 0.95em; font-weight: 600; margin: 0.6em 0 0.2em; }
+  h4, h5, h6 { font-size: 0.9em; font-weight: 600; margin: 0.5em 0 0.15em; }
+
+  /* 分隔線 */
+  hr { border: none; border-top: 1px solid var(--th-border); margin: 0.8em 0; }
+
+  /* 粗體 / 斜體 */
+  strong { font-weight: 700; color: var(--th-text); }
+  em { color: var(--th-text-2); }
+}
+
+/* ─────────────────────────────────────────────────────────────
+ * 全域 Form 元素深色模式基底
+ * ───────────────────────────────────────────────────────────── */
+@layer base {
+  input, textarea, select {
+    color-scheme: light;
+  }
+  .dark input,
+  .dark textarea,
+  .dark select {
+    color-scheme: dark;
+  }
+
+  /* Select 一致化 */
+  select option {
+    background-color: var(--th-surface);
+    color: var(--th-text);
+  }
+}
+
+/* ─────────────────────────────────────────────────────────────
+ * hljs — dark 模式微調（配合深太空底色）
+ * ───────────────────────────────────────────────────────────── */
+.dark .hljs {
+  background: #060d18;
+  color: #dce8f8;
+}
+
+/* ─────────────────────────────────────────────────────────────
+ * 全頁面入場動畫（pages 的頂層 div 加 .page-enter 即可）
+ * ───────────────────────────────────────────────────────────── */
+.page-enter {
+  animation: fadeIn 0.2s ease-out;
+}
+
+/* ─────────────────────────────────────────────────────────────
+ * 科技感邊框 — active indicator 微光 & focus ring
+ * ───────────────────────────────────────────────────────────── */
+:focus-visible {
+  outline: 2px solid var(--th-primary);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+button:focus-visible,
+a:focus-visible {
+  outline-color: var(--th-primary);
+}

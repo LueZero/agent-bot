@@ -1,0 +1,180 @@
+# nanoclaw-pi
+
+[![Version](https://img.shields.io/badge/version-0.1.0-blue)](https://github.com/your-org/nanoclaw-pi/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D22-brightgreen)](https://nodejs.org/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![Docker](https://img.shields.io/badge/Docker-required-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
+[![pnpm](https://img.shields.io/badge/npm-required-CB3837?logo=npm&logoColor=white)](https://www.npmjs.com/)
+
+以 [`@earendil-works/pi-coding-agent`](https://github.com/earendil-works/pi) 為核心的多使用者 AI 代理人協作平台。靈感來自 [nanoclaw](https://github.com/nanocoai/nanoclaw) 的容器隔離哲學，將其延伸為企業 / 團隊場景下的 Web 平台：多人同時線上、多個專業代理人容器並行、跨主機 Agent-to-Agent 委派，以及完整的會話管理與即時串流回應。
+
+---
+
+## 功能
+
+- **多使用者隔離** — JWT 鑑權，每位使用者僅能存取自己的對話與工作目錄
+- **多代理人** — 多個 Docker 容器代理人並行，各自獨立，可動態新增
+- **Agent-to-Agent（A2A）協作** — 代理人可將子任務委派給本機或跨主機的其他代理人
+- **子代理人（Subagent）** — 同容器內 spawn 角色進程（規劃師、偵察員）分工執行
+- **跨主機部署** — 透過統一 Orchestrator 代理，使用者感受不到代理人部署位置的差異
+- **即時串流（SSE）** — 思考過程與工具呼叫即時顯示，不需等全部完成
+- **檔案管理** — Session-bound 上傳、跨主機傳遞、工作區產出下載
+- **對話壓縮** — 自動 / 手動壓縮長對話 context，兼容各模型視窗限制
+- **會話洞察** — AI 自動分析多代理人對話，產生結構化洞察並可公開至排行榜
+- **多 LLM Provider** — GitHub Copilot、OpenAI、Anthropic、Gemini、Groq、DeepSeek、xAI，以及 Ollama / vLLM / LM Studio 地端模型
+
+---
+
+## 架構概覽
+
+```
+Web  :5174
+  ├─ /api/*               → Member API  :8000  [會員/JWT]
+  └─ /api/orchestration/* → Orchestrator :9000  [代理人/會話]
+                                  │
+                    ┌─────────────┼─────────────┐
+                    ▼             ▼             ▼
+              Agent Runner  Agent Runner   Agent Runner  ...
+                 :8001         :8002         :800x
+               agent-main    agent-ams      (自訂)
+```
+
+每個 Agent Runner 以 `pi` SDK 運行，Orchestrator 透過 `agents/` 目錄自動掃描並載入所有代理人，無需額外設定。詳見 [orchestration/docs/ARCHITECTURE.md](orchestration/docs/ARCHITECTURE.md)。
+
+---
+
+## 快速開始
+
+### 前置需求
+
+- Node.js 22+
+- Docker + Docker Compose
+- GitHub Copilot 訂閱 _或_ 任一 LLM API Key
+
+### 設定環境變數
+
+```bash
+cp orchestration/.env.example orchestration/.env
+cp api/.env.example api/.env
+```
+
+必填項目：
+
+| 檔案 | 變數 | 說明 |
+|------|------|------|
+| `orchestration/.env` | `JWT_SECRET` | JWT 簽名密鑰（生產必填） |
+| `orchestration/.env` | `A2A_SHARED_SECRET` | A2A 節點共享密鑰（生產必填） |
+| `api/.env` | `MEMBER_JWT_SECRET` | 會員 JWT 簽名密鑰 |
+| `api/.env` | `DB_HOST` / `DB_PASSWORD` | PostgreSQL 連線資訊 |
+
+> **使用 GitHub Copilot**：執行 `npx @earendil-works/pi-ai login github-copilot` 完成裝置驗證即可，不需要 API Key。認證資訊存於 `~/.pi/agent/auth.json`，Docker 容器以 bind-mount 自動讀取。
+
+### 安裝相依套件
+
+```bash
+cd orchestration && npm install
+cd ../api && npm install
+cd ../web && npm install
+```
+
+### 開發模式
+
+分三個終端分別執行：
+
+```bash
+cd orchestration && npm run dev   # Orchestrator :9000
+cd api && npm run dev             # Member API :8000
+cd web && npm run dev             # Web :5174
+```
+
+開啟瀏覽器 `http://localhost:5174`。
+
+### Docker Compose
+
+```bash
+cd orchestration
+
+# 建置共用基礎映像（首次或 Dockerfile 變更後執行）
+npm run build:agent-base
+
+# 啟動所有服務
+docker compose up -d
+
+# 停止
+docker compose down
+```
+
+---
+
+## 新增代理人
+
+1. 建立 `orchestration/agents/<id>/agent.json`（模型、工具、endpoint）
+2. 建立 `orchestration/agents/<id>/AGENTS.md`（系統提示）
+3. 建立 `orchestration/agents/<id>/Dockerfile`（`FROM nanoclaw-pi-base:latest`）
+4. 在 `docker-compose.yml` 複製 `agent-main` 服務區塊，修改 `AGENT_ID` 與 host port
+5. 重啟 Orchestrator — 自動掃描並載入，無需其他設定
+
+```jsonc
+// agent.json 最小範例
+{
+  "id": "my-agent",
+  "name": "我的代理人",
+  "endpoint": "http://localhost:8009",
+  "provider": "github-copilot",
+  "model": "gpt-4o",
+  "contextWindow": 128000,
+  "maxTokens": 4096,
+  "tools": ["read", "write", "bash", "grep", "find", "ls", "delegate_agent"],
+  "a2aEnabled": true
+}
+```
+
+支援的 provider：`github-copilot` / `anthropic` / `openai` / `google` / `groq` / `openrouter` / `deepseek` / `xai` / `ollama` / `vllm` / `lmstudio`
+
+詳見 [orchestration/docs/AGENT.md](orchestration/docs/AGENT.md)。
+
+---
+
+## 安全
+
+系統採縱深防禦架構：**Rate Limiting → Auth Middleware → Prompt Guard → 系統提示邊界**。
+
+生產環境啟動時會自動驗證密鑰均已更換預設值，否則拒絕啟動。詳見 [orchestration/docs/SECURITY.md](orchestration/docs/SECURITY.md)。
+
+---
+
+## 文件
+
+| 文件 | 說明 |
+|------|------|
+| [orchestration/docs/ARCHITECTURE.md](orchestration/docs/ARCHITECTURE.md) | 完整架構、API 路由、環境變數參考 |
+| [orchestration/docs/AGENT.md](orchestration/docs/AGENT.md) | 代理人配置、模型設定、自訂工具與技能 |
+| [orchestration/docs/SECURITY.md](orchestration/docs/SECURITY.md) | 威脅模型、防禦架構、生產部署要求 |
+| [orchestration/docs/SUBAGENT.md](orchestration/docs/SUBAGENT.md) | 子代理人機制與定義格式 |
+| [orchestration/docs/COMPACTION.md](orchestration/docs/COMPACTION.md) | 對話壓縮策略與各模型適配 |
+| [orchestration/docs/LEADERBOARD.md](orchestration/docs/LEADERBOARD.md) | 會話洞察與排行榜功能 |
+| [orchestration/README.md](orchestration/README.md) | Orchestrator 配置細節 |
+| [api/README.md](api/README.md) | Member API 配置細節 |
+| [web/README.md](web/README.md) | 前端配置細節 |
+
+---
+
+## 貢獻
+
+歡迎提交 Issue 與 Pull Request。修改前請先閱讀 [ARCHITECTURE.md](orchestration/docs/ARCHITECTURE.md) 了解系統邊界，安全相關改動請同步更新 [SECURITY.md](orchestration/docs/SECURITY.md)。
+
+```bash
+# 提交前執行型別檢查
+cd orchestration && npm run typecheck
+cd ../api && npm run typecheck
+cd ../web && npm run typecheck
+```
+
+---
+
+## License
+
+MIT © 2026 nanoclaw-pi contributors
+
+See [LICENSE](LICENSE) for full text. This project is inspired by [nanoclaw](https://github.com/nanocoai/nanoclaw) and built on top of the [pi](https://github.com/earendil-works/pi) agent SDK.

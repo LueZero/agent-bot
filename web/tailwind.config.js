@@ -1,0 +1,70 @@
+/** @type {import('tailwindcss').Config} */
+export default {
+  content: ["./index.html", "./src/**/*.{js,ts,jsx,tsx}"],
+  darkMode: "class",
+  theme: {
+    extend: {
+      fontFamily: {
+        sans: ['"Inter"', '"Noto Sans TC"', 'system-ui', 'sans-serif'],
+        mono: ['"JetBrains Mono"', '"Fira Code"', 'ui-monospace', 'Menlo', 'Consolas', 'monospace'],
+      },
+      colors: {
+        'th-bg':         'var(--th-bg)',
+        'th-surface':    'var(--th-surface)',
+        'th-surface-2':  'var(--th-surface-2)',
+        'th-subtle':     'var(--th-subtle)',
+        'th-hover':      'var(--th-hover)',
+        'th-border':     'var(--th-border)',
+        'th-border-2':   'var(--th-border-2)',
+        'th-text':       'var(--th-text)',
+        'th-text-2':     'var(--th-text-2)',
+        'th-text-3':     'var(--th-text-3)',
+        'th-primary':      'var(--th-primary)',
+        'th-primary-2':    'var(--th-primary-2)',
+        'th-primary-soft': 'var(--th-primary-soft)',
+        'th-accent':       'var(--th-accent)',
+        'th-accent-soft':  'var(--th-accent-soft)',
+      },
+      spacing: {
+        '13': '3.25rem',
+      },
+      boxShadow: {
+        'card':        '0 1px 3px 0 rgb(0 0 0/.06), 0 1px 2px -1px rgb(0 0 0/.04)',
+        'card-md':     '0 4px 14px -3px rgb(0 0 0/.10), 0 2px 6px -2px rgb(0 0 0/.06)',
+        'card-hover':  '0 10px 30px -8px rgb(0 0 0/.18), 0 4px 12px -4px rgb(0 0 0/.08)',
+        'nav':         '2px 0 12px -2px rgb(0 0 0/.12)',
+        'nav-dark':    '2px 0 24px -4px rgb(0 0 0/.5)',
+        'glow-blue':   '0 0 20px -4px rgba(76,158,255,.35)',
+        'glow-sm':     '0 0 8px -2px rgba(76,158,255,.25)',
+        'glow-green':  '0 0 16px -4px rgba(52,211,153,.4)',
+        'inner-glow':  'inset 0 1px 0 0 rgba(255,255,255,.06)',
+        'elevation-1': '0 2px 8px -2px rgb(0 0 0/.15), 0 0 0 1px var(--th-border)',
+      },
+      animation: {
+        'fade-in':       'fadeIn .18s ease-out',
+        'slide-up':      'slideUp .22s ease-out',
+        'slide-in-left': 'fadeSlideIn .25s ease-out',
+        'scale-in':      'scaleIn .18s ease-out',
+        'pulse-online':  'pulseOnline 2.5s ease-in-out infinite',
+        'shimmer':       'shimmerSlide 1.8s linear infinite',
+      },
+      keyframes: {
+        fadeIn:        { from: { opacity: '0', transform: 'translateY(4px)' },  to: { opacity: '1', transform: 'none' } },
+        slideUp:       { from: { opacity: '0', transform: 'translateY(8px)' },  to: { opacity: '1', transform: 'none' } },
+        fadeSlideIn:   { from: { opacity: '0', transform: 'translateX(-6px)' }, to: { opacity: '1', transform: 'none' } },
+        scaleIn:       { from: { opacity: '0', transform: 'scale(0.95)' },      to: { opacity: '1', transform: 'scale(1)' } },
+        pulseOnline:   { '0%,100%': { opacity: '1', boxShadow: '0 0 0 0 rgba(52,211,153,.6)' }, '50%': { opacity: '0.7', boxShadow: '0 0 0 4px rgba(52,211,153,0)' } },
+        shimmerSlide:  { '0%': { backgroundPosition: '200% 0' }, '100%': { backgroundPosition: '-200% 0' } },
+      },
+      borderRadius: {
+        '2xl': '1rem',
+        '3xl': '1.25rem',
+        '4xl': '1.5rem',
+      },
+      backdropBlur: {
+        xs: '4px',
+      },
+    },
+  },
+  plugins: [],
+}

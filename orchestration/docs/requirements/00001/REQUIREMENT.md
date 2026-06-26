@@ -1,0 +1,147 @@
+# 需求審查報告
+
+> 審查日期：2026-06-12（更新：2026-06-12）
+
+---
+
+## 需求 1：本機每個代理人直接訪問
+
+> 前台點擊預設代理人訪問，SESSION 是獨立創建並依據使用者
+
+### 設計
+
+- `POST /api/sessions { agentId }` → SessionStore 生成 `sessionId`（nanoid 16碼），帶 `userId` 隔離
+- `agentEndpoint` 存入 SessionRecord，後續訊息全部代理到此 runner
+- 每個使用者的上傳路徑 `/data/workspace/uploads/<userId>/`，Runner workspace `/workspace/<userId>/`
+
+### 狀態：✅ 符合
+
+---
+
+## 需求 2：委派代理人（本機/跨主機）
+
+> 前台點擊預設呼叫委派專業程式代理人，SESSION 依據當前選取代理人創建傳遞給委派代理人去創建，並且每次訪問都會帶這組
+
+### 設計
+
+- Agent 呼叫 `delegate_agent` 工具 → `POST /a2a/call { fromSessionId, toAgentId, prompt, shareFileIds? }`
+- `A2ARouter._callLocal` 用 `fromSessionId` 在目標 runner 建立/接續 session
+  - 目標 runner 若已有此 ID → 回傳 `existing`，直接續上歷史記錄
+  - 委派完成後 A2ARouter 在 SessionStore 建立委派代理人獨立 SessionRecord，刪除時以 sessionId 找全部記錄一併清理
+- **跨主機委派**：agent.json 有 `endpoint`（遠端 runner URL）時，`A2ARouter` 會走 `_callLocal` 直打遠端 runner（不繞回遠端 Orchestrator），ODT runner 能 auto-restore session
+
+### 委派後的 SESSION 顯示與路由
+
+A2ARouter 委派完成後，目標 agentId 在 SessionStore 建立**獨立 SessionRecord**（同一個 sessionId，不同的 agentId）。
+
+- **前台切換到該代理人**：`GET /api/sessions?agentId=coder` 直接找到 `agentId: "coder"` 的 SessionRecord，無需 participants 機制
+- **後續訊息路由**：`POST /api/messages/send { sessionId, message, agentId: "coder" }` → orchestrator 用 `getByAgent(sessionId, "coder")` 找到 coder 的記錄，取得其 `agentEndpoint` 路由到正確 runner
+
+### delegate_agent 可用代理人動態查詢
+
+Runner 啟動時向 orchestrator 的 `/a2a/agents` 查詢可委派代理人列表，動態組建工具 description。AI 看到的是實際已註冊的代理人，不會猜測或呼叫不存在的 agent。
+
+### 狀態：✅ 符合（已更新實作）
+
+---
+
+## 需求 3：直接訪問跨主機代理人
+
+> 前台點擊 ODT 代理人直接訪問，SESSION 要在遠端協調者處理，但本機要能管控到去刪除或新增
+
+### 設計
+
+- `POST /api/sessions { agentId: "odt" }` → Pi 先生成 `sessionId`，帶給 ODT `POST /api/sessions { agentId, sessionId }`
+- Pi SessionRecord：`{ remoteOrchestrator: "http://odt:9001" }`（無 agentEndpoint）
+- ODT SessionRecord：`{ agentEndpoint: "http://localhost:8011" }`（用傳入的 sessionId 建立）
+- 訊息/workspace/歷史都由 Pi proxy 到 ODT → ODT proxy 到 odt-runner
+
+### 「各管各的」說明
+
+Pi 和 ODT 各有一筆 sessions.json 記錄，這是**路由必要的**（不是設計缺陷）：
+- Pi 需要知道「session 1234 → 轉到 ODT」
+- ODT 需要知道「session 1234 → 打 odt-runner:8011」
+
+兩端**不會不同步**：刪除時 Pi 通知 ODT，ODT 清自己的記錄及 JSONL；兩端用同一個 sessionId。
+
+### 狀態：✅ 符合
+
+---
+
+## 需求 4：檔案上傳與委派附件
+
+### 需求 4.1：委派時的附件
+
+> 委派對象本機就直接讓目標代理人可讀取檔案、若是跨主機必須把檔案拋過去對方那邊
+
+**本機委派（/shared 共用 mount）**：
+Pi 和本機 runner 挂載同一個 `/shared` 目錄，不需物理複製。直接計算 `containerPath = /shared/<storagePath>`，帶進 runner prompt 中。
+
+**跨主機委派（ODT runner 在遠端）**：
+讀取本機 FileService 檔案 → `POST ODT/api/files/upload` 上傳到遠端 → 取得遠端 `fileId` 和 `storagePath` → 計算遠端 `containerPath` 帶進 runner prompt。
+
+#### 狀態：✅ 符合
+
+#### 設計
+
+- Agent 呼叫 `delegate_agent { prompt }` — **`shareFileIds` 由 delegate tool 自動注入，AI 不需手動指定**
+- `tools/delegate.ts`：`getSessionAttachments(fromSessionId)` 取得當次 prompt 所有附件 fileId，自動合併後帶入 POST `/a2a/call`
+- `a2a.ts` 處理 `shareFileIds`（userId 從 `X-Forwarded-User` header，沒有時 fallback 到 `sessionStore.get(fromSessionId)?.userId`）：
+  - **本機目標**：Pi 的 `/shared` 與 runner 的 `/shared` 是同一個 mount，直接計算 `containerPath = /shared/<storagePath>`
+  - **跨主機目標**：讀取檔案內容，上傳到遠端 `POST /api/files/upload`，取得遠端 `fileId` 和 `storagePath`，計算 `containerPath = /shared/<remoteStoragePath>`
+- 兩種情況都填入 `resolvedAttachments`，A2ARouter 帶進 runner 的 `/prompt` 或 `/prompt/stream` 請求
+- Runner 呼叫 `appendAttachmentHint()` 在訊息末段附加 `[附件] 路徑：... 使用 read_shared_file 讀取` 提示；`setSessionAttachments` 同步存附件供 delegate tool 使用
+
+#### 狀態：✅ 符合（2026-06-12 更新實作）
+
+---
+
+### 需求 4.2：直接訪問跨主機代理人時上傳
+
+> 直接訪問跨主機代理人：就直接上拋到遠端主機那邊協調者去對應
+
+#### 設計
+
+- `POST /api/sessions/:id/files (multipart)` → Pi 查 SessionRecord
+  - 若有 `remoteOrchestrator`：proxy 上傳到遠端 `/api/files/upload`，登記 `fileRegistry[fileId] = { location: 'remote', remoteFileId, originalName, mimeType, sizeBytes }`（快取 metadata）
+  - 若無（本機）：存到 Pi FileService，登記 `{ location: 'local', originalName, mimeType, sizeBytes }`
+- 發訊息時（`/api/messages/send`）查 `fileRegistry`：若是 remote 則用 `remoteFileId` 打 ODT，ODT 本地有此檔案能讀取
+- **前台檔案面板**：`GET /api/sessions/:id/files?agentId=` 依 session 屯回對應檔案（跨主機自動 proxy 到遠端），前台切換 session 時檔案面板會自動更新
+- 前台**必須使用** `POST /api/sessions/:id/files?agentId=` 而不是 `POST /api/files/upload`，才能觸發跨主機路由
+- 所有 files 端點（POST/GET 列表/GET 下載/DELETE）均支援 `?agentId=`，使用 `sessionStore.getByAgent()` 精確定位正確的跨主機 SessionRecord（B14 修復）
+
+#### 狀態：✅ 符合（已更新實作，2026-06-12 補 ?agentId= 路由）
+
+---
+
+## 需求 5：SESSION 管理精確
+
+> 跨主機我覺得本機應該不需要各自管各自的
+
+### 設計
+
+兩端 sessions.json 各記一筆是**路由必要結構**（見需求 3 說明），但以下機制確保「精確管理」：
+
+| 操作 | 行為 |
+|------|------|
+| 建立 session | Pi 生成唯一 sessionId，帶給所有參與方使用（統一 ID，不會有衝突） |
+| 刪除 session | Pi 通知所有同 sessionId 的 SessionRecord 各自對應的 runner/remoteOrchestrator 刪除；`sessionStore.delete(id)` 清除全部記錄 |
+| Runner 重啟 | auto-restore：JSONL 還在就恢復，session 歷史不丟失 |
+| 跨主機孤兒 | 無法孤兒：建立時 Pi 先建，若遠端失敗則 rollback Pi 記錄 |
+| 本機孤兒 | 無法孤兒：本機 runner 失敗（回應錯誤或無法連線）均會 rollback Pi session 記錄 |
+
+#### 狀態：✅ 符合
+
+---
+
+## 需求 6：工作區依代理人路由
+
+> 委派後前台切換到 coder 代理人，「檔案輸出區」面板應顯示 coder 的工作區，而非 default
+
+### 設計
+
+- `GET /api/sessions/:id/workspace?agentId=coder` → `sessionStore.getByAgent(id, "coder")` 找到 coder 的 `agentEndpoint` → 代理到 coder runner 的 `/workspace`
+- Runner workspace endpoint 不再依賴 session 在記憶體（runner 重啟後也能列出檔案）
+- 前台呼叫時帶入 `activeSession.agentId`（`SessionListItem.agentId` 已有此欄位）
+
+### 狀態：✅ 符合（2026-06-12 實作）

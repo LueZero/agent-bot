@@ -1,0 +1,94 @@
+# nanoclaw-pi Docker Compose
+#
+# 新架構：每個 agent 是獨立的 HTTP 服務，orchestrator 是純路由器
+#
+# 本機開發（不用 Docker）：
+#   npm run dev:all     ← 同時啟動 orchestrator + 所有 agent runner
+#
+# Docker 生產模式：
+#   docker compose up -d    ← 啟動全部（orchestrator + agents）
+
+networks:
+  pi-net:
+    driver: bridge
+
+services:
+  # ── Base Image（只 build，不 run）────────────────────────────────────────
+  agent-base:
+    build:
+      context: ./container
+      dockerfile: Dockerfile.base
+    image: nanoclaw-pi-base:latest
+    profiles: ["build"]   # docker compose --profile build build agent-base
+
+  # ── Main Agent Runner（port 8001）──────────────────────────────────────
+  agent-main:
+    image: nanoclaw-pi-base:latest
+    container_name: nanoclaw-agent-main
+    restart: unless-stopped
+    ports:
+      - "8001:9999"
+    environment:
+      - TZ=Asia/Taipei
+      - PORT=9999
+      - AGENT_ID=main
+      - AGENT_DIR=/agent-config
+      - SESSIONS_DIR=/sessions
+      - WORKSPACE_DIR=/workspace
+      # 模型 / Provider 設定移至 agents/main/agent.json，不依賴 env
+      # A2A 委派：Docker 部署時用內部網路名稱；本機 host 用 host.docker.internal
+      - ORCHESTRATOR_URL=${ORCHESTRATOR_URL:-http://nanoclaw-pi-orchestrator:9999}
+      - A2A_SHARED_SECRET=${A2A_SHARED_SECRET:-}
+      - RUNNER_LOGS_DIR=/logs/agents/main
+      - RUNNER_PROMPT_TIMEOUT_MS=${RUNNER_PROMPT_TIMEOUT_MS:-300000}
+    volumes:
+      - ./agents/main:/agent-config:ro
+      # 工作區（含每個 session 子目錄）→ data/workspace/agents/main/
+      - ./data/workspace/agents/main:/workspace
+      # Session JSONL 記錄 → data/sessions/agents/main/
+      - ./data/sessions/agents/main:/sessions
+      # 讀取上傳檔案（唯讀）→ data/workspace/uploads/
+      - ./data/workspace/uploads:/shared:ro
+      # Agent 事件日誌 → logs/agents/（與 orchestrator logs/ 同層）
+      - ./logs/agents:/logs/agents
+      # GitHub Copilot OAuth 認證（掛載整個目錄，讓 lockfile 可建立 .lock）
+      - ${USERPROFILE}/.pi/agent:/home/node/.pi/agent
+    networks:
+      - pi-net
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9999/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # ── Orchestrator（生產用）───────────────────────────────────────────────
+  orchestrator:
+    build:
+      context: .
+      dockerfile: Dockerfile.orchestrator
+    container_name: nanoclaw-pi-orchestrator
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8000}:9999"
+    environment:
+      - NODE_ENV=production
+      - PORT=9999
+      - JWT_SECRET=${JWT_SECRET:?JWT_SECRET is required}
+      - A2A_SHARED_SECRET=${A2A_SHARED_SECRET:?A2A_SHARED_SECRET is required}
+      - API_KEY=${API_KEY:-}
+      - ORCHESTRATOR_BASE_URL=${ORCHESTRATOR_BASE_URL:-http://localhost:9000}
+    volumes:
+      # Session metadata (sessions.json) → data/sessions/（與本機 dev 共用，前台統一查詢）
+      - ./data/sessions:/app/data/sessions
+      # 上傳檔案 → data/workspace/uploads/ （與 agent 容器的 /shared 共享）
+      - ./data/workspace/uploads:/app/data/uploads
+      - ./agents:/app/agents:ro
+    networks:
+      - pi-net
+    depends_on:
+      - agent-main
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9999/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3

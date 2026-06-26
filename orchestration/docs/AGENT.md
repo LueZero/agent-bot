@@ -1,0 +1,684 @@
+# 代理人
+
+本文說明如何在 `agents/<id>/` 目錄下完整配置一個 pi 代理人，涵蓋模型設定、系統提示、技能、自訂工具與容器擴充。
+
+---
+
+## 新增代理人（快速流程）
+
+1. 建立 `agents/<id>/`，加入 `agent.json`（`endpoint` 填實際 Agent Runner URL）
+2. 建立 `agents/<id>/AGENTS.md`（系統提示）
+3. 建立 `agents/<id>/Dockerfile`（`FROM nanoclaw-pi-base:latest` + 自訂擴充）
+4. `docker-compose.yml` 新增服務（複製 `agent-main` 區塊，修改 `AGENT_ID` 與 host port）
+5. 重啟 Orchestrator（自動掃描新代理人，無需其他設定）
+
+---
+
+## 目錄結構
+
+```
+agents/<id>/
+├── agent.json           # 必填：模型、工具、基本設定
+├── AGENTS.md            # 必填：系統提示（附加到 pi 預設 system prompt 之後）
+├── Dockerfile           # 必填：容器映像（繼承 nanoclaw-pi-base）
+├── agents/              # 選填：子代理人定義（pi-subagents 自動探索）
+│   └── <name>.md        # 子代理人定義：frontmatter + 系統提示
+├── prompts/             # 選填：提示詞模板（/指令 快速展開）
+│   └── <name>.md        # 檔名即指令名，支援 YAML frontmatter
+├── skills/              # 技能目錄（按需載入的能力包）
+│   └── <skill-name>/
+│       ├── SKILL.md     # 必填：YAML frontmatter + 技能說明
+│       └── scripts/     # 選填：輔助腳本
+└── tools/               # 自訂工具目錄（Runner 啟動時自動載入）
+    └── <tool>.js        # ESM 格式，export default ToolDefinition | ToolDefinition[]
+```
+
+---
+
+## 模型配置指南
+
+所有模型設定都在 `agent.json`，**不需要任何環境變數**。換模型只需修改 `agent.json`，重啟容器即生效。
+
+### 雲端 vs 地端：兩條路徑
+
+```
+agent.json 有 "baseUrl"？
+  是 → 地端模型路徑：
+       Runner 直接構造 Model 物件
+       provider 欄位是識別字串（vllm / ollama / lmstudio...），不需在 SDK 登錄
+       apiKey: "none" → 自動補 placeholder，不報錯
+  否 → 雲端模型路徑：
+       Runner 呼叫 SDK getModel(provider, model)
+       provider / model 需在 SDK 支援清單內
+       apiKey 依序：agent.json > env var > SDK 內建 OAuth
+```
+
+### 雲端 Provider 一覽
+
+| `provider` 值 | 服務商 | 認證方式 |
+|---|---|---|
+| `github-copilot` | GitHub Copilot | OAuth（登入後存 `~/.pi/agent/auth.json`）|
+| `anthropic` | Anthropic | API Key |
+| `openai` | OpenAI | API Key |
+| `google` | Google Gemini | API Key |
+| `groq` | Groq | API Key |
+| `openrouter` | OpenRouter | API Key（可路由多種模型）|
+| `deepseek` | DeepSeek | API Key |
+| `xai` | xAI Grok | API Key |
+| `mistral` | Mistral | API Key |
+
+### 地端 Provider（需設 baseUrl）
+
+| `provider` 值 | 軟體 | 預設 baseUrl |
+|---|---|---|
+| `vllm` | vLLM | `http://<host>:8000/v1` |
+| `ollama` | Ollama | `http://host.docker.internal:11434/v1` |
+| `lmstudio` | LM Studio | `http://host.docker.internal:1234/v1` |
+
+> `provider` 值是**自由字串**，只用於識別，不需在 SDK 登錄。
+
+### apiKey 寫法
+
+| 情境 | `apiKey` 值 | 效果 |
+|---|---|---|
+| GitHub Copilot OAuth | 不填 | 從 `~/.pi/agent/auth.json` 讀取 OAuth token |
+| API Key 藏 env | `"env:ANTHROPIC_API_KEY"` | Runner 啟動時從環境變數讀取 |
+| 地端模型不需 key | `"none"` | 存入 `local-no-auth` placeholder |
+| 直接寫死（不建議） | `"sk-..."` | 直接使用，不進 env，但**會進版控** |
+
+---
+
+## agent.json 欄位參考
+
+```json
+{
+  "id": "my-agent",              // 必填，須與 agents/ 目錄名稱一致
+  "name": "我的代理人",           // 必填，前台顯示名稱
+  "description": "功能說明",      // 顯示於 AgentsPage 及 delegate_agent 工具描述
+  "endpoint": "http://localhost:8003",  // 本機必填：Agent Runner URL
+
+  // ── 模型設定 ──────────────────────────────────────────────────────────────
+  "provider": "github-copilot",  // 雲端 SDK 值 或 地端自由字串
+  "model": "gpt-4o",             // 模型 ID
+  "baseUrl": "http://...",       // 地端模型必填（設置後走 openai-completions 路徑）
+  "apiKey": "none",              // "none" / "env:VAR_NAME" / 直接填值
+
+  // ── 地端模型微調（雲端模型不需設定，SDK 自動帶出）─────────────────────────
+  // 雲端模型（github-copilot / anthropic / openai 等）的 contextWindow / maxTokens
+  // 由 SDK 內建 model definition 自動提供，設定這兩欄不會有作用。
+  // 地端模型（有 baseUrl）SDK 不知道模型規格，必須手動填寫。
+  "contextWindow": 32768,        // 地端：context 最大 token（預設 32768）
+  "maxTokens": 8192,             // 地端：單次輸出最大 token（預設 8192）
+  "compat": {
+    "supportsDeveloperRole": false,    // vLLM/Ollama 通常需設 false
+    "supportsReasoningEffort": false,  // 非推理模型設 false
+    "supportsStore": false,            // vLLM/Ollama 通常需設 false
+    "supportsStrictMode": true,        // 不支援 strict tool schema 時設 false
+    "maxTokensField": "max_tokens"     // 舊版伺服器改用 max_tokens
+  },
+
+  // ── 思考/推理模式 ─────────────────────────────────────────────────────────
+  // 僅 Anthropic Claude、OpenAI o 系列、部分 Google 模型支援
+  // vLLM/Ollama 地端模型請勿設定（compat.supportsReasoningEffort: false 時自動忽略）
+  "thinkingLevel": "low",        // "low" | "medium" | "high" — 不填表示停用
+
+  // ── 工具控制 ──────────────────────────────────────────────────────────────
+  "tools": ["read", "write", "edit", "bash", "grep", "find", "ls", "delegate_agent"],
+  "excludeTools": [],            // 排除特定工具
+  "noTools": null,               // "all" 停用所有 | "builtin" 只停用內建
+
+  // ── 協作設定 ──────────────────────────────────────────────────────────────
+  "a2aEnabled": true,            // 是否可被 delegate_agent 委派
+  "remoteOrchestrator": "http://...",  // 跨主機必填
+  "remoteAgentId": "same-or-different" // 跨主機時遠端代理人 ID
+}
+```
+
+---
+
+## AGENTS.md — 系統提示
+
+`AGENTS.md` 是代理人的系統提示內容，由 SDK 的 `DefaultResourceLoader` 自動從 `agentDir`（`/agent-config`）載入，**附加在 pi 預設系統提示之後**。
+
+- SDK 同時掃描 `cwd`（`/workspace`）及其父目錄下的 `AGENTS.md`，全部依路徑順序拼接
+- 不同於 `~/.pi/agent/SYSTEM.md`（完整取代預設提示），`AGENTS.md` 是**追加**
+- 支援 Markdown，包含任意指引、工作目錄說明、程式碼規範等
+
+```markdown
+# 代理人名稱
+
+你是...（角色定義）
+
+## 能力說明
+- ...
+
+## 工作目錄
+工作目錄 `/workspace` 是你的沙箱...
+
+## 程式碼規範
+1. ...
+```
+
+> `agent.json` 的 `description` 欄位是給**其他代理人看的**（顯示於前台 + `delegate_agent` 工具說明），不會進入自己的 context。
+
+---
+
+## Skills — 技能
+
+技能是**按需載入**的能力包，遵循 [Agent Skills 標準](https://agentskills.io/specification)。
+
+### 工作原理
+
+1. Runner 啟動時，`DefaultResourceLoader` 掃描 `agentDir/skills/` 目錄
+2. 每個技能的 **name + description 注入系統提示**（XML 格式），模型知道有哪些技能可用
+3. 模型遇到相關任務時，用 `read` 工具讀取完整 `SKILL.md`，再依指引執行
+4. **任何模型都支援技能**，包含 vLLM/Ollama 地端模型——技能是純文字指引，模型只需能夠讀檔並遵循指令
+
+### SKILL.md 格式（必須含 YAML frontmatter）
+
+```markdown
+---
+name: skill-name
+description: 技能功能說明及使用時機。越具體越好，模型靠這段決定何時載入技能。
+---
+
+# Skill Title
+
+說明內容...
+
+## 步驟
+
+1. ...
+2. ...
+```
+
+**frontmatter 規則：**
+
+| 欄位 | 必填 | 說明 |
+|------|------|------|
+| `name` | ✅ | 1–64 字元，小寫英數 + 連字號，如 `code-review` |
+| `description` | ✅ | 最多 1024 字元，**缺少此欄位技能將被跳過不載入** |
+| `license` | — | 授權說明 |
+| `compatibility` | — | 環境需求（最多 500 字元）|
+| `allowed-tools` | — | 空白分隔的預先允許工具清單 |
+| `disable-model-invocation` | — | `true` 時隱藏於 system prompt，只能用 `/skill:name` 呼叫 |
+
+### 目錄結構範例
+
+```
+agents/coder/skills/
+└── code-review/
+    ├── SKILL.md          # 必填：frontmatter + 技能說明
+    └── scripts/          # 選填：輔助腳本（模型可用 bash 執行）
+        └── lint.sh
+```
+
+### 新增技能
+
+1. 在 `agents/<id>/skills/<skill-name>/` 建立目錄
+2. 建立 `SKILL.md`，**必須含正確 YAML frontmatter**
+3. Rebuild + 重啟容器即生效（Runner 啟動時重新掃描）
+
+---
+
+## Custom Tools — 自訂工具
+
+Runner 啟動時自動掃描 `agentDir/tools/*.js`，以 ESM 格式載入。
+
+### 工具檔格式
+
+```js
+// agents/<id>/tools/my_tool.js
+import { Type } from 'typebox';   // typebox 在 node_modules 可用
+
+export default {
+  name: 'my_tool',
+  label: 'My Tool',
+  description: 'LLM 看到的工具說明（影響 AI 何時選用此工具）',
+  promptSnippet: 'my_tool(param) → result',  // 顯示於 Available tools 清單
+  parameters: Type.Object({
+    param: Type.String({ description: '參數說明' }),
+  }),
+  async execute(toolCallId, params, signal) {
+    // signal 是 AbortSignal，長時間操作需定期檢查
+    return {
+      content: [{ type: 'text', text: '工具回傳結果（模型看到）' }],
+      details: { /* 結構化資料，供 UI 顯示，不影響模型 */ },
+    };
+  },
+};
+```
+
+### 支援匯出多個工具
+
+```js
+// 同一檔案匯出多個工具
+export default [tool1, tool2, tool3];
+```
+
+### 內建工具名稱（`agent.json` → `tools` 陣列）
+
+| 名稱 | 功能 |
+|------|------|
+| `read` | 讀取檔案 |
+| `write` | 寫入新檔案 |
+| `edit` | 編輯現有檔案（diff-based）|
+| `bash` | 執行 shell 命令 |
+| `grep` | 全文搜尋 |
+| `find` | 查找檔案 |
+| `ls` | 列出目錄 |
+| `delegate_agent` | 委派子任務給其他代理人（系統自動注入）|
+| `read_shared_file` | 讀取共享檔案 |
+| `link_workspace_file` | 插入檔案連結 |
+| `write_workspace_file` | 寫入工作區檔案 |
+| `subagent` | 在容器內 spawn 子代理人進程（需安裝 `pi-subagents`，base image 已預裝）|
+
+---
+
+## 子代理人
+
+子代理人讓同一容器內的代理人可以**按角色分工**（規劃師、偵察員、審查員），與 `delegate_agent` 跨容器委派互補。
+
+### 快速設定
+
+1. 在 `agents/<id>/agents/` 建立 `<name>.md`（frontmatter + Markdown 系統提示）
+2. 在 `agent.json` 的 `tools` 陣列加入 `"subagent"`
+3. 重啟容器（volume bind-mount 即時生效，無需 rebuild image）
+
+### 最小定義範例
+
+```markdown
+---
+name: reviewer
+description: 程式碼審查員，檢查程式碼品質、安全性與風格。適合在生成程式碼後請求審查時使用。
+tools: read, grep
+model: lmstudio/qwen/qwen3-30b-a3b
+systemPromptMode: replace
+defaultContext: fork
+---
+
+你是嚴格的程式碼審查員。針對變更逐一說明問題等級（critical / warning / info）及修改建議。
+```
+
+> ⚠️ `tools:` 必須是**逗號分隔字串**，不可使用 YAML 陣列 `[read, grep]`  
+> ⚠️ `model:` 強烈建議填寫；省略時子進程從 `~/.pi/agent/settings.json` 讀取，若未設定則報 `Model not found`
+
+### 多使用者兼容性
+
+- 父 session 的 `userId` / workspace 隔離**不受影響**
+- `defaultContext: fork` 時子進程繼承父 session 的 `cwd`（含 userId 分隔），workspace 隔離維持
+- 子 session JSONL 存於 `/home/node/.pi/agent/sessions/`（不依 userId 分組），對 Orchestrator 不可見
+
+> 完整說明，請參閱 [SUBAGENT.md](./SUBAGENT.md)。
+
+---
+
+## Dockerfile — 容器擴充
+
+所有代理人容器繼承自 `nanoclaw-pi-base`（定義於 `container/Dockerfile.base`），只需在此基礎上追加。
+
+```dockerfile
+# agents/<id>/Dockerfile
+FROM nanoclaw-pi-base:latest
+
+USER root
+
+# ── 安裝系統套件 ──────────────────────────────────────────────────────────────
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-pip \
+    build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+# ── 安裝 Python 工具 ──────────────────────────────────────────────────────────
+RUN python3 -m pip install --no-cache-dir --break-system-packages \
+    black flake8 pytest requests
+
+# ── 安裝全域 Node.js 工具 ─────────────────────────────────────────────────────
+RUN npm install -g --ignore-scripts \
+    typescript eslint prettier
+
+# ── 複製自訂腳本（技能輔助工具等）──────────────────────────────────────────────
+# COPY scripts/ /app/scripts/
+# RUN chmod +x /app/scripts/*.sh
+
+# ── 設定正確的目錄擁有者 ─────────────────────────────────────────────────────
+RUN chown -R node:node /workspace
+
+USER node
+```
+
+**注意事項：**
+- 保持 `USER node`（非 root）確保安全
+- 用 `--no-install-recommends` 減小映像大小
+- 不需複製 `agent.json` / `AGENTS.md` / `skills/` / `tools/`——這些透過 Docker volume bind-mount（`:ro`）掛載
+
+---
+
+## Thinking/Reasoning — 思考模式
+
+在 `agent.json` 設定 `thinkingLevel`：
+
+```json
+{
+  "thinkingLevel": "medium"
+}
+```
+
+| 值 | 說明 |
+|----|------|
+| 不填（預設）| 停用思考，適合地端 vLLM/Ollama 模型 |
+| `"low"` | 低強度，速度與品質平衡 |
+| `"medium"` | 中強度，適合複雜推理任務 |
+| `"high"` | 高強度，最佳推理品質 |
+
+**支援思考模式的模型：**
+- Anthropic Claude 3.5+（`claude-*` 系列）
+- OpenAI o1/o3/gpt-5 系列
+- Google Gemini 2.5+
+
+**地端模型（vLLM/Ollama）：** 設定 `compat.supportsReasoningEffort: false`，`thinkingLevel` 設定將自動被忽略。
+
+思考內容串流時以 `thinking_delta` SSE 事件傳送，前端 `TraceCard` 即時顯示。
+
+---
+
+## 完整範例
+
+### 雲端模型（Anthropic + 技能 + 思考）
+
+```
+agents/analyst/
+├── agent.json
+├── AGENTS.md
+├── Dockerfile
+└── skills/
+    └── data-analysis/
+        ├── SKILL.md
+        └── scripts/
+            └── analyze.py
+```
+
+```json
+// agent.json
+{
+  "id": "analyst",
+  "name": "資料分析代理人",
+  "description": "專精資料分析、統計與視覺化的代理人",
+  "endpoint": "http://localhost:8003",
+  "provider": "anthropic",
+  "model": "claude-opus-4-5",
+  "apiKey": "env:ANTHROPIC_API_KEY",
+  "thinkingLevel": "medium",
+  "tools": ["read", "write", "edit", "bash", "grep", "find", "ls"],
+  "a2aEnabled": true
+}
+```
+
+```markdown
+<!-- AGENTS.md -->
+# 資料分析代理人
+
+你是一位資料科學家，擅長 Python 資料分析與統計。
+工作目錄 `/workspace` 是你的分析沙箱。
+
+## 工具鏈
+- Python3、pandas、numpy、matplotlib
+- 可用 bash 執行 ./scripts/ 下的輔助腳本
+```
+
+```markdown
+<!-- skills/data-analysis/SKILL.md -->
+---
+name: data-analysis
+description: Analyse datasets using Python. Generates statistics, visualisations, and insights. Use when asked to analyse CSV, JSON, or tabular data files.
+---
+
+# Data Analysis Skill
+
+## 步驟
+1. 讀取資料檔案
+2. 用 bash 執行 Python 腳本分析
+3. 輸出統計摘要與圖表
+```
+
+### 地端模型（vLLM，無思考）
+
+```json
+{
+  "id": "coder",
+  "name": "程式代理人",
+  "description": "全棧開發代理人，使用本地 GPU 模型",
+  "endpoint": "http://localhost:8002",
+  "provider": "vllm",
+  "model": "nvidia/Gemma-4-26B-A4B-NVFP4",
+  "baseUrl": "http://192.168.71.24:8000/v1",
+  "apiKey": "none",
+  "contextWindow": 32768,
+  "maxTokens": 8192,
+  "compat": {
+    "supportsDeveloperRole": false,
+    "supportsReasoningEffort": false,
+    "supportsStore": false
+  },
+  "tools": ["read", "write", "edit", "bash", "grep", "find", "ls"],
+  "a2aEnabled": true
+}
+```
+
+---
+
+## Prompt Templates — 提示詞模板
+
+提示詞模板是 Markdown 檔案，讓使用者在前端輸入 `/指令名` 快速展開完整提示詞。
+
+### 工作原理
+
+1. Runner 啟動時，SDK `DefaultResourceLoader` 自動掃描 `agentDir/prompts/*.md`
+2. 前端透過 `GET /api/agents/:id/prompts` 取得模板清單（name + description）
+3. 使用者輸入 `/` 觸發 autocomplete，選擇後補全指令名，可接著輸入參數
+4. 傳送給 Runner 時**直接傳原始字串**（如 `/review src/index.ts`），SDK 端自動展開
+
+### SKILL.md 格式
+
+```markdown
+---
+description: Review staged git changes for bugs and security issues
+argument-hint: "[file-or-path]"
+---
+Review `$1` (or run `git diff --cached` if no argument). Focus on:
+- Bugs and logic errors
+- Security vulnerabilities (OWASP Top 10)
+- Error handling gaps
+- Performance concerns
+```
+
+**frontmatter 欄位：**
+
+| 欄位 | 說明 |
+|------|------|
+| `description` | 顯示於 autocomplete（不填則用第一個非空行）|
+| `argument-hint` | autocomplete 顯示的參數提示，如 `<PR-URL>` 或 `[file]` |
+
+**參數語法：**
+
+| 語法 | 說明 |
+|------|------|
+| `$1`, `$2` | 第 1、2 個位置參數 |
+| `$@` 或 `$ARGUMENTS` | 所有參數合併 |
+| `${1:-預設值}` | 有 arg 1 時用 arg 1，否則用預設值 |
+| `${@:2}` | 第 2 個參數起的所有參數 |
+
+### 新增模板
+
+1. 在 `agents/<id>/prompts/` 建立 `<name>.md`
+2. 加入 YAML frontmatter（`description` 建議填寫）
+3. 重啟容器即生效（bind-mount `:ro`，SDK 在 session 建立時重新掃描）
+
+### API
+
+```
+GET /api/agents/:id/prompts
+→ [{ name, description, argumentHint }]
+```
+
+---
+
+## Compaction — 對話壓縮
+
+pi SDK 在 context 超過閾值時自動壓縮舊訊息，以結構化摘要取代，保留近期內容繼續對話。
+
+### 觸發條件
+
+```
+contextTokens > contextWindow - reserveTokens（預設 16384）
+```
+
+自動壓縮由 SDK 處理，Runner 透過 SSE 發出以下事件：
+
+| 事件 | 欄位 | 說明 |
+|------|------|------|
+| `compaction_start` | `reason`: `"threshold"` / `"overflow"` / `"manual"` | 壓縮開始 |
+| `compaction_end` | `summary`: 摘要文字, `tokensBefore`: 壓縮前 token 數 | 壓縮完成 |
+
+### 前端建議行為
+
+- `compaction_start`：TraceCard 顯示 `🗜 正在壓縮對話...`（spinner）
+- `compaction_end`：顯示 `已壓縮（節省 N tokens）`，可折疊顯示 summary；同時呼叫訊息刷新（壓縮後歷史已更新）
+
+### 設定（容器內 `~/.pi/agent/settings.json`）
+
+```json
+{
+  "compaction": {
+    "enabled": true,
+    "reserveTokens": 16384,
+    "keepRecentTokens": 20000
+  }
+}
+```
+
+> 地端模型 context 較小（如 32768），`reserveTokens` 可調低為 4096，`keepRecentTokens` 調低為 8192。
+
+---
+
+## 代理人部署指南
+
+### 本機代理人
+
+代理人 runner 跑在**同一台機器**（本機開發或同一 Docker 網路）。
+
+```json
+// agents/my-agent/agent.json
+{
+  "id": "my-agent",
+  "name": "我的代理人",
+  "description": "代理人功能描述",
+  "endpoint": "http://localhost:8003",
+  "tools": ["read", "write", "edit", "bash", "grep", "find", "ls"],
+  "provider": "github-copilot",
+  "model": "gpt-4o",
+  "thinkingLevel": "low",
+  "a2aEnabled": true
+}
+```
+
+`docker-compose.yml` 新增服務（複製 `agent-main` 區塊修改）：
+
+```yaml
+agent-my-agent:
+  build:
+    context: .
+    dockerfile: agents/my-agent/Dockerfile
+  image: nanoclaw-my-agent:latest
+  container_name: nanoclaw-agent-my-agent
+  restart: unless-stopped
+  ports:
+    - "8003:9999"          # host port 需與 endpoint 一致
+  environment:
+    - TZ=Asia/Taipei
+    - PORT=9999
+    - AGENT_ID=my-agent    # 需與 agents/ 目錄名稱一致
+    - AGENT_DIR=/agent-config
+    - SESSIONS_DIR=/sessions
+    - WORKSPACE_DIR=/workspace
+    - ORCHESTRATOR_URL=${ORCHESTRATOR_URL:-http://nanoclaw-pi-orchestrator:9999}
+    - A2A_SHARED_SECRET=${A2A_SHARED_SECRET:-}
+    - RUNNER_LOGS_DIR=/logs/agents
+  volumes:
+    - ./agents/my-agent:/agent-config:ro
+    - ./data/workspace/agents/my-agent:/workspace
+    - ./data/sessions/agents/my-agent:/sessions
+    - ./data/workspace/uploads:/shared:ro
+    - ./logs/agents:/logs/agents
+    - ${USERPROFILE}/.pi/agent:/home/node/.pi/agent
+  networks:
+    - pi-net
+```
+
+> **Docker 模式 endpoint 自動改寫**：容器內偵測到 `/.dockerenv` 時，`localhost:8003` 自動改寫為 `http://nanoclaw-agent-my-agent:9999`（Bridge 網路內部名稱）。
+
+---
+
+### 跨主機代理人
+
+代理人 runner 跑在**另一台機器**（或另一個獨立的 Orchestrator 實例）。  
+`agent.json` 可同時包含 `remoteOrchestrator` 和 `endpoint`，兩個專案共用同一份檔案。
+
+```json
+// agents/odt/agent.json（兩個專案共用同一份上版控）
+{
+  "id": "odt",
+  "name": "ODT 代理人",
+  "remoteOrchestrator": "http://localhost:9001",  // 遠端 Orchestrator URL
+  "remoteAgentId": "odt",
+  "endpoint": "http://localhost:8011",            // Agent Runner URL
+  "tools": ["read", "write", "edit", "bash", "grep", "find", "ls"],
+  "provider": "github-copilot",
+  "model": "gpt-4o",
+  "a2aEnabled": true
+}
+```
+
+**`remoteOrchestrator` vs `endpoint` 自動判斷邏輯：**
+
+```
+Orchestrator 收到請求建立 SESSION
+  ↓
+  remoteOrchestrator 存在？
+    是 → isSelf（指向自己）?
+              是 → 跨過，改用 endpoint（不造成迴圈）
+              否 → 轉發到遠端 Orchestrator
+    否 → 直接用 endpoint 呼叫 Agent Runner
+```
+
+這表示同一份 `agent.json` 在不同 Orchestrator 機器上跑出不同行為：
+
+| 專案 | PORT | remoteOrchestrator | 判斷結果 |
+|---|---|---|---|
+| Pi | 9000 | localhost:9001 | 9001 ≠ 9000 → 轉發到 ODT |
+| ODT | 9001 | localhost:9001 | 9001 = 9001 → isSelf 跨過，用 endpoint |
+
+**必要步驟：**
+
+1. 建立 `agents/odt/agent.json`（含兩個欄位，共用一份上版控）
+2. 建立 `agents/odt/AGENTS.md`（系統提示）
+3. 建立 `agents/odt/Dockerfile`
+4. `docker-compose.yml` 要已定義對應服務
+5. 遠端機器需獨立部署完整 Orchestrator + Agent Runner
+6. ⚠️ 兩端 `A2A_SHARED_SECRET` **必須相同**
+
+**A2A 委派 SESSION 共用：**  
+`delegate_agent` 使用 `fromSessionId` 讓目標代理人接續同一個 JSONL，保留委派歷史。
+
+---
+
+### 本機 vs 跨主機差異對照
+
+| 項目 | 本機代理人 | 跨主機代理人 |
+|---|---|---|
+| `agent.json` 關鍵欄位 | `endpoint` | `remoteOrchestrator` + `remoteAgentId` + `endpoint`（共用同一份）|
+| 需要 Dockerfile | ✅ | ✅（同一份，共用）|
+| 需要遠端 Orchestrator | ❌ | ✅ |
+| `A2A_SHARED_SECRET` | 本機使用 | 兩端必須一致 |
+| SESSION / 對話儲存位置 | 本機 `data/sessions/` | 遠端機器 |
+| `isSelf` 防迴圈機制 | 不需要 | 自動判斷 |

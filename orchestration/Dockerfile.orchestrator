@@ -1,0 +1,22 @@
+# Orchestrator Dockerfile
+FROM node:22-slim
+
+WORKDIR /app
+
+# 複製依賴設定
+COPY package*.json ./
+RUN npm ci --ignore-scripts
+
+# 複製原始碼
+COPY tsconfig.json ./
+COPY src ./src
+
+# 編譯
+RUN npx tsc
+
+# 複製 agents 目錄（代理人定義）
+COPY agents ./agents
+
+EXPOSE 3100
+
+CMD ["node", "dist/index.js"]

@@ -1,0 +1,106 @@
+/**
+ * Agent 設定（來自 agent.json）
+ *
+ * 模型 / Provider 完全由 agent.json 定義，不依賴任何 env。
+ * Runner 啟動時讀取此檔，切換模型只需修改 agent.json 並重啟容器。
+ *
+ * ── 雲端模型（不設 baseUrl）──────────────────────────────────────────────
+ *
+ * GitHub Copilot（OAuth，最簡設定）：
+ *   { "provider": "github-copilot", "model": "gpt-4o" }
+ *
+ * Anthropic（API Key 從 env 讀取）：
+ *   { "provider": "anthropic", "model": "claude-opus-4-5", "apiKey": "env:ANTHROPIC_API_KEY" }
+ *
+ * OpenAI（直接填值，不建議進版控）：
+ *   { "provider": "openai", "model": "gpt-4o", "apiKey": "sk-..." }
+ *
+ * ── 地端模型（設 baseUrl）────────────────────────────────────────────────
+ * baseUrl 存在時 Runner 直接構造 Model 物件（openai-completions API），
+ * provider 欄位為任意識別字串（如 'vllm'/'ollama'），不需在 SDK 登錄。
+ *
+ * vLLM（不需 apiKey）：
+ *   { "provider": "vllm", "model": "nvidia/Gemma-4-26B-A4B-NVFP4",
+ *     "baseUrl": "http://192.168.71.24:8000/v1", "apiKey": "none",
+ *     "compat": { "supportsDeveloperRole": false, "supportsStore": false } }
+ *
+ * Ollama（不需 apiKey）：
+ *   { "provider": "ollama", "model": "llama3.1",
+ *     "baseUrl": "http://host.docker.internal:11434/v1", "apiKey": "none" }
+ *
+ * LM Studio：
+ *   { "provider": "lmstudio", "model": "my-model",
+ *     "baseUrl": "http://host.docker.internal:1234/v1", "apiKey": "none" }
+ */
+import fs from 'fs/promises';
+import path from 'path';
+import { AGENT_DIR } from './config.js';
+
+export interface AgentConfig {
+  id?: string;
+  name?: string;
+  /** Provider ID（github-copilot / anthropic / openai / groq / openrouter...） */
+  provider: string;
+  /** Model ID，依 provider 而定 */
+  model: string;
+  /**
+   * 覆寫 provider 的 API base URL。
+   * 地端模型填 runner 可到達的 URL，如 "http://host.docker.internal:11434/v1"。
+   * 設置此欄時 Runner 會直接構造 Model 物件，不經過 SDK 模型登錄查詢。
+   */
+  baseUrl?: string;
+  /**
+   * API Key 設定：
+   *   - 省略 / "none"      → 不傳 key（OAuth 或地端模型不需要）
+   *   - "env:VAR_NAME"     → 從環境變數讀取，key 不進版控
+   *   - 任何其他字串       → 直接使用（不建議放進版控）
+   */
+  apiKey?: string;
+  /**
+   * 地端模型自訂欄位（設置 baseUrl 時生效）
+   *   contextWindow  資訊窗口大小（預設 32768）
+   *   maxTokens      最大產出資料（預設 8192）
+   *   compat         OpenAI 相容性設定（vLLM / Ollama 常需要）
+   */
+  contextWindow?: number;
+  maxTokens?: number;
+  /** OpenAI-completions 相容性設定（地端模型用） */
+  compat?: {
+    supportsDeveloperRole?: boolean;
+    supportsReasoningEffort?: boolean;
+    supportsStore?: boolean;
+    supportsStrictMode?: boolean;
+    supportsUsageInStreaming?: boolean;
+    maxTokensField?: 'max_completion_tokens' | 'max_tokens';
+  };
+  thinkingLevel?: string;
+  tools?: string[];
+  excludeTools?: string[];
+  noTools?: 'all' | 'builtin';
+}
+
+const FALLBACK: AgentConfig = {
+  provider: 'github-copilot',
+  model: 'gpt-4o',
+};
+
+export async function loadAgentConfig(): Promise<AgentConfig> {
+  try {
+    const raw = await fs.readFile(path.join(AGENT_DIR, 'agent.json'), 'utf-8');
+    return { ...FALLBACK, ...JSON.parse(raw) };
+  } catch {
+    return { ...FALLBACK };
+  }
+}
+
+/**
+ * 解析 apiKey 值：
+ *   undefined / "none" → undefined
+ *   "env:VAR_NAME"     → process.env["VAR_NAME"]
+ *   其他               → 原始字串
+ */
+export function resolveApiKey(apiKey: string | undefined): string | undefined {
+  if (!apiKey || apiKey === 'none') return undefined;
+  if (apiKey.startsWith('env:')) return process.env[apiKey.slice(4)];
+  return apiKey;
+}

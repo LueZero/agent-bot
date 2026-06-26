@@ -1,0 +1,320 @@
+﻿# 架構文件
+
+## 主需求
+
+- **多使用者**：多人可同時登入，每人只看到自己的對話記錄，互不干擾。
+  
+- **多代理人**：系統內可同時存在多個不同 Docker 容器 AI 代理人（如通用助手、程式專家），各自獨立運行、可個別擴充。
+
+- **跨主機代理人**：代理人可部署在不同機器上，使用者感受不到差異，前端統一透過協調者存取。
+
+- **代理人互相協作**：代理人在處理任務時可以把子任務交給另一個代理人，等結果回來再繼續，本機或跨主機皆可。
+
+- **會話管理**：使用者可自由建立、刪除、切換與不同代理人的對話，重新整理後歷史仍在，包含跨主機也可以管理。
+
+- **檔案上傳與下載**：使用者可上傳檔案給本機代理人或是跨主機代理人參考，代理人產生的檔案也可直接下載。委派給其他代理人時，上傳的檔案同樣可被讀取。
+
+- **即時串流回應**：AI 回應邊生成邊顯示，包含思考過程和工具使用情形，不需等全部完成才看到內容。
+
+## 整體架構
+
+```
+pi/web  (${VITE_PORT:-5174})
+        │
+        ├─ /api/*                  → pi/api  (${API_PORT:-8000})    [會員/JWT]
+        └─ /api/orchestration/*    → Orchestrator                   [代理人/會話]
+               Vite proxy: strip /api/orchestration prefix
+                        │
+                        ▼
+         Orchestrator  (本機: ${PORT:-9000} / Docker container: 9999)
+          ├── AgentRegistry     ← 掃描 agents/ 目錄，載入 agent.json
+          ├── SessionStore      ← data/sessions/sessions.json（metadata only）
+          ├── FileService       ← data/workspace/uploads/<userId>/
+          └── A2ARouter         ← 本機 + 遠端跨主機
+
+                        │  HTTP proxy（依 SessionRecord.agentEndpoint）
+                        ▼
+                   agent-main
+           endpoint: ${AGENT_MAIN_ENDPOINT}
+           （預設 http://localhost:8001）
+           （容器內 port: 9999）
+              └─ pi SDK AgentSession（多 session 共存）
+```
+
+> **Docker 模式 endpoint 自動改寫**：AgentRegistry 在偵測到 `/.dockerenv` 時，
+> 將 `localhost` endpoint 自動改寫為 `http://nanoclaw-agent-{id}:9999`（Bridge 網路內部名稱）。
+
+---
+
+## PORT 對照
+
+| 服務 | 本機開發 | Docker host port | 容器內 port |
+|------|---------|-----------------|------------|
+| web | `${VITE_PORT:-5174}` | — | — |
+| api | `${API_PORT:-8000}` | — | — |
+| orchestrator | `${PORT:-9000}` | `${PORT:-8000}` | `9999` |
+| agent-main | `agent.json → endpoint`（預設 `8001`）| `8001` | `9999` |
+| agent-ams | `agent.json → endpoint`（預設 `8002`）| `8002` | `9999` |
+| agent-dcb | `agent.json → endpoint`（預設 `8003`）| `8003` | `9999` |
+| agent-duty | `agent.json → endpoint`（預設 `8004`）| `8004` | `9999` |
+| agent-fcs | `agent.json → endpoint`（預設 `8005`）| `8005` | `9999` |
+| agent-lib | `agent.json → endpoint`（預設 `8006`）| `8006` | `9999` |
+| agent-phm | `agent.json → endpoint`（預設 `8007`）| `8007` | `9999` |
+| agent-odt | `agent.json → endpoint`（預設 `8011`）| `8011` | `9999` |
+
+> **本機開發**：Orchestrator 讀取 `PORT` env，預設 `9000`。  
+> **Docker 部署**：orchestrator host port 由 `${PORT:-8000}` 決定，容器內固定 `9999`。  
+> **Agent endpoint**：從 `agents/<id>/agent.json` 的 `endpoint` 欄位讀取，本機開發可自訂，Docker 模式下自動改寫。
+
+---
+
+## 呼叫模式與 Session 邊界
+
+系統支援三種呼叫模式：
+
+| 模式 | 入口 | Session / userId 控制 | 適用情境 |
+|------|------|----------------------|----------|
+| 前端受控呼叫 | `pi/web → Orchestrator /api/* → Agent Runner` | Orchestrator 驗證 JWT，使用 `SessionStore.userId` 控制 session、檔案與 workspace | 一般多使用者 UI |
+| 本機直接呼叫代理人 | `client → Agent Runner :8001~8011` | 呼叫方需自行帶入/管理 `sessionId` 與 `userId`；不經 Orchestrator 的會員 JWT 檢查 | 本機工具、維運腳本、開發測試 |
+| 代理人委派 / 跨主機 | `Agent Runner → Orchestrator /a2a/* → local/remote Agent` | 使用 `A2A_SHARED_SECRET` 識別節點，並透過 `X-Forwarded-User` 傳遞原始 userId | agent-to-agent delegation |
+| 子代理人（Subagent）| `Agent Runner 內部 → spawn child pi CLI`（同容器）| 子進程綁定父 session 的一次 tool call；父 session userId/workspace 隔離不受影響；子 session 不受 Orchestrator 管理 | 任務內角色分工（規劃師、偵察員）|
+
+「本機直接呼叫代理人」是刻意保留的便利設計，可以獨立使用 runner；但它和「Orchestrator 精準控管多使用者 session」是不同安全邊界。若 agent runner 的 host port 對外開放，外部呼叫可以繞過 Orchestrator 的 JWT、角色、session owner 檢查，直接建立或恢復 runner session。因此生產環境若需要開放 direct runner，應額外加上 runner 專用 secret、反向代理白名單、內網限制，或確保呼叫方本身就是可信任的內部服務。
+
+Orchestrator 管理的 session 仍以 `SessionStore` 為準；前端、檔案、workspace 下載/刪除與跨主機 proxy 都應先確認 request userId 與 session owner 相符。若 API 明確指定 `agentId`，建議找不到該 participant 時回傳 `404`，不要 fallback 到主 session，避免訊息送到錯誤代理人。
+
+---
+
+## 鑑權機制
+
+Orchestrator `/api/*` 依以下順序判斷（`src/middleware/auth.ts`）：
+
+| 優先順序 | 方式 | Header | 備註 |
+|---------|------|--------|------|
+| 1 | A2A 服務呼叫 | `X-A2A-Secret: <A2A_SHARED_SECRET>` | 跨代理人/跨主機呼叫，可附帶 `X-Forwarded-User` 傳遞原始 userId |
+| 2 | API Key 直通 | `Authorization: Bearer <API_KEY>` | userId 固定為 `api-user`；`API_KEY` 為空時停用 |
+| 3 | Orchestrator JWT | `Authorization: Bearer <JWT>` | `POST /auth/token` 以 API Key 換取，HS256，30 天有效 |
+| 4 | Member JWT | `Authorization: Bearer <JWT>` | pi/api 簽發，以 `MEMBER_JWT_SECRET` 驗簽 |
+
+JWT 使用 **Node.js 內建 `crypto` HMAC-SHA256** 實作（非 jsonwebtoken 套件）。
+
+### A2A 信任模型
+
+A2A 目前是節點級信任：只要 `X-A2A-Secret` 正確，Orchestrator 會接受 `X-Forwarded-User` 作為原始 userId。這不會影響既有本機/跨主機委派流程，但生產環境應把 `A2A_SHARED_SECRET` 視為高權限密鑰，並只在可信 orchestrator/runner 之間使用。
+
+建議後續強化方向：
+
+- `A2A_SHARED_SECRET` 不使用預設值，且每個環境獨立。
+- A2A payload 加入 `fromAgentId`、`toAgentId`、`sessionId`、`userId`、`exp` 簽名，接收端驗證 session owner 或 participant。
+- 遠端節點只接受允許清單內的 orchestrator URL。
+- 不讓一般使用者直接指定任意 `X-Forwarded-User`。
+
+---
+
+## 實作現況
+
+| 需求 | 後端 | 前端 | 備註 |
+|------|------|------|------|
+| 多使用者隔離 | ✅ | ✅ | JWT / API Key / Member JWT；userId 隔離 session 與工作目錄 |
+| 多代理人 | ✅ | ✅ | AgentRegistry 掃描 agents/；ChatPage 支援切換代理人 |
+| 跨主機代理人 | ✅ | ✅ | 統一 session id 設計；前端 AgentsPage 顯示遠端代理人 |
+| 代理人互相協作 | ✅ | ✅ | `delegate_agent` 工具自動帶入 shareFileIds；a2a.ts userId fallback 修正；`appendAttachmentHint` 通知 AI |
+| 子代理人（Subagent）| ✅ | — | `pi-subagents` 套件透過 `additionalExtensionPaths` 載入；`PI_CODING_AGENT_DIR` 由 `AGENT_DIR` 派生；子代理人 `.md` 放於 `agents/<id>/agents/`；詳見 [SUBAGENT.md](./SUBAGENT.md) |
+| 會話管理 | ✅ | ✅ | 建立/刪除/列表；JSONL auto-restore；跨主機別除通知所有 participants |
+| 即時串流回應 | ✅ | ✅ | SSE pipe；TraceCard 顯示思考/工具/委派過程 |
+| 提示模板 | ✅ | ⏳ | Runner `/agent/prompts`；Orchestrator proxy；前端 `/` autocomplete 待實作 |
+| 壓縮 | ✅ | ✅ | Runner SSE `compaction_start/end`；自動壓縮設定依 `contextWindow` 縮放；截斷偵測 `truncated`；前台 TraceCard + 截斷警告 banner；詳見 [COMPACTION.md](./COMPACTION.md) |
+| 檔案上傳與下載 | ✅ | ✅ | session-bound 上傳（`/api/sessions/:id/files`）；跨主機上傳會帶 `sessionId` 存到遠端；workspace 依 `?agentId=` 路由 |
+
+---
+
+## API 路由總覽
+
+### Orchestrator
+
+| 方法 | 路徑 | 鑑權 | 說明 |
+|------|------|------|------|
+| GET | `/health` | 無 | 健康檢查 |
+| POST | `/auth/token` | 無 | 以 API Key 換取 JWT（30 天）|
+| GET | `/api/agents` | JWT/ApiKey | 列出所有代理人 |
+| GET | `/api/agents/:id/prompts` | JWT/ApiKey | 取得代理人提示詞模板清單（proxy 到 Agent Runner）|
+| POST | `/api/sessions` | JWT/ApiKey | 建立 Session |
+| GET | `/api/sessions` | JWT/ApiKey | 列出使用者 Session |
+| GET | `/api/sessions/:id` | JWT/ApiKey | Session 詳細 |
+| DELETE | `/api/sessions/:id` | JWT/ApiKey | 封存 Session（同步通知所有 participants）|
+| POST | `/api/sessions/:id/files` | JWT/ApiKey | Session-bound 上傳（`?agentId=` 路由到正確主機）|
+| GET | `/api/sessions/:id/files` | JWT/ApiKey | Session-bound 檔案列表（`?agentId=`；跨主機 proxy）|
+| GET | `/api/sessions/:id/files/:fileId` | JWT/ApiKey | Session-bound 下載（`?agentId=`；跨主機 proxy）|
+| DELETE | `/api/sessions/:id/files/:fileId` | JWT/ApiKey | Session-bound 刪除（`?agentId=`；跨主機 proxy）|
+| GET | `/api/sessions/:id/workspace` | JWT/ApiKey | 工作區檔案列表（`?agentId=` 路由到正確 runner）|
+| GET | `/api/sessions/:id/workspace/*` | JWT/ApiKey | 工作區單一檔案下載（`?agentId=`）|
+| DELETE | `/api/sessions/:id/workspace/*` | JWT/ApiKey | 工作區單一檔案刪除（`?agentId=`）|
+| POST | `/api/messages/send` | JWT/ApiKey | 發送訊息（SSE 串流）|
+| POST | `/api/messages/abort` | JWT/ApiKey | 中止指定 session 目前正在執行的 prompt（proxy 到 runner 或遠端 orchestrator）|
+| POST | `/api/messages/steer` | JWT/ApiKey | Steering（同步）|
+| POST | `/api/messages/follow-up` | JWT/ApiKey | Follow-up |
+| GET | `/api/files` | JWT/ApiKey | 檔案列表 |
+| POST | `/api/files/upload` | JWT/ApiKey | 一般檔案上傳；可帶 `sessionId` 建立 session-bound 存取 |
+| GET/DELETE | `/api/files/:id` | JWT/ApiKey | 檔案下載/刪除 |
+| POST | `/a2a/call` | A2A Secret | 代理人互相委派 |
+
+### Agent Runner（`container/runner/src/index.ts`）
+
+| 方法 | 路徑 | 說明 |
+|------|------|------|
+| GET | `/health` | 健康檢查（agentId, sessions 數, uptime）|
+| POST | `/sessions` | 建立 Session |
+| GET | `/sessions/:id` | Session 狀態 |
+| DELETE | `/sessions/:id` | 關閉 Session |
+| GET | `/sessions/:id/messages` | 歷史訊息（JSONL 讀取）|
+| GET | `/agent/prompts` | 提示詞模板清單（掃描 AGENT_DIR/prompts/*.md）|
+| GET | `/sessions/:id/workspace` | 列出工作區檔案（不依賴 session 在記憶體）|
+| GET | `/sessions/:id/workspace/*` | 下載工作區單一檔案 |
+| DELETE | `/sessions/:id/workspace/*` | 刪除工作區單一檔案 |
+| POST | `/sessions/:id/prompt/stream` | 發送訊息（SSE 串流）|
+| POST | `/sessions/:id/prompt` | 同步呼叫（A2A 使用）|
+| POST | `/sessions/:id/compact/stream` | 手動壓縮對話（SSE 串流）|
+| GET | `/sessions/:id/stats` | 取得 context token 用量（用於前台進度條）|
+| POST | `/sessions/:id/abort` | 中止目前 prompt；會呼叫 pi AgentSession `abort()` |
+| POST | `/sessions/:id/steer` | Steering |
+| POST | `/sessions/:id/follow-up` | Follow-up |
+
+---
+
+## Docker Compose 服務
+
+| 服務 | 容器名稱 | Host Port | 容器 Port | 薄註 |
+|------|---------|-----------|---------|------|
+| `agent-base` | —（build only）| — | — | |
+| `agent-main` | `nanoclaw-agent-main` | `8001` | `9999` | |
+| `agent-ams` | `nanoclaw-agent-ams` | `8002` | `9999` | |
+| `agent-dcb` | `nanoclaw-agent-dcb` | `8003` | `9999` | |
+| `agent-duty` | `nanoclaw-agent-duty` | `8004` | `9999` | |
+| `agent-fcs` | `nanoclaw-agent-fcs` | `8005` | `9999` | |
+| `agent-lib` | `nanoclaw-agent-lib` | `8006` | `9999` | |
+| `agent-phm` | `nanoclaw-agent-phm` | `8007` | `9999` | |
+| `agent-odt` | `nanoclaw-agent-odt` | `8011` | `9999` | 跨主機選用 |
+|  | 動態新增 |  |  | |
+
+### Volume Bind-Mount
+
+每個 agent 容器（以 `main` 為例）：
+
+| 容器路徑 | Host 路徑 | 權限 |
+|---------|---------|------|
+| `/agent-config` | `./agents/main` | `:ro` |
+| `/workspace` | `./data/workspace/agents/main` | 讀寫 |
+| `/sessions` | `./data/sessions/agents/main` | 讀寫 |
+| `/shared` | `./data/workspace/uploads` | `:ro` |
+| `/home/node/.pi/agent` | `${USERPROFILE}/.pi/agent` | 讀寫（GitHub Copilot OAuth）|
+
+Orchestrator：
+
+| 容器路徑 | Host 路徑 | 權限 |
+|---------|---------|------|
+| `/app/data/sessions` | `./data/sessions` | 讀寫 |
+| `/app/data/uploads` | `./data/workspace/uploads` | 讀寫 |
+| `/app/agents` | `./agents` | `:ro` |
+
+---
+
+## 代理人設計與配置
+
+> 詳細說明請參閱 [AGENT.md](./AGENT.md)，涵蓋：
+> - 新增代理人快速流程
+> - `agent.json` 完整欄位參考
+> - 模型配置（雲端 / 地端、Provider 一覽、apiKey 寫法）
+> - `AGENTS.md` 系統提示機制
+> - 技能（Skills）正確格式與新增方式
+> - 自訂工具（Custom Tools）開發
+> - Dockerfile 容器擴充
+> - Thinking / Reasoning 思考模式
+> - 本機代理人 docker-compose 範例
+> - 跨主機代理人 `remoteOrchestrator` + `isSelf` 判斷邏輯
+
+## 壓縮策略
+
+自動 / 手動壓縮、模型適配、截斷偵，請參閱 [COMPACTION.md](./COMPACTION.md)。
+
+---
+
+## 子代理人
+
+子代理人是在**同一容器內**以子進程方式執行的角色代理人，與跨容器的 `delegate_agent` 互補：
+
+| 維度 | `delegate_agent` | `subagent` |
+|------|-----------------|------|
+| 通訊方式 | HTTP RPC（A2A）| 容器內 spawn 子 `pi` 進程 |
+| 通訊對象 | 其他容器 | 同容器定義的角色（規劃師、偵察員…）|
+| Orchestrator 可見 | ✅ | ❌（子 session 對前台透明）|
+| userId 隔離 | ✅（A2A 傳遞 X-Forwarded-User）| ⚠️ 父 session workspace 繼承，但子 session 存放路徑不分 userId |
+
+---
+
+## 會話洞察與排行榜
+
+功能讓使用者在完成一段 AI 對話後，觸發 AI 對整段對話（包含所有參與的多代理人）進行分析，產生結構化洞察，請參閱 [LEADERBOARD.md](./LEADERBOARD.md)。
+
+---
+
+## 資訊安全政策
+
+資安防禦架構，涵蓋 Prompt Injection 防禦、鑑權機制、速率限制及生產部署安全要求，請參閱 [SECURITY.md](./SECURITY.md)。
+
+---
+
+### 多使用者兼容性摘要
+
+- **父 session 層級完全隔離**：runner `sessions` Map 以 `sessionId` 為鍵，每個 `SessionEntry` 綁定 `userId`，不受子代理人影響
+- **子進程功能隔離**：並發呼叫各有唯一 sessionId，不互相干擾執行結果
+- **子 session 資料路徑共享**：子進程 JSONL 存於 `/home/node/.pi/agent/sessions/`（host bind-mount），不依 userId 分組
+- **workspace 繼承**：`defaultContext: fork` 時子代理人繼承父 session 的 `cwd`（已含 userId 分隔）
+
+### 壓縮機制
+
+子代理人進程有獨立 context window，與父 session 完全解耦：
+- 父 session 只收到子代理人的**純文字工具結果**，不膨脹父 session context
+- 子代理人壓縮設定由其 `.md` frontmatter 的 `model:` 欄位或 host `~/.pi/agent/settings.json` 決定
+- **不繼承**父代理人 `agent.json` 的 `contextWindow` / `maxTokens`
+
+> 詳細說明、完整 `.md` 格式與範例，請參閱 [SUBAGENT.md](./SUBAGENT.md)。
+
+---
+
+## 環境變數參考
+
+### Orchestrator（`src/config.ts`）
+
+| 變數 | 預設值 | 說明 |
+|------|--------|------|
+| `PORT` | `9000` | 本機 HTTP 監聽 port |
+| `HOST` | `0.0.0.0` | 監聽位址 |
+| `JWT_SECRET` | `dev-secret-change-me` | Orchestrator JWT 簽名密鑰（**生產必填**）|
+| `MEMBER_JWT_SECRET` | 同 `JWT_SECRET` | 驗證 pi/api 會員 JWT 用（secret 不同時另設）|
+| `API_KEY` | —（空字串）| API Key 直通鑑權（空字串=停用）|
+| `A2A_SHARED_SECRET` | `dev-a2a-secret` | A2A 呼叫共享密鑰（**生產必填**）|
+| `UPLOAD_ROOT` | `data/workspace/uploads` | 檔案上傳根目錄（相對於專案根）|
+| `MAX_FILE_SIZE_MB` | `10` | 單檔上傳大小限制（MB）|
+| `SESSION_ROOT` | `data/sessions` | Session metadata 目錄 |
+| `SESSION_MAX_AGE_DAYS` | `30` | Session 自動清除天數 |
+| `ORCHESTRATOR_BASE_URL` | `http://localhost:${PORT}` | 對外 URL（A2A 回呼用）|
+| `REMOTE_ORCHESTRATORS` | —（空字串）| 遠端節點 URL，逗號分隔 |
+
+### Agent Runner（`container/runner/src/index.ts`）
+
+| 變數 | 預設值 | 說明 |
+|------|--------|------|
+| `PORT` | `3000`（runner 預設）/ `9999`（Docker Compose 指定） | HTTP 監聽 port |
+| `AGENT_ID` | `default` | 代理人 ID（需與 `agents/` 目錄名稱一致）|
+| `AGENT_DIR` | `./agent-config` | `agent.json` / `AGENTS.md` 目錄 |
+| `SESSIONS_DIR` | `./sessions` | JSONL 對話檔目錄 |
+| `WORKSPACE_DIR` | `./workspace` | 工作目錄（agent 可讀寫）|
+| `ORCHESTRATOR_URL` | `http://nanoclaw-pi-orchestrator:9999`（Docker）/ `http://localhost:9000`（本機）| A2A 回呼 Orchestrator URL；容器內偵測到 `localhost` 且在 Docker 中時自動改寫為 `host.docker.internal` |
+| `A2A_SHARED_SECRET` | `dev-a2a-secret` | A2A 鑑權密鑰（需與 Orchestrator 一致）|
+| `RUNNER_LOGS_DIR` | `/logs/agents/<agentId>` | Agent 事件日誌目錄；Docker Compose 會為每個 agent 指定獨立子資料夾 |
+| `RUNNER_PROMPT_TIMEOUT_MS` | `300000` | 單次 prompt 最長執行時間；逾時會呼叫 pi AgentSession `abort()`，設為 `0` 可停用 |
+
+> **模型 / Provider 設定**：所有模型相關設定（provider, model, apiKey, baseUrl, compat...)全部放入 `agents/<id>/agent.json`，Runner **不讀取任何模型 env**。  
+> API Key 若要從 env 引用，在 `agent.json` 使用 `"apiKey": "env:VAR_NAME"` 語法。
+
+> **Runner 建置說明**：`container/runner` 的依賴與型別以容器建置流程為準；本機若未在 runner 目錄獨立 `npm install`，直接執行 runner build 可能會因 package declaration 不完整而失敗。Orchestrator 的本機 typecheck 仍以專案根目錄 `npm run typecheck` 為準。

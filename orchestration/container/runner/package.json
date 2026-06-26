@@ -1,0 +1,25 @@
+{
+  "name": "nanoclaw-pi-container-runner",
+  "version": "0.1.0",
+  "description": "Container-side HTTP runner wrapping pi --mode rpc",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "^0.79.1",
+    "@earendil-works/pi-agent-core": "^0.79.1",
+    "@earendil-works/pi-ai": "^0.79.1",
+    "express": "^4.21.2",
+    "nanoid": "^5.0.9",
+    "pi-subagents": "latest",
+    "zod": "3.23.8"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.3",
+    "@types/node": "^22.15.29",
+    "typescript": "^5.8.3"
+  }
+}

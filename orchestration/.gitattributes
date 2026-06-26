@@ -1,0 +1,35 @@
+# 強制 text 檔案在 checkout 時使用 LF（Linux 容器需要）
+* text=auto eol=lf
+
+# Shell scripts 和 entrypoints 永遠 LF
+*.sh        text eol=lf
+*.env       text eol=lf
+*.env.*     text eol=lf
+Dockerfile  text eol=lf
+Dockerfile* text eol=lf
+*.json      text eol=lf
+*.yaml      text eol=lf
+*.yml       text eol=lf
+*.ts        text eol=lf
+*.js        text eol=lf
+*.md        text eol=lf
+*.sql       text eol=lf
+*.toml      text eol=lf
+
+# Binary 檔案不處理
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.ico  binary
+*.webp binary
+*.mp4  binary
+*.mp3  binary
+*.wav  binary
+*.joblib binary
+*.pkl    binary
+*.bin    binary
+*.woff   binary
+*.woff2  binary
+*.ttf    binary
+*.eot    binary
