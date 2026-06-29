@@ -42,15 +42,17 @@ agents/<id>/
 ### 雲端 vs 地端：兩條路徑
 
 ```
+agent.json 必須存在且包含 provider + model，缺少任一欄位直接拋錯（無預設值）。
+
 agent.json 有 "baseUrl"？
   是 → 地端模型路徑：
        Runner 直接構造 Model 物件
        provider 欄位是識別字串（vllm / ollama / lmstudio...），不需在 SDK 登錄
-       apiKey: "none" → 自動補 placeholder，不報錯
+       apiKey: "none" → 存入 local-no-auth placeholder，不報錯
   否 → 雲端模型路徑：
        Runner 呼叫 SDK getModel(provider, model)
-       provider / model 需在 SDK 支援清單內
-       apiKey 依序：agent.json > env var > SDK 內建 OAuth
+       provider / model 不在 SDK 支援清單內 → 直接拋錯，不 fallback
+       apiKey 優先順序：agent.json > env var > SDK 內建 OAuth
 ```
 
 ### 雲端 Provider 一覽

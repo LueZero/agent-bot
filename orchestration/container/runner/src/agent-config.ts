@@ -79,18 +79,18 @@ export interface AgentConfig {
   noTools?: 'all' | 'builtin';
 }
 
-const FALLBACK: AgentConfig = {
-  provider: 'github-copilot',
-  model: 'gpt-4o',
-};
-
 export async function loadAgentConfig(): Promise<AgentConfig> {
+  const configPath = path.join(AGENT_DIR, 'agent.json');
+  let raw: string;
   try {
-    const raw = await fs.readFile(path.join(AGENT_DIR, 'agent.json'), 'utf-8');
-    return { ...FALLBACK, ...JSON.parse(raw) };
-  } catch {
-    return { ...FALLBACK };
+    raw = await fs.readFile(configPath, 'utf-8');
+  } catch (e: any) {
+    throw new Error(`[agent-config] Failed to read agent.json at ${configPath}: ${e.message}`);
   }
+  const config = JSON.parse(raw) as AgentConfig;
+  if (!config.provider) throw new Error('[agent-config] agent.json is missing required field: provider');
+  if (!config.model)    throw new Error('[agent-config] agent.json is missing required field: model');
+  return config;
 }
 
 /**

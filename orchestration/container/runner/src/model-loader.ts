@@ -90,12 +90,10 @@ export function loadModel(config: AgentConfig): ReturnType<typeof getModel> | un
 
   // ── 雲端模型（無 baseUrl）─────────────────────────────────────────────────
   // 用 SDK getModel()，provider / model 需在 SDK 登錄表內
-  try {
-    const model = getModel(config.provider as any, config.model as any);
-    console.log(`[runner:${AGENT_ID}] model(cloud)=${config.provider}/${config.model}`);
-    return model;
-  } catch (e: any) {
-    console.warn(`[runner:${AGENT_ID}] getModel(${config.provider}/${config.model}) failed: ${e.message}`);
-    return undefined;
+  const model = getModel(config.provider as any, config.model as any);
+  if (!model) {
+    throw new Error(`[model-loader] Unknown provider/model: ${config.provider}/${config.model}. Check agent.json provider and model fields.`);
   }
+  console.log(`[runner:${AGENT_ID}] model(cloud)=${config.provider}/${config.model}`);
+  return model;
 }
