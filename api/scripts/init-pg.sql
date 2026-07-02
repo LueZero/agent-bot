@@ -1,12 +1,12 @@
 -- ═══════════════════════════════════════════════════════════════════════════
 -- NanoClaw 權限系統 PostgreSQL Schema（RBAC 群組版）
--- Database: xxx
+-- Database: iotclaw
 -- 執行方式: psql -h <host> -U postgres -f init-pg.sql
 -- ═══════════════════════════════════════════════════════════════════════════
 
 -- 建立 database（若已存在則跳過）
--- CREATE DATABASE xxx;
--- \c xxx
+-- CREATE DATABASE iotclaw;
+-- \c iotclaw
 
 -- ═══════════════════════════════════════════════════════════════════════════
 -- 0. 移除舊版 per-user 權限表（升級用；全新安裝無影響）
@@ -110,7 +110,7 @@ CREATE TABLE IF NOT EXISTS member_group_agent_perm (
   can_switch_session  BOOLEAN NOT NULL DEFAULT true,
   can_view_history    BOOLEAN NOT NULL DEFAULT true,
   can_slash_cmd       BOOLEAN NOT NULL DEFAULT false,
-  can_schedule        BOOLEAN NOT NULL DEFAULT false;
+  can_schedule        BOOLEAN NOT NULL DEFAULT false,
   allowed_agents      JSONB DEFAULT NULL,
   max_file_size_mb    INT DEFAULT NULL,
   UNIQUE (group_id, group_folder)
