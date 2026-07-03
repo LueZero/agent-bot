@@ -6,7 +6,7 @@ import { useState, useEffect, useCallback } from 'react'
 import { UserPlus, Pencil, X, Check, ChevronDown, Users, Shield, Plus, Trash2 } from 'lucide-react'
 import { useAuth } from '../../context/AuthContext'
 import { ProtectedRoute } from '../../components/ProtectedRoute'
-import { NAV_GROUPS as NAV_GROUP_DEFS, ALL_MENU_KEYS } from '../../nav'
+import { NAV_GROUPS as NAV_GROUP_DEFS, ALL_MENU_KEYS, isNavItem, flattenNavChildren } from '../../nav'
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -421,8 +421,8 @@ function GroupDetailModal({
     setMenuPerms(prev => ({ ...prev, [key]: !prev[key] }))
 
   const toggleGroupAll = (groupName: string, checked: boolean) => {
-    const keys = NAV_GROUP_DEFS.find(g => g.group === groupName)?.children
-      .filter(n => n.menuKey).map(n => n.menuKey!) ?? []
+    const group = NAV_GROUP_DEFS.find(g => g.group === groupName)
+    const keys = group ? flattenNavChildren(group.children).filter(n => n.menuKey).map(n => n.menuKey!) : []
     setMenuPerms(prev => {
       const next = { ...prev }
       for (const k of keys) next[k] = checked
@@ -431,14 +431,14 @@ function GroupDetailModal({
   }
 
   const groupAllChecked = (groupName: string) => {
-    const keys = NAV_GROUP_DEFS.find(g => g.group === groupName)?.children
-      .filter(n => n.menuKey).map(n => n.menuKey!) ?? []
+    const group = NAV_GROUP_DEFS.find(g => g.group === groupName)
+    const keys = group ? flattenNavChildren(group.children).filter(n => n.menuKey).map(n => n.menuKey!) : []
     return keys.length > 0 && keys.every(k => menuPerms[k])
   }
 
   const groupPartial = (groupName: string) => {
-    const keys = NAV_GROUP_DEFS.find(g => g.group === groupName)?.children
-      .filter(n => n.menuKey).map(n => n.menuKey!) ?? []
+    const group = NAV_GROUP_DEFS.find(g => g.group === groupName)
+    const keys = group ? flattenNavChildren(group.children).filter(n => n.menuKey).map(n => n.menuKey!) : []
     const cnt = keys.filter(k => menuPerms[k]).length
     return cnt > 0 && cnt < keys.length
   }
@@ -607,12 +607,12 @@ function GroupDetailModal({
             /* ── 頁面存取（樹狀結構）──────────────────── */
             <div className="space-y-2">
               {NAV_GROUP_DEFS.map(ng => {
-                const items = ng.children.filter(n => n.menuKey)
-                if (items.length === 0) return null
+                const allItems = flattenNavChildren(ng.children).filter(n => n.menuKey)
+                if (allItems.length === 0) return null
                 const isOpen = expanded[ng.group] !== false
                 const allCk = groupAllChecked(ng.group)
                 const partial = groupPartial(ng.group)
-                const checkedCnt = items.filter(n => menuPerms[n.menuKey!]).length
+                const checkedCnt = allItems.filter(n => menuPerms[n.menuKey!]).length
 
                 return (
                   <div key={ng.group} className="rounded-lg border border-th-border bg-th-surface overflow-hidden">
@@ -625,20 +625,45 @@ function GroupDetailModal({
                       </button>
                       <TriCheckbox checked={allCk} partial={partial} onChange={() => toggleGroupAll(ng.group, !allCk)} />
                       <span className="text-xs font-bold uppercase tracking-wider text-th-text">{ng.group}</span>
-                      <span className="text-[10px] text-th-text-3 ml-auto tabular-nums">{checkedCnt}/{items.length}</span>
+                      <span className="text-[10px] text-th-text-3 ml-auto tabular-nums">{checkedCnt}/{allItems.length}</span>
                     </div>
                     {isOpen && (
                       <div className="divide-y divide-th-border/50">
-                        {items.map(n => (
-                          <label key={n.menuKey}
-                            className="grid grid-cols-[1.25rem_1rem_1fr_auto] items-center gap-x-3 pl-10 pr-3 py-2 hover:bg-th-hover cursor-pointer transition-colors"
-                          >
-                            <Checkbox checked={menuPerms[n.menuKey!] ?? false} onChange={() => toggleMenu(n.menuKey!)} />
-                            <n.icon size={14} className="text-th-text-3" />
-                            <span className="text-sm text-th-text truncate">{n.label}</span>
-                            <span className="text-[10px] text-th-text-3 font-mono opacity-60 text-right">{n.menuKey}</span>
-                          </label>
-                        ))}
+                        {ng.children.map(child => {
+                          if (isNavItem(child)) {
+                            if (!child.menuKey) return null
+                            return (
+                              <label key={child.menuKey}
+                                className="grid grid-cols-[1.25rem_1rem_1fr_auto] items-center gap-x-3 pl-10 pr-3 py-2 hover:bg-th-hover cursor-pointer transition-colors"
+                              >
+                                <Checkbox checked={menuPerms[child.menuKey] ?? false} onChange={() => toggleMenu(child.menuKey!)} />
+                                <child.icon size={14} className="text-th-text-3" />
+                                <span className="text-sm text-th-text truncate">{child.label}</span>
+                                <span className="text-[10px] text-th-text-3 font-mono opacity-60 text-right">{child.menuKey}</span>
+                              </label>
+                            )
+                          }
+                          // NavSubGroupDef — 子群組
+                          const subItems = child.children.filter(n => n.menuKey)
+                          if (subItems.length === 0) return null
+                          return (
+                            <div key={child.group}>
+                              <div className="pl-10 pr-3 py-1.5 bg-th-hover/30 border-t border-th-border/40 text-[10px] font-semibold text-th-text-3 uppercase tracking-wider">
+                                {child.group}
+                              </div>
+                              {subItems.map(n => (
+                                <label key={n.menuKey}
+                                  className="grid grid-cols-[1.25rem_1rem_1fr_auto] items-center gap-x-3 pl-14 pr-3 py-2 hover:bg-th-hover cursor-pointer transition-colors"
+                                >
+                                  <Checkbox checked={menuPerms[n.menuKey!] ?? false} onChange={() => toggleMenu(n.menuKey!)} />
+                                  <n.icon size={14} className="text-th-text-3" />
+                                  <span className="text-sm text-th-text truncate">{n.label}</span>
+                                  <span className="text-[10px] text-th-text-3 font-mono opacity-60 text-right">{n.menuKey}</span>
+                                </label>
+                              ))}
+                            </div>
+                          )
+                        })}
                       </div>
                     )}
                   </div>

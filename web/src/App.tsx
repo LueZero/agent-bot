@@ -1,7 +1,7 @@
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom'
 import { ProtectedRoute } from './components/ProtectedRoute'
 import { NavBar } from './components/NavBar'
-import { NAV_GROUPS, EXTRA_ROUTES } from './nav'
+import { ALL_NAV, EXTRA_ROUTES } from './nav'
 import LoginPage from './pages/claw/LoginPage'
 
 /** App.tsx 內層需要 useLocation，抽出成子元件才能使用 BrowserRouter 提供的 context */
@@ -15,7 +15,7 @@ function ProtectedLayout() {
         <Routes>
           {/* 預設跳轉到 /agents */}
           <Route path="/" element={<Navigate to="/agents" replace />} />
-          {NAV_GROUPS.flatMap(g => g.children).filter(n => n.element).map(n => (
+          {ALL_NAV.filter(n => n.element).map(n => (
             <Route
               key={n.to}
               path={n.to}

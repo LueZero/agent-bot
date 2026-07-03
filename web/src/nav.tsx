@@ -1,7 +1,7 @@
 import type { LucideIcon } from 'lucide-react'
 import {
   Bot, MessageSquare, UserCog,
-  Flame, Map,
+  Flame, Map as MapIcon,
   SlidersHorizontal, Box, FolderOpen,
   Eye,
   Bell, Activity, History, Users, UsersRound, Phone, Factory, Cpu, ClipboardList, Wrench, Trophy,
@@ -24,9 +24,24 @@ export interface NavItem {
   adminOnly?: boolean
 }
 
-export interface NavGroupDef {
+export interface NavSubGroupDef {
   group: string
   children: NavItem[]
+} 
+
+export type NavChild = NavItem | NavSubGroupDef
+
+export interface NavGroupDef {
+  group: string
+  children: NavChild[]
+}
+
+export function isNavItem(item: NavChild): item is NavItem {
+  return 'to' in item
+}
+
+export function flattenNavChildren(children: NavChild[]): NavItem[] {
+  return children.flatMap(child => isNavItem(child) ? [child] : child.children)
 }
 
 export const NAV_GROUPS: NavGroupDef[] = [
@@ -44,11 +59,12 @@ export const NAV_GROUPS: NavGroupDef[] = [
 export const EXTRA_ROUTES: { path: string; element: ReactElement }[] = []
 
 /** 所有 nav 項目攤平 */
-export const ALL_NAV = NAV_GROUPS.flatMap(g => g.children)
+export const ALL_NAV = NAV_GROUPS.flatMap(g => flattenNavChildren(g.children))
 
 /** 所有已定義的 menuKey（供管理介面列出可選項） */
-export const ALL_MENU_KEYS = ALL_NAV.filter(n => n.menuKey).map(n => ({
-  menuKey: n.menuKey!,
-  label: n.label,
-}))
+export const ALL_MENU_KEYS = Array.from(
+  new Map(
+    ALL_NAV.filter(n => n.menuKey).map(n => [n.menuKey!, { menuKey: n.menuKey!, label: n.label }]),
+  ).values(),
+)
 
