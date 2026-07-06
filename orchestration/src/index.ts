@@ -20,8 +20,7 @@ import fs from 'fs/promises';
 import { fileURLToPath } from 'url';
 import { httpLog, LOGS_DIR } from './logger.js';
 
-import { HOST, PORT, SESSION_ROOT, UPLOAD_ROOT } from './config.js';
-import { assertProductionSecrets } from './config.js';
+import { WebSocketServer, WebSocket } from 'ws';
 import { AgentRegistry } from './orchestrator/agent-registry.js';
 import { A2ARouter } from './orchestrator/a2a-router.js';
 import { SessionStore } from './session/session-store.js';
@@ -37,6 +36,8 @@ import { buildComposeRouter, adminOnlyMiddleware } from './routes/compose.js';
 import { buildTasksRouter } from './routes/tasks.js';
 import { PgTaskStore } from './scheduler/task-store.js';
 import { TaskScheduler } from './scheduler/task-scheduler.js';
+import { HOST, PORT, SESSION_ROOT, UPLOAD_ROOT, API_KEY } from './config.js';
+import { assertProductionSecrets } from './config.js';
 import { PG_CONFIG, PG_ENABLED } from './config.js';
 import { buildInsightsRouter } from './routes/insights.js';
 import { InsightStore } from './services/insight-store.js';
@@ -103,10 +104,12 @@ async function bootstrap() {
   }));
 
   // HTTP 請求日誌（寫入 logs/http.log，4xx/5xx 同時輸出 stdout）
+  // 注意：req.url 會被 Express sub-router 修改為相對路徑，須用 req.originalUrl 記錄完整路徑
   app.use((req, res, next) => {
     const start = Date.now();
+    const originalUrl = req.originalUrl;
     res.on('finish', () => {
-      httpLog.request(req.method, req.url, res.statusCode, Date.now() - start);
+      httpLog.request(req.method, originalUrl, res.statusCode, Date.now() - start);
     });
     next();
   });
@@ -154,6 +157,40 @@ async function bootstrap() {
 
   // ── HTTP 伺服器 ───────────────────────────────────────────────────────────
   const httpServer = createServer(app);
+
+  // ── WebSocket 伺服器（/api/ws）────────────────────────────────────────────
+  // 前端用於維持連線狀態（wsConnected）及未來即時推播；
+  // 透過應用層 ping/pong 防止代理或防火牆因閒置中斷連線
+  const wss = new WebSocketServer({ server: httpServer, path: '/api/ws' });
+  wss.on('connection', (ws: WebSocket, req) => {
+    const url = new URL(req.url ?? '', `http://${req.headers.host ?? 'localhost'}`);
+    const clientKey = url.searchParams.get('apiKey') ?? '';
+    // API_KEY 未設定（開發模式）或匹配時放行，否則拒絕
+    if (API_KEY && clientKey !== API_KEY) {
+      ws.close(4401, 'Unauthorized');
+      return;
+    }
+
+    // 每 25 秒送出 ping，防止閒置斷線
+    const pingTimer = setInterval(() => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+      }
+    }, 25_000);
+
+    ws.on('message', (data: Buffer | string) => {
+      try {
+        const msg = JSON.parse(data.toString()) as { type: string };
+        if (msg.type === 'pong') return; // 客戶端回應 ping，連線存活
+      } catch { /* ignore non-JSON */ }
+    });
+
+    ws.on('close', () => clearInterval(pingTimer));
+    ws.on('error', () => clearInterval(pingTimer));
+
+    // 送出連線確認（前端接收後設 wsConnected = true）
+    ws.send(JSON.stringify({ type: 'connected', ts: Date.now() }));
+  });
 
   httpServer.listen(PORT, HOST, () => {
     console.log(`[nanoclaw-pi] Orchestrator running at http://${HOST}:${PORT}`);

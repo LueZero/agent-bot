@@ -134,6 +134,9 @@ export default function ChatPage() {
   const [streamContent, setStreamContent] = useState('')
   const [streamError, setStreamError] = useState<string | null>(null)
 
+  // 記錄 sending 持續秒數，用於慢回應提示（代理人閒置/冷啟動時警示使用者）
+  const [sendingElapsed, setSendingElapsed] = useState(0)
+
   // Trace state
   const [liveTrace, setLiveTrace] = useState<TraceEvent[]>([])
   const liveTraceRef = useRef<TraceEvent[]>([])
@@ -248,15 +251,8 @@ export default function ChatPage() {
   // 初次掛載時載入 agents
   useEffect(() => { loadAgents() }, [loadAgents])
 
-  // apiConnected 從 false 轉 true（orchestrator/agents 容器後來才啟動）時，
-  // 若 agents 尚未載入（清單為空），自動重試
+  // apiConnected 狀態追蹤 ref（在 loadSessions 定義後的 useEffect 中使用）
   const prevApiConnectedRef = useRef(false)
-  useEffect(() => {
-    if (apiConnected && !prevApiConnectedRef.current && agents.length === 0) {
-      loadAgents()
-    }
-    prevApiConnectedRef.current = apiConnected
-  }, [apiConnected, agents.length, loadAgents])
 
   const loadSessions = useCallback(async (agentId?: string) => {
     try {
@@ -271,6 +267,17 @@ export default function ChatPage() {
   }, [])
 
   useEffect(() => { loadSessions(selectedAgentId || undefined) }, [loadSessions, selectedAgentId])
+
+  // apiConnected 從 false 轉 true 時（Orchestrator/容器重啟後恢復）：
+  // 無條件重新載入 agents + sessions，確保前端狀態與伺服器同步，
+  // 避免使用過期的 endpoint 或遺失的 session 導致串流失效
+  useEffect(() => {
+    if (apiConnected && !prevApiConnectedRef.current) {
+      loadAgents()
+      loadSessions(selectedAgentId || undefined)
+    }
+    prevApiConnectedRef.current = apiConnected
+  }, [apiConnected, loadAgents, loadSessions, selectedAgentId])
 
   useEffect(() => {
     if (!activeSession) return
@@ -347,6 +354,14 @@ export default function ChatPage() {
     el.style.height = 'auto'
     el.style.height = `${Math.min(el.scrollHeight, 128)}px`
   }, [input])
+
+  // 追蹤 sending 等待時間，用於顯示慢回應提示（代理人閒置/冷啟動場景）
+  useEffect(() => {
+    if (!sending) { setSendingElapsed(0); return }
+    const start = Date.now()
+    const id = setInterval(() => setSendingElapsed(Math.floor((Date.now() - start) / 1000)), 1000)
+    return () => clearInterval(id)
+  }, [sending])
 
   const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? [])
@@ -818,7 +833,13 @@ export default function ChatPage() {
       setActiveSession(newItem)
       setMessages([])
       setStreamContent('')
-    } catch { /* ignore */ }
+    } catch (err: any) {
+      const msg: string = err?.message ?? ''
+      const friendly = msg.includes('ECONNREFUSED') || msg.includes('unreachable') || msg.includes('502')
+        ? `代理人容器無法連線，請確認「${agentId}」服務是否已啟動（${msg}）`
+        : `建立會話失敗：${msg || '未知錯誤'}`
+      setStreamError(friendly)
+    }
   }
 
   const handleDeleteSession = async (id: string, e: React.MouseEvent) => {
@@ -1205,6 +1226,23 @@ export default function ChatPage() {
               record={{ events: liveTrace, startedAt: traceStartedAtRef.current }}
               isLive
             />
+          )}
+
+          {/* 等待代理人回應（sending 中但尚無串流內容與 trace） */}
+          {sending && !streamContent && liveTrace.length === 0 && (
+            <div className="flex justify-start animate-fade-in">
+              <div className="max-w-[82%] rounded-2xl rounded-tl-sm px-4 py-2.5 bg-th-surface border border-th-border-2 shadow-card-md">
+                <p className="text-[11px] text-th-text-3 flex items-center gap-1.5">
+                  <Loader2 size={11} className="animate-spin flex-shrink-0" />
+                  {sendingElapsed < 5 ? '連線中…' : sendingElapsed < 15 ? `等待代理人回應… (${sendingElapsed}s)` : `代理人回應較慢 (${sendingElapsed}s)`}
+                </p>
+                {sendingElapsed >= 15 && (
+                  <p className="text-[10px] text-amber-500 mt-1">
+                    代理人可能正在啟動，請稍候或點擊 ⬛ 停止後重試
+                  </p>
+                )}
+              </div>
+            </div>
           )}
 
           {/* 串流回應 */}

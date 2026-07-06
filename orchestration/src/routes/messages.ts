@@ -145,6 +145,8 @@ export function buildMessagesRouter(
 
     // 轉發到遠端 Orchestrator（用同一 sessionId）
     if (session.remoteOrchestrator) {
+      const remoteAbort = new AbortController();
+      const remoteConnectTimer = setTimeout(() => remoteAbort.abort(), 45_000);
       try {
         // 遠端 session 的 attachmentIds 已是遠端的 fileId（小客端上傳時 proxy 到遠端並回傳遠端 ID）
         const sendBody = JSON.stringify({
@@ -158,7 +160,9 @@ export function buildMessagesRouter(
           method: 'POST',
           headers: remoteHeaders,
           body: sendBody,
+          signal: remoteAbort.signal,
         });
+        clearTimeout(remoteConnectTimer);
         // Auto-heal：遠端 Orchestrator 重啟後 session 可能從 sessions.json 遺失
         // 嘗試在遠端重建 session 後重試
         if (resp.status === 404) {
@@ -178,7 +182,16 @@ export function buildMessagesRouter(
         }
         return pipeSSE(resp, sessionId, res, sessionStore, req, session.agentId);
       } catch (err: any) {
-        res.write(`data: ${JSON.stringify({ type: 'error', message: err.message, sessionId })}\n\n`);
+        clearTimeout(remoteConnectTimer);
+        const errMsg: string = (err as Error).message ?? String(err);
+        const isTimeout = (err as Error).name === 'AbortError';
+        const isConnRefused = errMsg.includes('ECONNREFUSED') || errMsg.includes('ENOTFOUND') || errMsg.includes('ECONNRESET');
+        const friendlyMsg = isTimeout
+          ? '遠端 Orchestrator 連線逾時，請確認服務是否正在執行'
+          : isConnRefused
+            ? `遠端 Orchestrator 無法連線（${session.remoteOrchestrator}），請確認服務是否已啟動`
+            : errMsg;
+        res.write(`data: ${JSON.stringify({ type: 'error', message: friendlyMsg, sessionId })}\n\n`);
         return res.end();
       }
     }
@@ -194,12 +207,17 @@ export function buildMessagesRouter(
 
     // 轉發到本機 Agent HTTP Runner（主 runner 或 participant runner）
     if (effectiveEndpoint) {
+      // 45 秒連線逾時：防止代理人容器閒置/冷啟動時 fetch 無限等待導致前端 sending 僵死
+      const agentAbort = new AbortController();
+      const agentConnectTimer = setTimeout(() => agentAbort.abort(), 45_000);
       try {
         let resp = await fetch(`${effectiveEndpoint}/sessions/${sessionId}/prompt/stream`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ message, attachments }),
+          signal: agentAbort.signal,
         });
+        clearTimeout(agentConnectTimer); // 已取得回應標頭，清除連線逾時計時器
         // Auto-heal：Runner 重啟後 session 不在記憶體中（或 JSONL 遺失）→ 404
         // 自動重建 session 後重試，使用者可繼續對話（歷史從 JSONL 還原或重新開始）
         if (resp.status === 404) {
@@ -227,7 +245,16 @@ export function buildMessagesRouter(
         }
         return pipeSSE(resp, sessionId, res, sessionStore, req, effectiveAgentId);
       } catch (err: any) {
-        res.write(`data: ${JSON.stringify({ type: 'error', message: err.message, sessionId })}\n\n`);
+        clearTimeout(agentConnectTimer);
+        const errMsg: string = (err as Error).message ?? String(err);
+        const isTimeout = (err as Error).name === 'AbortError';
+        const isConnRefused = errMsg.includes('ECONNREFUSED') || errMsg.includes('ENOTFOUND') || errMsg.includes('ECONNRESET');
+        const friendlyMsg = isTimeout
+          ? '代理人連線逾時（45 秒），代理人可能正在啟動中，請稍後重試'
+          : isConnRefused
+            ? `代理人容器無法連線（${effectiveEndpoint}），請確認服務是否已啟動`
+            : errMsg;
+        res.write(`data: ${JSON.stringify({ type: 'error', message: friendlyMsg, sessionId })}\n\n`);
         return res.end();
       }
     }

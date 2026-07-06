@@ -64,6 +64,11 @@ function createWsConnection(
     ws.onmessage = (e) => {
       try {
         const msg = JSON.parse(e.data as string) as { type: string; data?: unknown }
+        // 回應伺服器的 ping，維持連線存活
+        if (msg.type === 'ping') {
+          if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'pong' }))
+          return
+        }
         onEvent(msg)
       } catch { /* ignore */ }
     }

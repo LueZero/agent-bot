@@ -10,6 +10,7 @@ export default defineConfig({
       "/api/orchestration": {
         target: "http://localhost:9000",
         changeOrigin: true,
+        ws: true,
         rewrite: (path) => path.replace(/^\/api\/orchestration/, ""),
       },
       // nanoclaw-pi-api (members / auth / permissions)
