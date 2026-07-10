@@ -3,6 +3,7 @@ import { api, type SessionListItem, type ChatMessage, type AgentInfo, type Uploa
 import {
   Send, Plus, Trash2, MessageSquare, ChevronLeft, Loader2, Bot,
   ChevronDown, Wrench, Brain, AlertCircle, ChevronUp, Zap, Paperclip, X, FileText, Download, DatabaseZap, Image, Eye, CalendarClock, StopCircle, Sparkles,
+  Folder, FolderOpen,
 } from 'lucide-react'
 import SchedulerPanel from './SchedulerPanel'
 import { useAuth } from '../../context/AuthContext'
@@ -1071,44 +1072,29 @@ export default function ChatPage() {
               <Loader2 size={13} strokeWidth={1.8} className={workspaceFiles === null ? 'animate-spin' : ''} />
             </button>
           </div>
-          <div className="max-h-32 overflow-y-auto py-1">
+          <div className="max-h-48 overflow-y-auto py-1">
             {(!workspaceFiles || workspaceFiles.length === 0) && (
               <p className="px-3 py-2 text-[11px] text-th-text-3">
                 {workspaceFiles === null ? '載入中…' : !activeSession ? '請先建立會話' : 'AI 尚未產出任何檔案'}
               </p>
             )}
-            {workspaceFiles && workspaceFiles.map(f => (
-              <div
-                key={f.relativePath}
-                className="flex items-center gap-1.5 px-3 py-1.5 hover:bg-th-hover transition-colors group"
-              >
-                <FileText size={12} className="flex-shrink-0 text-th-primary" />
-                <span className="flex-1 text-[11px] text-th-text truncate min-w-0" title={f.relativePath}>{f.name}</span>
-                <span className="text-[10px] text-th-text-3 flex-shrink-0">{formatBytes(f.size)}</span>
-                <button
-                  onClick={() => activeSession && downloadWithAuth(api.piWorkspaceDownloadUrl(activeSession.id, f.relativePath, activeSession.agentId), f.name)}
-                  className="opacity-0 group-hover:opacity-100 p-0.5 rounded text-th-text-3 hover:text-th-primary transition-all flex-shrink-0"
-                  title="下載"
-                >
-                  <Download size={11} />
-                </button>
-                <button
-                  onClick={async () => {
-                    if (!activeSession) return
-                    try {
-                      await api.piWorkspaceFileDelete(activeSession.id, f.relativePath, activeSession.agentId)
-                      setWorkspaceFiles(prev => prev ? prev.filter(x => x.relativePath !== f.relativePath) : prev)
-                    } catch {
-                      setStreamError(`刪除失敗：${f.name}`)
-                    }
-                  }}
-                  className="opacity-0 group-hover:opacity-100 p-0.5 rounded text-th-text-3 hover:text-red-500 transition-all flex-shrink-0"
-                  title="刪除"
-                >
-                  <X size={11} />
-                </button>
-              </div>
-            ))}
+            {workspaceFiles && workspaceFiles.length > 0 && activeSession && (
+              <WorkspaceFileTree
+                files={workspaceFiles}
+                sessionId={activeSession.id}
+                agentId={activeSession.agentId ?? ''}
+                onDelete={(deletedPath, isDir) => {
+                  if (isDir) {
+                    setWorkspaceFiles(prev => prev
+                      ? prev.filter(x => !x.relativePath.startsWith(deletedPath + '/') && x.relativePath !== deletedPath)
+                      : prev)
+                  } else {
+                    setWorkspaceFiles(prev => prev ? prev.filter(x => x.relativePath !== deletedPath) : prev)
+                  }
+                }}
+                onError={msg => setStreamError(msg)}
+              />
+            )}
           </div>
         </div>
       </aside>
@@ -2162,6 +2148,157 @@ function InsightModal({
           </button>
         </div>
       </div>
+    </div>
+  )
+}
+
+// ── Workspace File Tree ───────────────────────────────────────────────────────
+
+type FileTreeNode =
+  | { type: 'file'; name: string; relativePath: string; size: number }
+  | { type: 'dir'; name: string; relativePath: string; children: FileTreeNode[] }
+
+function buildFileTree(files: WorkspaceFile[]): FileTreeNode[] {
+  const result: FileTreeNode[] = []
+  const dirIndex = new Map<string, { type: 'dir'; name: string; relativePath: string; children: FileTreeNode[] }>()
+
+  const getOrCreateDir = (parts: string[]): { type: 'dir'; name: string; relativePath: string; children: FileTreeNode[] } => {
+    const key = parts.join('/')
+    if (dirIndex.has(key)) return dirIndex.get(key)!
+    const node = { type: 'dir' as const, name: parts[parts.length - 1], relativePath: key, children: [] }
+    dirIndex.set(key, node)
+    if (parts.length === 1) {
+      result.push(node)
+    } else {
+      const parent = getOrCreateDir(parts.slice(0, -1))
+      parent.children.push(node)
+    }
+    return node
+  }
+
+  for (const f of files) {
+    const parts = f.relativePath.split('/')
+    if (parts.length === 1) {
+      result.push({ type: 'file', name: f.name, relativePath: f.relativePath, size: f.size })
+    } else {
+      const parent = getOrCreateDir(parts.slice(0, -1))
+      parent.children.push({ type: 'file', name: f.name, relativePath: f.relativePath, size: f.size })
+    }
+  }
+
+  return result
+}
+
+function WorkspaceFileTree({ files, sessionId, agentId, onDelete, onError }: {
+  files: WorkspaceFile[]
+  sessionId: string
+  agentId: string
+  onDelete: (path: string, isDir: boolean) => void
+  onError: (msg: string) => void
+}) {
+  const tree = useMemo(() => buildFileTree(files), [files])
+  return (
+    <div>
+      {tree.map(node => (
+        <WorkspaceTreeNode
+          key={node.relativePath}
+          node={node}
+          depth={0}
+          sessionId={sessionId}
+          agentId={agentId}
+          onDelete={onDelete}
+          onError={onError}
+        />
+      ))}
+    </div>
+  )
+}
+
+function WorkspaceTreeNode({ node, depth, sessionId, agentId, onDelete, onError }: {
+  node: FileTreeNode
+  depth: number
+  sessionId: string
+  agentId: string
+  onDelete: (path: string, isDir: boolean) => void
+  onError: (msg: string) => void
+}) {
+  const [expanded, setExpanded] = useState(true)
+  const pl = `${10 + depth * 10}px`
+
+  if (node.type === 'file') {
+    return (
+      <div
+        className="group flex items-center gap-1 py-1 hover:bg-th-hover transition-colors"
+        style={{ paddingLeft: pl, paddingRight: '6px' }}
+      >
+        <FileText size={11} className="flex-shrink-0 text-th-primary" />
+        <span className="flex-1 text-[11px] text-th-text truncate min-w-0" title={node.relativePath}>{node.name}</span>
+        <span className="text-[10px] text-th-text-3 flex-shrink-0 tabular-nums">{formatBytes(node.size)}</span>
+        <button
+          onClick={() => downloadWithAuth(api.piWorkspaceDownloadUrl(sessionId, node.relativePath, agentId), node.name)}
+          className="opacity-0 group-hover:opacity-100 p-0.5 rounded text-th-text-3 hover:text-th-primary transition-all flex-shrink-0"
+          title="下載"
+        >
+          <Download size={10} />
+        </button>
+        <button
+          onClick={async () => {
+            try {
+              await api.piWorkspaceFileDelete(sessionId, node.relativePath, agentId)
+              onDelete(node.relativePath, false)
+            } catch {
+              onError(`刪除失敗：${node.name}`)
+            }
+          }}
+          className="opacity-0 group-hover:opacity-100 p-0.5 rounded text-th-text-3 hover:text-red-500 transition-all flex-shrink-0"
+          title="刪除檔案"
+        >
+          <X size={10} />
+        </button>
+      </div>
+    )
+  }
+
+  return (
+    <div>
+      <div
+        className="group flex items-center gap-1 py-1 hover:bg-th-hover transition-colors cursor-pointer"
+        style={{ paddingLeft: pl, paddingRight: '6px' }}
+        onClick={() => setExpanded(v => !v)}
+      >
+        {expanded
+          ? <FolderOpen size={11} className="flex-shrink-0 text-amber-500" />
+          : <Folder size={11} className="flex-shrink-0 text-amber-500" />
+        }
+        <span className="flex-1 text-[11px] font-medium text-th-text truncate min-w-0">{node.name}</span>
+        <ChevronDown size={9} className={clsx('text-th-text-3 transition-transform flex-shrink-0 mr-0.5', !expanded && '-rotate-90')} />
+        <button
+          onClick={async (e) => {
+            e.stopPropagation()
+            try {
+              await api.piWorkspaceFileDelete(sessionId, node.relativePath, agentId)
+              onDelete(node.relativePath, true)
+            } catch {
+              onError(`刪除失敗：${node.name}/`)
+            }
+          }}
+          className="opacity-0 group-hover:opacity-100 p-0.5 rounded text-th-text-3 hover:text-red-500 transition-all flex-shrink-0"
+          title="刪除資料夾"
+        >
+          <Trash2 size={10} />
+        </button>
+      </div>
+      {expanded && node.children.map(child => (
+        <WorkspaceTreeNode
+          key={child.relativePath}
+          node={child}
+          depth={depth + 1}
+          sessionId={sessionId}
+          agentId={agentId}
+          onDelete={onDelete}
+          onError={onError}
+        />
+      ))}
     </div>
   )
 }

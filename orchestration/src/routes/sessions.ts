@@ -75,6 +75,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
             'X-Forwarded-User': userId,
           },
           body: JSON.stringify({ agentId: remoteAgentId, sessionId: session.sessionId }),
+          signal: AbortSignal.timeout(10_000),
         });
 
         if (!remoteResp.ok) {
@@ -109,6 +110,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ sessionId: session.sessionId, userId }),
+          signal: AbortSignal.timeout(10_000),
         });
 
         if (!agentResp.ok) {
@@ -218,7 +220,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
         const qs = requestAgentId ? `?agentId=${encodeURIComponent(requestAgentId)}` : '';
         const r = await fetch(
           `${session.remoteOrchestrator}/api/sessions/${sessionId}/messages${qs}`,
-          { headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId } },
+          { headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId }, signal: AbortSignal.timeout(8_000) },
         );
         if (!r.ok) return res.json([]);
         const data = await r.json() as unknown;
@@ -231,7 +233,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     const endpoint = session.agentEndpoint;
     if (!endpoint) return res.json([]);
     try {
-      const r = await fetch(`${endpoint}/sessions/${sessionId}/messages`);
+      const r = await fetch(`${endpoint}/sessions/${sessionId}/messages`, { signal: AbortSignal.timeout(8_000) });
       if (!r.ok) return res.json([]);
       const data = await r.json() as unknown;
       return res.json(Array.isArray(data) ? data : []);
@@ -258,6 +260,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-A2A-Secret': process.env.A2A_SHARED_SECRET ?? '' },
         body: JSON.stringify({ message: content, userId }),
+        signal: AbortSignal.timeout(30_000),
       });
       if (!r.ok) {
         const txt = await r.text();
@@ -282,7 +285,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
       try {
         const r = await fetch(
           `${session.remoteOrchestrator}/api/sessions/${req.params.id}/stats`,
-          { headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId } },
+          { headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId }, signal: AbortSignal.timeout(8_000) },
         );
         if (!r.ok) return res.json({ sessionId: req.params.id, contextUsage: null });
         return res.json(await r.json());
@@ -294,7 +297,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     const endpoint = session.agentEndpoint;
     if (!endpoint) return res.json({ sessionId: req.params.id, contextUsage: null });
     try {
-      const r = await fetch(`${endpoint}/sessions/${req.params.id}/stats`);
+      const r = await fetch(`${endpoint}/sessions/${req.params.id}/stats`, { signal: AbortSignal.timeout(8_000) });
       if (!r.ok) return res.json({ sessionId: req.params.id, contextUsage: null });
       return res.json(await r.json());
     } catch {
@@ -318,7 +321,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
       try {
         const r = await fetch(
           `${session.remoteOrchestrator}/api/sessions/${req.params.id}/workspace`,
-          { headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId } },
+          { headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId }, signal: AbortSignal.timeout(8_000) },
         );
         if (!r.ok) return res.json([]);
         const data = await r.json() as unknown;
@@ -331,7 +334,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     const endpoint = session.agentEndpoint;
     if (!endpoint) return res.json([]);
     try {
-      const r = await fetch(`${endpoint}/sessions/${req.params.id}/workspace`);
+      const r = await fetch(`${endpoint}/sessions/${req.params.id}/workspace`, { signal: AbortSignal.timeout(8_000) });
       if (!r.ok) return res.json([]);
       const data = await r.json() as unknown;
       return res.json(Array.isArray(data) ? data : []);
@@ -353,17 +356,22 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
 
     // 跨主機 session：remoteOrchestrator 優先
     if (session.remoteOrchestrator) {
+      // 只對「連線建立」設 15 s timeout（headers 到手後清除，不中斷大檔案傳輸）
+      const ac = new AbortController();
+      const connectTimer = setTimeout(() => ac.abort(), 15_000);
       try {
         const r = await fetch(
           `${session.remoteOrchestrator}/api/sessions/${req.params.id}/workspace/${relPath}`,
-          { headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId } },
+          { headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId }, signal: ac.signal },
         );
+        clearTimeout(connectTimer);
         if (!r.ok) return res.status(r.status).json({ error: 'File not found' });
         res.setHeader('Content-Type', r.headers.get('content-type') ?? 'application/octet-stream');
         const cd = r.headers.get('content-disposition');
         if (cd) res.setHeader('Content-Disposition', cd);
         (r.body as any)?.pipe(res) ?? res.end();
       } catch (err: unknown) {
+        clearTimeout(connectTimer);
         res.status(502).json({ error: err instanceof Error ? err.message : 'Remote unreachable' });
       }
       return;
@@ -371,14 +379,19 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
 
     const endpoint = session.agentEndpoint;
     if (!endpoint) return res.status(503).json({ error: 'No agent endpoint' });
+    // 只對「連線建立」設 15 s timeout（headers 到手後清除，不中斷大檔案傳輸）
+    const ac = new AbortController();
+    const connectTimer = setTimeout(() => ac.abort(), 15_000);
     try {
-      const r = await fetch(`${endpoint}/sessions/${req.params.id}/workspace/${relPath}`);
+      const r = await fetch(`${endpoint}/sessions/${req.params.id}/workspace/${relPath}`, { signal: ac.signal });
+      clearTimeout(connectTimer);
       if (!r.ok) return res.status(r.status).json({ error: 'File not found' });
       res.setHeader('Content-Type', r.headers.get('content-type') ?? 'application/octet-stream');
       const cd = r.headers.get('content-disposition');
       if (cd) res.setHeader('Content-Disposition', cd);
       (r.body as any)?.pipe(res) ?? res.end();
     } catch (err: unknown) {
+      clearTimeout(connectTimer);
       res.status(502).json({ error: err instanceof Error ? err.message : 'Runner unreachable' });
     }
   });
@@ -405,6 +418,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
           method: 'POST',
           headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId },
           body: form as any,
+          signal: AbortSignal.timeout(60_000),
         });
         if (!r.ok) {
           const errText = await r.text();
@@ -452,7 +466,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
       try {
         const r = await fetch(
           `${session.remoteOrchestrator}/api/sessions/${sessionId}/files`,
-          { headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId } },
+          { headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId }, signal: AbortSignal.timeout(8_000) },
         );
         if (!r.ok) return res.json([]);
         const data = await r.json() as unknown;
@@ -479,17 +493,23 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     }
 
     // 跨主機 session：proxy 到遠端 Orchestrator 下載
+    // 只對「連線建立」設 15 s timeout（headers 到手後清除，不中斷大檔案傳輸）
     if (session.remoteOrchestrator) {
+      const ac = new AbortController();
+      const connectTimer = setTimeout(() => ac.abort(), 15_000);
       try {
         const r = await fetch(`${session.remoteOrchestrator}/api/files/${fileId}`, {
           headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId },
+          signal: ac.signal,
         });
+        clearTimeout(connectTimer);
         if (!r.ok) return res.status(r.status).json({ error: 'File not found' });
         res.setHeader('Content-Type', r.headers.get('content-type') ?? 'application/octet-stream');
         const cd = r.headers.get('content-disposition');
         if (cd) res.setHeader('Content-Disposition', cd);
         (r.body as any)?.pipe(res) ?? res.end();
       } catch (err: any) {
+        clearTimeout(connectTimer);
         return res.status(502).json({ error: err.message });
       }
       return;
@@ -565,7 +585,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
       try {
         const r = await fetch(
           `${session.remoteOrchestrator}/api/sessions/${req.params.id}/workspace/${relPath}${agentId ? `?agentId=${encodeURIComponent(agentId)}` : ''}`,
-          { method: 'DELETE', headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId } },
+          { method: 'DELETE', headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId }, signal: AbortSignal.timeout(8_000) },
         );
         if (!r.ok) return res.status(r.status).json({ error: 'Delete failed' });
         return res.json({ ok: true });
@@ -579,7 +599,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     try {
       const r = await fetch(
         `${endpoint}/sessions/${req.params.id}/workspace/${relPath}`,
-        { method: 'DELETE' },
+        { method: 'DELETE', signal: AbortSignal.timeout(8_000) },
       );
       if (!r.ok) return res.status(r.status).json({ error: 'Delete failed' });
       return res.json({ ok: true });

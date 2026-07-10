@@ -85,7 +85,9 @@ export function createWorkspaceRouter(): express.Router {
     if (!isPathInside(wsDir, absPath))
       return res.status(403).json({ error: 'Access denied' });
     try {
-      await fs.rm(absPath, { force: false });
+      const stat = await fs.stat(absPath).catch(() => null);
+      if (!stat) return res.status(404).json({ error: 'Not found' });
+      await fs.rm(absPath, { recursive: stat.isDirectory(), force: true });
       agentLog('INFO', sessionId, `workspace:delete ${relPath}`);
       res.json({ ok: true });
     } catch {
