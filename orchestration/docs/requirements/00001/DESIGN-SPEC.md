@@ -30,11 +30,27 @@ function userWorkspaceDir(userId: string): string {
 }
 ```
 
-`read_shared_file` 工具（`container/runner/src/tools/read-shared-file.ts`）同樣以 userId 限定讀取範圍：
+`list_shared_files` 工具（`container/runner/src/tools/list-shared-files.ts`）與 `read_shared_file` 工具（`container/runner/src/tools/read-shared-file.ts`）同樣以 userId 限定存取範圍：
 
 ```typescript
+// list_shared_files：只掃描目前使用者的目錄，不會列出其他使用者的檔案
 const userSharedDir = path.resolve(path.join(SHARED_DIR, safe));
+const files = await scanDir(userSharedDir);  // 只掃 /shared/<userId>/
+
+// read_shared_file：沙盒拒絕路徑超出 /shared/<userId>/
+if (!absPath.startsWith(userSharedDir + path.sep) && absPath !== userSharedDir) {
+  return { error: '無存取權限：路徑超出允許範圍。' };
+}
 // SHARED_DIR = /shared，對應 Pi 的 data/workspace/uploads/<userId>/
+```
+
+`link_workspace_file` 工具（`container/runner/src/tools/link-workspace-file.ts`）的 workspace 沙盒同樣使用 `path.sep` 尾端檢查，與 `write_workspace_file` 保持一致：
+
+```typescript
+// 正確：加上 path.sep 防止 /workspace/userId123extra/ 繞過
+if (!absPath.startsWith(path.resolve(userWsDir) + path.sep) && absPath !== path.resolve(userWsDir)) {
+  return { error: '錯誤：路徑超出 workspace 範圍。' };
+}
 ```
 
 每位使用者的 workspace 和上傳檔案**完全隔離**，不同使用者無法互相存取。

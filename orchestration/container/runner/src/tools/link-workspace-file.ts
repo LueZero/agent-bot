@@ -98,7 +98,7 @@ export function makeLinkWorkspaceFileTool(userId: string, sessionId: string): To
       }
 
       const absPath = path.resolve(userWsDir, relPath);
-      if (!absPath.startsWith(path.resolve(userWsDir))) {
+      if (!absPath.startsWith(path.resolve(userWsDir) + path.sep) && absPath !== path.resolve(userWsDir)) {
         return {
           content: [{ type: 'text' as const, text: '錯誤：路徑超出 workspace 範圍。' }],
           details: { isError: true },

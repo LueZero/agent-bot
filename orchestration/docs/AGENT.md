@@ -270,9 +270,10 @@ export default [tool1, tool2, tool3];
 | `find` | 查找檔案 |
 | `ls` | 列出目錄 |
 | `delegate_agent` | 委派子任務給其他代理人（系統自動注入）|
-| `read_shared_file` | 讀取共享檔案 |
-| `link_workspace_file` | 插入檔案連結 |
-| `write_workspace_file` | 寫入工作區檔案 |
+| `list_shared_files` | 列出使用者已上傳的所有共享檔案（路徑＋大小）；系統自動注入 |
+| `read_shared_file` | 讀取共享檔案內容；超過 200KB 只回傳前段 |
+| `link_workspace_file` | 取得 workspace 檔案的顯示標記與下載連結 |
+| `write_workspace_file` | 將文字或二進位內容寫入 workspace 目錄 |
 | `subagent` | 在容器內 spawn 子代理人進程（需安裝 `pi-subagents`，base image 已預裝）|
 
 ---

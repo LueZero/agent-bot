@@ -124,7 +124,7 @@ A2A 目前是節點級信任：只要 `X-A2A-Secret` 正確，Orchestrator 會�
 | 即時串流回應 | ✅ | ✅ | SSE pipe；TraceCard 顯示思考/工具/委派過程 |
 | 提示模板 | ✅ | ⏳ | Runner `/agent/prompts`；Orchestrator proxy；前端 `/` autocomplete 待實作 |
 | 壓縮 | ✅ | ✅ | Runner SSE `compaction_start/end`；自動壓縮設定依 `contextWindow` 縮放；截斷偵測 `truncated`；前台 TraceCard + 截斷警告 banner；詳見 [COMPACTION.md](./COMPACTION.md) |
-| 檔案上傳與下載 | ✅ | ✅ | session-bound 上傳（`/api/sessions/:id/files`）；跨主機上傳會帶 `sessionId` 存到遠端；workspace 依 `?agentId=` 路由 |
+| 檔案上傳與下載 | ✅ | ✅ | session-bound 上傳（`/api/sessions/:id/files`）；跨主機上傳會帶 `sessionId` 存到遠端；workspace 依 `?agentId=` 路由；`list_shared_files` 工具供 AI 列出已上傳檔案，`SecureResourceLoader` 注入 `FILE_TOOLS_HINT` / `WORKSPACE_TOOLS_HINT` 規範工具使用行為 |
 
 ---
 

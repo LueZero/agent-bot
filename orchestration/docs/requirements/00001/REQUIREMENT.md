@@ -91,6 +91,7 @@ Pi 和本機 runner 挂載同一個 `/shared` 目錄，不需物理複製。直�
   - **跨主機目標**：讀取檔案內容，上傳到遠端 `POST /api/files/upload`，取得遠端 `fileId` 和 `storagePath`，計算 `containerPath = /shared/<remoteStoragePath>`
 - 兩種情況都填入 `resolvedAttachments`，A2ARouter 帶進 runner 的 `/prompt` 或 `/prompt/stream` 請求
 - Runner 呼叫 `appendAttachmentHint()` 在訊息末段附加 `[附件] 路徑：... 使用 read_shared_file 讀取` 提示；`setSessionAttachments` 同步存附件供 delegate tool 使用
+- AI 也可主動呼叫 `list_shared_files`（無參數）列出當前使用者所有已上傳檔案，`SecureResourceLoader` 的 `FILE_TOOLS_HINT` 已注入 system prompt 指引此行為
 
 #### 狀態：✅ 符合（2026-06-12 更新實作）
 

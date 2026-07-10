@@ -25,7 +25,7 @@ export function makeReadSharedFileTool(userId: string): ToolDefinition {
   return {
     name: 'read_shared_file',
     label: '讀取上傳檔案',
-    description: '讀取使用者附加的檔案內容。path 填訊息中的完整路徑。文字格式可完整讀取，超過 200KB 只回傳前段。',
+    description: '讀取使用者附加的檔案內容。path 填訊息中的完整路徑，或先用 list_shared_files 取得路徑後再讀。文字格式可完整讀取，超過 200KB 只回傳前段。',
     parameters: Type.Object({
       path: Type.String({ description: '檔案完整路徑，例如訊息中列出的路徑' }),
     }),
