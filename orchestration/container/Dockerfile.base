@@ -27,6 +27,7 @@ RUN apk add --no-cache \
     curl \
     tzdata \
     procps \
+    su-exec \
     && cp /usr/share/zoneinfo/$TZ /etc/localtime \
     && echo $TZ > /etc/timezone
 
@@ -36,9 +37,10 @@ RUN mkdir -p \
     /workspace \
     /sessions \
     /shared \
+    /logs/agents \
     /agent-config/skills \
     /agent-config/extensions \
-    && chown -R node:node /app /workspace /sessions /agent-config
+    && chown -R node:node /app /workspace /sessions /agent-config /logs
 
 # 複製 entrypoint（root 身份）
 COPY entrypoint.sh /entrypoint.sh
@@ -61,6 +63,9 @@ RUN ./node_modules/.bin/tsc
 
 # 刪除 devDependencies，減小 image 大小
 RUN npm prune --omit=dev
+
+# 切回 root，讓 entrypoint 可建立 volume 目錄並修正擁有權，再降權為 node 執行
+USER root
 
 EXPOSE 9999
 WORKDIR /workspace
