@@ -86,18 +86,46 @@ async function bootstrap() {
   app.use(express.json({ limit: '4mb' }));
 
   // ── Rate Limiting ─────────────────────────────────────────────────────────
-  // 全域：每 15 分鐘最多 300 請求（防止 DoS 基本保護）
+  // 設計原則：
+  //   • /a2a  — 完全不限（Docker 內部服務呼叫，由 A2A_SHARED_SECRET 鑑權）
+  //   • /health — 不限（監控探針）
+  //   • /auth/token — 嚴格（防暴力破解 API Key）
+  //   • /auth/members/login — 由 api server 管控，此處不重複限制
+  //   • /api  — 以 JWT user ID 為 key（多人共用同一 IP 時互不干擾），
+  //             上限 1000/15min ≈ 1.1 req/s，正常監控頁重整不受影響
+  //
+  // 舊設定 300/15min 全 IP 共用會導致：多位使用者 + A2A 內部呼叫 + 監控頁重整
+  // 短時間打爆限制 → 前端全部變「載入中」，DCB 收到 429 無法執行委派任務
+
+  /** 從 Authorization header 安全解析 JWT sub/id（失敗回退 IP） */
+  function extractRateLimitKey(req: import('express').Request): string {
+    const auth = req.headers.authorization;
+    if (auth?.startsWith('Bearer ')) {
+      try {
+        const payload = JSON.parse(
+          Buffer.from(auth.slice(7).split('.')[1], 'base64url').toString(),
+        ) as { sub?: string; id?: string; userId?: string };
+        const uid = payload.sub ?? payload.id ?? payload.userId;
+        if (uid) return `u:${uid}`;
+      } catch { /* fall through */ }
+    }
+    return req.ip ?? 'unknown';
+  }
+
+  // 全域：每位使用者 1000 req / 15min；A2A 與健康檢查豁免
   app.use(rateLimit({
     windowMs: 15 * 60 * 1000,
-    max: 300,
+    max: 1000,
     standardHeaders: true,
     legacyHeaders: false,
+    keyGenerator: extractRateLimitKey,
+    skip: (req) => req.path.startsWith('/a2a') || req.path === '/health',
     message: { error: 'Too many requests, please try again later', code: 'RATE_LIMITED' },
   }));
-  // /auth/token 嚴格限制：每 15 分鐘最多 15 次（防暴力破解 API Key）
+  // /auth/token 嚴格限制：每 IP 15 分鐘最多 30 次（防暴力破解 API Key）
   app.use('/auth/token', rateLimit({
     windowMs: 15 * 60 * 1000,
-    max: 15,
+    max: 30,
     standardHeaders: true,
     legacyHeaders: false,
     message: { error: 'Too many authentication attempts', code: 'AUTH_RATE_LIMITED' },
@@ -158,10 +186,33 @@ async function bootstrap() {
   // ── HTTP 伺服器 ───────────────────────────────────────────────────────────
   const httpServer = createServer(app);
 
+  // SSE 串流長連線相容性設定：
+  //   keepAliveTimeout > nginx/proxy 預設 60s，避免反向代理提前切斷 SSE 連線
+  //   headersTimeout   > keepAliveTimeout，讓 Node.js 先等 keepalive 結束
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout   = 66_000;
+
   // ── WebSocket 伺服器（/api/ws）────────────────────────────────────────────
   // 前端用於維持連線狀態（wsConnected）及未來即時推播；
   // 透過應用層 ping/pong 防止代理或防火牆因閒置中斷連線
   const wss = new WebSocketServer({ server: httpServer, path: '/api/ws' });
+
+  // 連線追蹤：優先使用 JWT user ID（各自獨立），fallback 到 IP（共用環境保護）
+  // key = `user:<uid>` 或 `ip:<address>`
+  const wsConnsByKey = new Map<string, Set<WebSocket>>();
+  const WS_MAX_PER_USER = 6;   // 每個使用者最多 6 條（支援多分頁 + 偶發重整）
+  const WS_MAX_PER_IP   = 30;  // 未認證或無 token 時 IP 限制（辦公室多人共用 NAT 也夠用）
+
+  /** 從 JWT 字串中快速提取 sub/id/userId（不驗簽名，僅用於連線計數） */
+  function extractWsUserId(token: string): string | null {
+    try {
+      const payload = JSON.parse(
+        Buffer.from(token.split('.')[1], 'base64url').toString(),
+      ) as { sub?: string; id?: string; userId?: string };
+      return payload.sub ?? payload.id ?? payload.userId ?? null;
+    } catch { return null; }
+  }
+
   wss.on('connection', (ws: WebSocket, req) => {
     const url = new URL(req.url ?? '', `http://${req.headers.host ?? 'localhost'}`);
     const clientKey = url.searchParams.get('apiKey') ?? '';
@@ -171,25 +222,78 @@ async function bootstrap() {
       return;
     }
 
-    // 每 25 秒送出 ping，防止閒置斷線
-    const pingTimer = setInterval(() => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+    // ── 每使用者 / 每 IP 連線數管控 ─────────────────────────────────────
+    const token = url.searchParams.get('token') ?? '';
+    const uid = token ? extractWsUserId(token) : null;
+    const trackKey = uid ? `user:${uid}` : `ip:${req.socket.remoteAddress ?? 'unknown'}`;
+    const maxConns  = uid ? WS_MAX_PER_USER : WS_MAX_PER_IP;
+
+    if (!wsConnsByKey.has(trackKey)) wsConnsByKey.set(trackKey, new Set());
+    const connSet = wsConnsByKey.get(trackKey)!;
+
+    if (connSet.size >= maxConns) {
+      // 淘汰最舊連線（頁面重整時新連線應接替舊連線，不應讓舊連線佔用配額）
+      const oldest = connSet.values().next().value as WebSocket | undefined;
+      if (oldest) {
+        oldest.close(4429, 'Connection limit reached');
+        connSet.delete(oldest);
       }
-    }, 25_000);
+    }
+    connSet.add(ws);
+
+    const wsCleanup = () => {
+      const set = wsConnsByKey.get(trackKey);
+      if (set) { set.delete(ws); if (set.size === 0) wsConnsByKey.delete(trackKey); }
+    };
+
+    // ── 連線存活偵測（native WS ping/pong + isAlive 模式）────────────────
+    // 問題：應用層 ws.send(ping) 每 10s 一次，當瀏覽器已斷線但 Vite proxy 還沒
+    //       關閉上游連線時，ping 命中死 socket → ECONNABORTED log 噪音。
+    //
+    // 解法：native ws.ping() + isAlive 旗標
+    //   • ws.ping() 使用 WebSocket 協定層 ping frame，瀏覽器自動回 pong（無需 JS）
+    //   • 若上次 ping 沒收到 pong（連線死亡）→ 下次前先 ws.terminate() 主動切斷
+    //   • terminate() 讓 Vite proxy 立即收到 close 事件並關閉上游，避免 proxy 繼續
+    //     轉發資料到死 socket，從根本消除 ECONNABORTED
+    //
+    // 同時保留一個 application-level 'connected' 確認消息，給前端設定 wsConnected=true
+
+    let isAlive = true;
+    ws.on('pong', () => { isAlive = true; });
+
+    const pingTimer = setInterval(() => {
+      if (!isAlive) {
+        // 連線已死亡（上個 ping 沒有收到 pong）→ 直接終止，不再發 ping 到死 socket
+        ws.terminate();
+        return;
+      }
+      isAlive = false;
+      if (ws.readyState === WebSocket.OPEN) {
+        try { ws.ping(); } catch { /* ignore write error on dying socket */ }
+      }
+    }, 20_000); // 20s：既防止防火牆閒置切斷，又不會因頻率過高導致大量 ECONNABORTED
 
     ws.on('message', (data: Buffer | string) => {
       try {
         const msg = JSON.parse(data.toString()) as { type: string };
-        if (msg.type === 'pong') return; // 客戶端回應 ping，連線存活
+        // 相容舊版前端的 application-level pong（若前端同時支援兩種方式）
+        if (msg.type === 'pong') { isAlive = true; return; }
       } catch { /* ignore non-JSON */ }
     });
 
-    ws.on('close', () => clearInterval(pingTimer));
-    ws.on('error', () => clearInterval(pingTimer));
+    ws.on('close', () => { clearInterval(pingTimer); wsCleanup(); });
+    ws.on('error', (err: NodeJS.ErrnoException) => {
+      clearInterval(pingTimer);
+      wsCleanup();
+      // ECONNABORTED / ECONNRESET / EPIPE：瀏覽器分頁關閉的正常斷線，不需記錄
+      if (['ECONNABORTED', 'ECONNRESET', 'EPIPE'].includes(err.code ?? '')) return;
+      console.warn('[WS] Unexpected error:', err.message);
+    });
 
     // 送出連線確認（前端接收後設 wsConnected = true）
-    ws.send(JSON.stringify({ type: 'connected', ts: Date.now() }));
+    try {
+      ws.send(JSON.stringify({ type: 'connected', ts: Date.now() }));
+    } catch { /* client disconnected before initial send */ }
   });
 
   httpServer.listen(PORT, HOST, () => {

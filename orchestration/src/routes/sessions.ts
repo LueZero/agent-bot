@@ -19,9 +19,9 @@ import type { FileService } from '../files/file-service.js';
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_FILE_SIZE_BYTES } });
 
-/** session.userId 可能因舊資料不存在，相容處理：undefined 表示任何使用者均可存取 */
+/** session 所有權檢查：userid 不存在 = 將被 init() 就路過濰的舊 session，拒絕存取（不再用 undefined=allow 遏輯） */
 function sessionBelongsTo(sessionUserId: string | undefined, requestUserId: string): boolean {
-  if (!sessionUserId) return true;
+  if (!sessionUserId) return false; // 無 userId 的 session 不應存在（init 會过濰）
   return sessionUserId === requestUserId;
 }
 import type { AgentRegistry } from '../orchestrator/agent-registry.js';

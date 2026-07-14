@@ -122,6 +122,7 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
         // ── 解析 SSE 串流，把子代理人事件轉為 onUpdate 進度 ───────────────────
         const textParts: string[] = [];
         let usageData: any;
+        let delegationError: string | null = null; // 記錄 delegation_error/agent_error/error 訊息
         const reader = (resp.body as any).getReader?.()
           ?? (await import('stream').then(({ Readable }) => Readable.fromWeb(resp.body as any)));
 
@@ -141,6 +142,9 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
                 const evt = JSON.parse(line.slice(6)) as Record<string, unknown>;
                 _handleDelegateEvent(evt, p.toAgentId, textParts, onUpdate);
                 if (evt.type === 'done') usageData = (evt as any).usage;
+                if (evt.type === 'delegation_error' || evt.type === 'agent_error' || evt.type === 'error') {
+                  delegationError = String(evt.message ?? evt.errorMessage ?? '錯誤');
+                }
               } catch { /* skip malformed */ }
             }
           }
@@ -159,6 +163,9 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
                   const evt = JSON.parse(line.slice(6)) as Record<string, unknown>;
                   _handleDelegateEvent(evt, p.toAgentId, textParts, onUpdate);
                   if (evt.type === 'done') usageData = (evt as any).usage;
+                  if (evt.type === 'delegation_error' || evt.type === 'agent_error' || evt.type === 'error') {
+                    delegationError = String(evt.message ?? evt.errorMessage ?? '錯誤');
+                  }
                 } catch { /* skip */ }
               }
             });
@@ -167,7 +174,14 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
           });
         }
 
+        // 若收到 delegation_error，明確回傳錯誤（isError: true）讓主執行器知道委派失敗
         const result = textParts.join('');
+        if (delegationError !== null) {
+          agentLog('ERROR', fromSessionId, `delegate:error to=${p.toAgentId} traceId=${traceId} error="${delegationError}"`);
+          // 若對話已有部分結果，附帶回傳；否則單純回傳錯誤
+          const partialNote = result.trim() ? `\n\n部分結果：${result}` : '';
+          return { content: text(`委派失敗：${delegationError}${partialNote}`), details: { isError: true } };
+        }
         if (!result.trim()) {
           agentLog('WARN', fromSessionId, `delegate:empty to=${p.toAgentId}`);
           return { content: text('（代理人無回覆內容）'), details: { isError: false } };

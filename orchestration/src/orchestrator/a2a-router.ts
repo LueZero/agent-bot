@@ -144,8 +144,15 @@ export class A2ARouter {
       eventLog.a2a('delegate:start', `${req.fromAgentId} → ${req.toAgentId}`, { session: req.fromSessionId, callId, traceId: req.traceId, prompt: promptPreview });
 
       // 帶 retry 的 prompt 呼叫：當目標 session 正忙（409 SESSION_BUSY）時以退讓間隔重試
+      // 每次 fetch 使用 req.timeoutMs（若設定）或 120s，同時也尊重整體超時
+      // 使用 AbortSignal.any 組合個別 fetch 超時與整體超時，防止 retry 循環超出預期總時長
+      const overallSignal = req.timeoutMs ? AbortSignal.timeout(req.timeoutMs) : undefined;
       let promptResp!: Awaited<ReturnType<typeof fetch>>;
       for (let attempt = 0; attempt <= BUSY_RETRY_DELAYS.length; attempt++) {
+        if (overallSignal?.aborted) break;
+        const fetchSignal = overallSignal
+          ? AbortSignal.any([overallSignal, AbortSignal.timeout(Math.min(req.timeoutMs!, 120000))])
+          : AbortSignal.timeout(120000);
         promptResp = await fetch(`${agentEndpoint}/sessions/${sessionId}/prompt`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -153,9 +160,7 @@ export class A2ARouter {
             message: req.prompt,
             attachments: req.resolvedAttachments,
           }),
-          signal: req.timeoutMs
-            ? AbortSignal.timeout(req.timeoutMs)
-            : AbortSignal.timeout(120000),
+          signal: fetchSignal,
         });
         if (promptResp.status !== 409 || attempt >= BUSY_RETRY_DELAYS.length) break;
         const delay = BUSY_RETRY_DELAYS[attempt];
@@ -255,8 +260,10 @@ export class A2ARouter {
     // ── 建立內部 AbortController ──────────────────────────────────────────────
     // 宣告在 try 之外，確保 catch 區塊也能清除計時器
     // 同時回應外部 signal（client 斷線）與逾時，任一觸發都中止下游 stream
+    // 預設 270s（= DELEGATE_TIMEOUT_MS code default）不得超過 RUNNER_PROMPT_TIMEOUT_MS（300s）避免底層先切斷
+    // 實際運行時 req.timeoutMs 永遠會由 delegate tool 的 DELEGATE_TIMEOUT_MS 填入，此為游水
     const innerAbortCtrl = new AbortController();
-    const streamTimeoutMs = req.timeoutMs ?? 120000;
+    const streamTimeoutMs = req.timeoutMs ?? 270000;
     const streamTimeoutId = setTimeout(() => {
       if (!innerAbortCtrl.signal.aborted) {
         innerAbortCtrl.abort(new Error('A2A stream timeout'));
@@ -346,7 +353,12 @@ export class A2ARouter {
         }
       }, { once: true });
 
+      // settled guard：防止 'end' 與 'error' 同時觸發時 resolve 被呼叫兩次
+      // （雖然 Node.js stream 機制保證兩者互斥，此 guard 使意圖明確且防禦未來變更）
       await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const settle = (fn: () => void) => { if (!settled) { settled = true; fn(); } };
+
         nodeStream.on('data', (chunk: Buffer) => {
           buffer += chunk.toString();
           const lines = buffer.split('\n');
@@ -363,18 +375,16 @@ export class A2ARouter {
               if (evt.type === 'done') {
                 result.usage = (evt as any).usage;
               }
-            } catch { /* skip malformed */ }
+            } catch { /* skip malformed or onEvent error – do not crash stream */ }
           }
         });
-        nodeStream.on('end', resolve);
+        nodeStream.on('end', () => settle(resolve));
         nodeStream.on('error', (err: Error) => {
           // stream 被主動 destroy（超時/斷線）時讓 Promise resolve，
           // 後續再依 innerAbortCtrl.signal.aborted 判斷是否拋出 abort 錯誤
-          if (innerAbortCtrl.signal.aborted) { resolve(); } else { reject(err); }
+          settle(() => { if (innerAbortCtrl.signal.aborted) resolve(); else reject(err); });
         });
       });
-
-      clearTimeout(streamTimeoutId);
 
       // 若串流被中止（超時或外部取消），以錯誤形式傳給外層 catch
       if (innerAbortCtrl.signal.aborted) {
@@ -394,13 +404,29 @@ export class A2ARouter {
       eventLog.a2a('stream', `${req.fromAgentId} -> ${req.toAgentId}`, { session: sessionId, callId, traceId: req.traceId });
       onEvent({ type: 'delegation_end', delegatedTo: req.toAgentId, delegationCallId: callId, result: result.result });
     } catch (err: any) {
-      clearTimeout(streamTimeoutId); // 確保計時器在 error path 也被清除
       result.status = 'error';
       result.errorMessage = err.message;
       eventLog.a2a('delegate:error', `stream ${req.fromAgentId} → ${req.toAgentId}: ${err.message}`, { callId });
       eventLog.a2a('error', `stream ${req.fromAgentId} -> ${req.toAgentId}: ${err.message}`, { callId });
-      onEvent({ type: 'delegation_error', message: err.message, delegatedTo: req.toAgentId, delegationCallId: callId });
+      // delegation_error 事件：catch 中的 onEvent 若拋錯，允許傳播（外層 a2a.ts 會 catch）
+      try {
+        onEvent({ type: 'delegation_error', message: err.message, delegatedTo: req.toAgentId, delegationCallId: callId });
+      } catch { /* onEvent callback 失敗時靜默忽略，確保後續 abort 和 finally 正常執行 */ }
+      // 超時或外部取消時，主動 abort 目標 runner 以釋放 SESSION_BUSY 鎖，
+      // 否則目標 runner 仍繼續執行，下次委派/重試會拿到 409 SESSION_BUSY 並卡住
+      if (localAgent?.endpoint && (innerAbortCtrl.signal.aborted || signal?.aborted)) {
+        fetch(`${localAgent.endpoint}/sessions/${sessionId}/abort`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ reason: 'a2a_stream_timeout' }),
+          signal: AbortSignal.timeout(5000),
+        }).catch((e: Error) => {
+          console.warn(`[A2ARouter] Failed to abort downstream runner (${req.toAgentId}): ${e.message}`);
+        });
+      }
     } finally {
+      // clearTimeout 放在 finally 保證無論 try/catch 哪條路徑都會清除，防止 timer 洩漏
+      clearTimeout(streamTimeoutId);
       result.finishedAt = Date.now();
       this._setResult(callId, result);
       // 不刪除 session：共用 fromSessionId，讓對話歷史保留
@@ -428,8 +454,9 @@ export class A2ARouter {
     }
 
     // 合併外部 signal 與逾時：任一觸發都中止遠端呼叫
+    // 預設與 callStream 保持一致（270s = DELEGATE_TIMEOUT_MS code default）
     const remoteAbortCtrl = new AbortController();
-    const remoteTimeoutMs = req.timeoutMs ?? 120000;
+    const remoteTimeoutMs = req.timeoutMs ?? 270000;
     const remoteTimeoutId = setTimeout(() => {
       if (!remoteAbortCtrl.signal.aborted) {
         remoteAbortCtrl.abort(new Error('remote call timeout'));

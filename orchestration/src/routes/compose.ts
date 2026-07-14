@@ -310,9 +310,12 @@ export function buildComposeRouter() {
     res.flushHeaders();
 
     const send = (event: string, data: unknown) => {
-      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-      // Node.js http response 必須手動 flush 才能即時將 chunk 送出
-      if (typeof (res as any).flush === 'function') (res as any).flush();
+      if (res.writableEnded) return;
+      try {
+        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+        // Node.js http response 必須手動 flush 才能即時將 chunk 送出
+        if (typeof (res as any).flush === 'function') (res as any).flush();
+      } catch { /* ECONNABORTED: client disconnected */ }
     };
 
     send('start', { serviceId, action, env,

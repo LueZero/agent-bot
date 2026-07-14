@@ -18,9 +18,9 @@ import type { SessionStore } from '../session/session-store.js';
 import type { FileService } from '../files/file-service.js';
 import type { AgentStreamEvent } from '../types.js';
 
-/** session.userId 可能因舊資料不存在，相容處理：undefined 表示任何使用者均可存取 */
+/** session 所有權檢查：userid 不存在 = 將被 init() 就路過濰的舊 session，拒絕存取（不再用 undefined=allow 遏輯） */
 function sessionBelongsTo(sessionUserId: string | undefined, requestUserId: string): boolean {
-  if (!sessionUserId) return true; // legacy session without userId — allow
+  if (!sessionUserId) return false; // 無 userId 的 session 不應存在（init 會过濰）
   return sessionUserId === requestUserId;
 }
 
@@ -56,8 +56,11 @@ async function pipeSSE(
 ) {
   if (!agentResp.ok) {
     const errText = await agentResp.text();
-    res.write(`data: ${JSON.stringify({ type: 'error', message: errText, sessionId })}\n\n`);
-    return res.end();
+    if (!res.writableEnded) {
+      res.write(`data: ${JSON.stringify({ type: 'error', message: errText, sessionId })}\n\n`);
+      res.end();
+    }
+    return;
   }
 
   const { Readable } = await import('stream');
@@ -66,11 +69,19 @@ async function pipeSSE(
   const nodeStream = typeof body?.pipe === 'function' ? body : Readable.fromWeb(body);
   let buffer = '';
 
+  // 安全寫入：client 斷線（writableEnded）或底層 socket 錯誤時靜默忽略
+  const safeSend = (line: string) => {
+    if (res.writableEnded) return;
+    try { res.write(line); } catch { /* ECONNABORTED/EPIPE: client disconnected */ }
+  };
+
   nodeStream.on('data', (chunk: Buffer) => {
+    if (res.writableEnded) { nodeStream.destroy(); return; }
     buffer += chunk.toString();
     const lines = buffer.split('\n');
     buffer = lines.pop() ?? '';
     for (const line of lines) {
+      if (res.writableEnded) break;
       if (line.startsWith('data: ')) {
         try {
           const evt = JSON.parse(line.slice(6)) as AgentStreamEvent;
@@ -78,30 +89,39 @@ async function pipeSSE(
           const enriched = agentId && !(evt as any).agentId
             ? { ...evt, agentId }
             : evt;
-          res.write(`data: ${JSON.stringify(enriched)}\n\n`);
+          safeSend(`data: ${JSON.stringify(enriched)}\n\n`);
           if (evt.type === 'done' && (evt as any).usage) {
             sessionStore.updateUsage(sessionId, agentId ?? '', (evt as any).usage).catch(() => {});
             // LLM 服務無回應時 runner 靜默回傳 in=0 out=0
             // 偵測此狀況並補發 error 事件，讓前端顯示明確錯誤訊息
             const usage = (evt as any).usage as { inputTokens?: number; outputTokens?: number };
             if ((usage.inputTokens ?? 0) === 0 && (usage.outputTokens ?? 0) === 0) {
-              res.write(`data: ${JSON.stringify({ type: 'error', code: 'LLM_UNAVAILABLE', message: 'AI 服務暫時無法連線，請稍後再試', sessionId })}\n\n`);
+              safeSend(`data: ${JSON.stringify({ type: 'error', code: 'LLM_UNAVAILABLE', message: 'AI 服務暫時無法連線，請稍後再試', sessionId })}\n\n`);
             }
           }
         } catch {
           // 解析失敗則原樣輸出
-          res.write(line + '\n\n');
+          safeSend(line + '\n\n');
         }
       }
     }
   });
 
-  nodeStream.on('end', () => res.end());
+  nodeStream.on('end', () => { if (!res.writableEnded) res.end(); });
   nodeStream.on('error', (err: Error) => {
-    res.write(`data: ${JSON.stringify({ type: 'error', message: err.message, sessionId })}\n\n`);
-    res.end();
+    if (!res.writableEnded) {
+      safeSend(`data: ${JSON.stringify({ type: 'error', message: err.message, sessionId })}\n\n`);
+      res.end();
+    }
   });
+  // 安全網：destroy() 只觸發 close 事件（不一定觸發 end/error），確保 res.end() 被呼叫
+  nodeStream.on('close', () => { if (!res.writableEnded) res.end(); });
+
+  // client 斷線（瀏覽器關閉/重整）→ 銷毀上游 stream，釋放 runner 資源
   req.on('close', () => nodeStream.destroy());
+
+  // socket error（ECONNABORTED 等）→ 確保 stream 同步清除，不留 zombie 連線
+  res.socket?.on('error', () => { nodeStream.destroy(); });
 }
 
 export function buildMessagesRouter(

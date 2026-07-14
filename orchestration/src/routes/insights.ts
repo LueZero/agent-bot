@@ -42,8 +42,11 @@ function startSse(res: Parameters<typeof Router>[0] extends never ? never : any)
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders();
   return {
-    send: (data: object) => res.write(`data: ${JSON.stringify(data)}\n\n`),
-    end:  () => res.end(),
+    send: (data: object) => {
+      if (res.writableEnded) return;
+      try { res.write(`data: ${JSON.stringify(data)}\n\n`); } catch { /* client disconnected */ }
+    },
+    end:  () => { if (!res.writableEnded) res.end(); },
   };
 }
 

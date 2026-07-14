@@ -156,7 +156,8 @@ export function buildA2ARouter(a2aRouter: A2ARouter, sessionStore?: SessionStore
     res.flushHeaders();
 
     const send = (data: object) => {
-      if (!res.writableEnded) res.write(`data: ${JSON.stringify(data)}\n\n`);
+      if (res.writableEnded) return;
+      try { res.write(`data: ${JSON.stringify(data)}\n\n`); } catch { /* client disconnected */ }
     };
 
     // 建立外部取消控制器：client 斷線（delegate.ts abort/timeout）時立即中止 callStream
