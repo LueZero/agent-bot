@@ -313,6 +313,7 @@ Orchestrator：
 | `A2A_SHARED_SECRET` | `dev-a2a-secret` | A2A 鑑權密鑰（需與 Orchestrator 一致）|
 | `RUNNER_LOGS_DIR` | `/logs/agents/<agentId>` | Agent 事件日誌目錄；Docker Compose 會為每個 agent 指定獨立子資料夾 |
 | `RUNNER_PROMPT_TIMEOUT_MS` | `300000` | 單次 prompt 最長執行時間；逾時會呼叫 pi AgentSession `abort()`，設為 `0` 可停用 |
+| `DELEGATE_TIMEOUT_MS` | `270000` | `delegate_agent` 工具委派其他代理人的 HTTP 連線 timeout；應設為略小於 `RUNNER_PROMPT_TIMEOUT_MS`，確保目標代理人先逾時回傳錯誤而非委派層先斷線；Docker Compose 預設 `1740000`（29 分鐘）|
 
 > **模型 / Provider 設定**：所有模型相關設定（provider, model, apiKey, baseUrl, compat...)全部放入 `agents/<id>/agent.json`，Runner **不讀取任何模型 env**。  
 > API Key 若要從 env 引用，在 `agent.json` 使用 `"apiKey": "env:VAR_NAME"` 語法。

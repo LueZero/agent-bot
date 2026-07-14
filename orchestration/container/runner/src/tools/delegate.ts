@@ -8,7 +8,7 @@
 import { nanoid } from 'nanoid';
 import { Type } from '@earendil-works/pi-ai';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
-import { ORCHESTRATOR_URL, A2A_SHARED_SECRET, AGENT_ID } from '../config.js';
+import { ORCHESTRATOR_URL, A2A_SHARED_SECRET, AGENT_ID, DELEGATE_TIMEOUT_MS } from '../config.js';
 import { agentLog } from '../logger.js';
 import { getSessionAttachments } from '../session-manager.js';
 
@@ -65,10 +65,11 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
       shareFileIds: Type.Optional(Type.Array(Type.String(), {
         description: '要同步給目標代理人的檔案 ID（Pi 端的 fileId）',
       })),
-      timeoutMs: Type.Optional(Type.Number({ description: '等待逾時（毫秒），預設 120000' })),
+      timeoutMs: Type.Optional(Type.Number({ description: `等待逾時（毫秒），預設 ${DELEGATE_TIMEOUT_MS / 1000} 秒` })),
     }),
     async execute(_toolCallId, params, signal, onUpdate) {
       const p = params as { toAgentId: string; prompt: string; shareFileIds?: string[]; timeoutMs?: number };
+      const timeoutMs = p.timeoutMs ?? DELEGATE_TIMEOUT_MS;
       const text = (msg: string) => [{ type: 'text' as const, text: msg }];
       const preview = p.prompt.length > 80 ? p.prompt.slice(0, 80) + '...' : p.prompt;
 
@@ -102,10 +103,14 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
             prompt: p.prompt,
             shareFileIds: mergedFileIds.length > 0 ? mergedFileIds : undefined,
             waitForResult: true,
-            timeoutMs: p.timeoutMs ?? 120000,
+            timeoutMs,
             traceId,
           }),
-          signal: signal ?? AbortSignal.timeout(p.timeoutMs ?? 120000),
+          // 同時使用 framework signal（使用者主動取消）和獨立 timeout signal，
+          // 任一觸發都中止連線，避免 signal 無 timeout 時永久掛起
+          signal: signal
+            ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+            : AbortSignal.timeout(timeoutMs),
         });
 
         if (!resp.ok || !resp.body) {
