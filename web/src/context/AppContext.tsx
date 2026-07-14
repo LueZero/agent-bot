@@ -48,13 +48,17 @@ function createWsConnection(
   onStatusChange: (connected: boolean) => void,
 ) {
   const apiKey = getStorage(STORAGE_KEYS.apiKey, 'dev-key')
+  // 傳入 memberToken 讓伺服器能分辨使用者身份，需要按使用者統計 WS 連線數（同一筆電腦多個分頁不影響其他人）
+  const memberToken = getStorage(STORAGE_KEYS.memberToken) ?? ''
   const wsBase = window.location.origin.replace(/^http/, 'ws')
   let ws: WebSocket | null = null
   let closed = false
 
   function connect() {
     if (closed) return
-    ws = new WebSocket(`${wsBase}/api/orchestration/api/ws?apiKey=${encodeURIComponent(apiKey)}`)
+    const params = new URLSearchParams({ apiKey })
+    if (memberToken) params.set('token', memberToken)
+    ws = new WebSocket(`${wsBase}/api/orchestration/api/ws?${params.toString()}`)
     ws.onopen = () => onStatusChange(true)
     ws.onclose = () => {
       onStatusChange(false)
@@ -64,11 +68,9 @@ function createWsConnection(
     ws.onmessage = (e) => {
       try {
         const msg = JSON.parse(e.data as string) as { type: string; data?: unknown }
-        // 回應伺服器的 ping，維持連線存活
-        if (msg.type === 'ping') {
-          if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'pong' }))
-          return
-        }
+        // 伺服器改用 native WS ping frame（ws.ping()），瀏覽器自動回 pong，
+        // 不再發送 application-level { type: 'ping' } 訊息，此分支僅保留向下相容
+        if (msg.type === 'ping') return
         onEvent(msg)
       } catch { /* ignore */ }
     }

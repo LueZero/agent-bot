@@ -72,6 +72,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       try {
         const res = await fetch(`${ORCH_BASE}/members/auth/me`, {
           headers: { Authorization: `Bearer ${token}` },
+          // timeout 防止 API 時料套 / 容器啟動中導致無限卡在「系統載入中」
+          signal: AbortSignal.timeout(8000),
         })
         if (res.ok) {
           setMember(await res.json() as MemberUser)
@@ -81,7 +83,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           setMember(null)
         }
       } catch {
-        // 暫時性網路錯誤不清除 token
+        // 暫時性網路錯誤 / 逾時 → 不清除 token，讓用戶可以重試
       } finally {
         setIsLoading(false)
       }
@@ -123,6 +125,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const res = await fetch(`${ORCH_BASE}/members/auth/me`, {
         headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(8000),
       })
       if (res.ok) setMember(await res.json() as MemberUser)
     } catch { /* non-fatal */ }

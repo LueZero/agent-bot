@@ -1,5 +1,6 @@
 import { Navigate, useLocation } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
+import { getStorage, STORAGE_KEYS } from '../lib/storage'
 import type { ReactNode } from 'react'
 
 interface Props {
@@ -11,7 +12,7 @@ interface Props {
 }
 
 export function ProtectedRoute({ children, adminOnly, menuKey }: Props) {
-  const { member, isLoading } = useAuth()
+  const { member, isLoading, refreshMe } = useAuth()
   const location = useLocation()
 
   if (isLoading) {
@@ -29,7 +30,31 @@ export function ProtectedRoute({ children, adminOnly, menuKey }: Props) {
     )
   }
 
+  // isLoading 完成但 member 仍為 null：
+  // 若 localStorage 仍有 token → API 暫時無回應（逾時 / 容器啟動中），顯示重試畫面
+  // 若無 token → 未登入，跳轉登入頁
   if (!member) {
+    const hasToken = !!getStorage(STORAGE_KEYS.memberToken)
+    if (hasToken) {
+      return (
+        <div className="flex items-center justify-center min-h-screen bg-th-bg">
+          <div className="flex flex-col items-center gap-4 animate-fade-in text-center">
+            <div className="relative w-12 h-12">
+              <div className="absolute inset-0 rounded-full border-2 border-red-500/30" />
+              <div className="absolute inset-0 rounded-full border-2 border-transparent border-t-red-400" style={{ animationPlayState: 'paused' }} />
+            </div>
+            <p className="text-sm font-semibold text-th-text">無法連線至伺服器</p>
+            <p className="text-xs text-th-text-3">API 服務啟動中或暫時無回應</p>
+            <button
+              onClick={() => refreshMe().then(() => window.location.reload())}
+              className="mt-2 px-4 py-2 text-xs bg-th-primary text-white rounded-lg hover:bg-th-primary/90 transition-colors"
+            >
+              重新連線
+            </button>
+          </div>
+        </div>
+      )
+    }
     return <Navigate to="/login" state={{ from: location.pathname }} replace />
   }
 
