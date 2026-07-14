@@ -23,13 +23,20 @@ import type { A2ARequest, A2AResult } from '../types.js';
 import { eventLog } from '../logger.js';
 
 export class A2ARouter {
-  // callId → result（in-memory）
+  // callId → result（in-memory）；每筆結果保留 5 分鐘後自動清除，防止記憶體洩漏
   private results = new Map<string, A2AResult>();
+  private readonly RESULT_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
   constructor(
     private readonly agentRegistry: AgentRegistry,
     private readonly sessionStore?: SessionStore,
   ) {}
+
+  /** 儲存 A2A 結果並設定 TTL 自動清除，防止 results Map 無限成長 */
+  private _setResult(callId: string, result: A2AResult): void {
+    this.results.set(callId, result);
+    setTimeout(() => this.results.delete(callId), this.RESULT_TTL_MS);
+  }
 
   /**
    * 發起 A2A 呼叫（同步等待結果）
@@ -48,7 +55,7 @@ export class A2ARouter {
       status: 'pending',
       startedAt: Date.now(),
     };
-    this.results.set(callId, result);
+    this._setResult(callId, result);
 
     const localAgent = this.agentRegistry.get(req.toAgentId);
 
@@ -174,7 +181,7 @@ export class A2ARouter {
       console.error(`[A2ARouter] Local call failed (${req.toAgentId}):`, err.message);
     } finally {
       result.finishedAt = Date.now();
-      this.results.set(callId, result);
+      this._setResult(callId, result);
       // 委派完成後不再刪除 session（共用 sessionId，讓目標代理人保留歷史）
     }
 
@@ -184,10 +191,14 @@ export class A2ARouter {
   /**
    * 串流呼叫目標代理人，透過 onEvent callback 接收子代理人的所有 SSE 事件。
    * 用於 A2A 委派時在主串流中即時顯示子代理人的思考過程。
+   *
+   * @param signal 外部取消信號（如 client 斷線）。觸發時立即中止下游 fetch 與 stream，
+   *               防止 zombie connection 堆積耗盡 orchestrator 的 file descriptor。
    */
   async callStream(
     req: A2ARequest,
     onEvent: (event: Record<string, unknown>) => void,
+    signal?: AbortSignal,
   ): Promise<A2AResult> {
     const callId = nanoid();
     const result: A2AResult = {
@@ -204,8 +215,17 @@ export class A2ARouter {
 
     // 若目標是遠端代理人，降級為同步呼叫並包成 delegation 事件
     if (!localAgent?.endpoint) {
+      // 外部 signal 已取消時直接返回
+      if (signal?.aborted) {
+        result.status = 'error';
+        result.errorMessage = 'Cancelled before start';
+        result.finishedAt = Date.now();
+        this._setResult(callId, result);
+        return result;
+      }
       onEvent({ type: 'delegation_start', delegatedTo: req.toAgentId, delegationCallId: callId });
-      const syncResult = await this._callRemote(callId, req, result);
+      // 傳入外部 signal 讓 _callRemote 也能被取消
+      const syncResult = await this._callRemote(callId, req, result, signal);
       onEvent({
         type: syncResult.status === 'done' ? 'delegation_end' : 'delegation_error',
         delegatedTo: req.toAgentId,
@@ -219,6 +239,28 @@ export class A2ARouter {
     // 使用 fromSessionId 共用同一個 session（與 _callLocal 一致）
     const sessionId = req.fromSessionId;
     const realUserId = this.sessionStore?.get(req.fromSessionId)?.userId ?? `a2a:${req.fromAgentId}`;
+
+    // ── 建立內部 AbortController ──────────────────────────────────────────────
+    // 宣告在 try 之外，確保 catch 區塊也能清除計時器
+    // 同時回應外部 signal（client 斷線）與逾時，任一觸發都中止下游 stream
+    const innerAbortCtrl = new AbortController();
+    const streamTimeoutMs = req.timeoutMs ?? 120000;
+    const streamTimeoutId = setTimeout(() => {
+      if (!innerAbortCtrl.signal.aborted) {
+        innerAbortCtrl.abort(new Error('A2A stream timeout'));
+      }
+    }, streamTimeoutMs);
+
+    // 外部 signal（如 client 斷線）觸發時一併中止
+    if (signal) {
+      if (signal.aborted) {
+        innerAbortCtrl.abort(signal.reason);
+      } else {
+        signal.addEventListener('abort', () => {
+          if (!innerAbortCtrl.signal.aborted) innerAbortCtrl.abort(signal.reason);
+        }, { once: true });
+      }
+    }
 
     try {
       // 建立/接續 session（session 已存在時 runner 直接返回 existing）
@@ -245,15 +287,15 @@ export class A2ARouter {
       const promptPreview = req.prompt.length > 80 ? req.prompt.slice(0, 80) + '...' : req.prompt;
       eventLog.a2a('delegate:start', `${req.fromAgentId} → ${req.toAgentId}`, { session: sessionId, callId, traceId: req.traceId, prompt: promptPreview });
 
-      // SSE 串流 prompt
+      // SSE 串流 prompt — 使用 innerAbortCtrl.signal（可被外部或逾時取消）
       const sseResp = await fetch(`${localAgent.endpoint}/sessions/${sessionId}/prompt/stream`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           message: req.prompt,
-          attachments: req.resolvedAttachments,  // 將已解析的附件路徑傳給 runner
+          attachments: req.resolvedAttachments,
         }),
-        signal: req.timeoutMs ? AbortSignal.timeout(req.timeoutMs) : AbortSignal.timeout(120000),
+        signal: innerAbortCtrl.signal,
       });
 
       if (!sseResp.ok || !sseResp.body) {
@@ -267,6 +309,14 @@ export class A2ARouter {
       const nodeStream = typeof (sseResp.body as any)?.pipe === 'function'
         ? sseResp.body as NodeJS.ReadableStream
         : Readable.fromWeb(sseResp.body as any);
+
+      // 關鍵修復：當 innerAbortCtrl 中止（超時或外部取消），明確銷毀 nodeStream
+      // 確保 await new Promise<void> 一定能 resolve/reject，防止 zombie connection 堆積
+      innerAbortCtrl.signal.addEventListener('abort', () => {
+        if (typeof (nodeStream as any).destroy === 'function') {
+          (nodeStream as any).destroy(innerAbortCtrl.signal.reason ?? new Error('A2A stream aborted'));
+        }
+      }, { once: true });
 
       await new Promise<void>((resolve, reject) => {
         nodeStream.on('data', (chunk: Buffer) => {
@@ -289,8 +339,20 @@ export class A2ARouter {
           }
         });
         nodeStream.on('end', resolve);
-        nodeStream.on('error', reject);
+        nodeStream.on('error', (err: Error) => {
+          // stream 被主動 destroy（超時/斷線）時讓 Promise resolve，
+          // 後續再依 innerAbortCtrl.signal.aborted 判斷是否拋出 abort 錯誤
+          if (innerAbortCtrl.signal.aborted) { resolve(); } else { reject(err); }
+        });
       });
+
+      clearTimeout(streamTimeoutId);
+
+      // 若串流被中止（超時或外部取消），以錯誤形式傳給外層 catch
+      if (innerAbortCtrl.signal.aborted) {
+        const reason = innerAbortCtrl.signal.reason as Error | undefined;
+        throw reason ?? new Error('A2A stream aborted');
+      }
 
       result.status = 'done';
       result.result = textParts.join('');
@@ -304,6 +366,7 @@ export class A2ARouter {
       eventLog.a2a('stream', `${req.fromAgentId} -> ${req.toAgentId}`, { session: sessionId, callId, traceId: req.traceId });
       onEvent({ type: 'delegation_end', delegatedTo: req.toAgentId, delegationCallId: callId, result: result.result });
     } catch (err: any) {
+      clearTimeout(streamTimeoutId); // 確保計時器在 error path 也被清除
       result.status = 'error';
       result.errorMessage = err.message;
       eventLog.a2a('delegate:error', `stream ${req.fromAgentId} → ${req.toAgentId}: ${err.message}`, { callId });
@@ -311,7 +374,7 @@ export class A2ARouter {
       onEvent({ type: 'delegation_error', message: err.message, delegatedTo: req.toAgentId, delegationCallId: callId });
     } finally {
       result.finishedAt = Date.now();
-      this.results.set(callId, result);
+      this._setResult(callId, result);
       // 不刪除 session：共用 fromSessionId，讓對話歷史保留
     }
 
@@ -324,6 +387,7 @@ export class A2ARouter {
     callId: string,
     req: A2ARequest,
     result: A2AResult,
+    externalSignal?: AbortSignal,
   ): Promise<A2AResult> {
     result.status = 'running';
 
@@ -335,56 +399,80 @@ export class A2ARouter {
       return result;
     }
 
-    for (const baseUrl of remoteUrls) {
-      try {
-        const resp = await fetch(`${baseUrl}/a2a/call`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-A2A-Secret': A2A_SHARED_SECRET,
-            'X-A2A-Origin': ORCHESTRATOR_BASE_URL,
-          },
-          body: JSON.stringify({ ...req, waitForResult: true }),
-          signal: req.timeoutMs
-            ? AbortSignal.timeout(req.timeoutMs)
-            : AbortSignal.timeout(120000),
-        });
+    // 合併外部 signal 與逾時：任一觸發都中止遠端呼叫
+    const remoteAbortCtrl = new AbortController();
+    const remoteTimeoutMs = req.timeoutMs ?? 120000;
+    const remoteTimeoutId = setTimeout(() => {
+      if (!remoteAbortCtrl.signal.aborted) {
+        remoteAbortCtrl.abort(new Error('remote call timeout'));
+      }
+    }, remoteTimeoutMs);
 
-        if (resp.status === 404) continue;
-        if (!resp.ok) {
-          console.warn(`[A2ARouter] Remote ${baseUrl} returned ${resp.status}`);
-          continue;
-        }
-
-        const data = await resp.json() as A2AResult;
-        Object.assign(result, data);
-        result.finishedAt = Date.now();
-        this.results.set(callId, result);
-        eventLog.a2a('remote', `${req.fromAgentId} -> ${req.toAgentId}@${baseUrl}`, { session: req.fromSessionId, callId });
-
-        // 為跨主機委派代理人建立獨立 SessionRecord（供前台 ?agentId= 查詢與 getByAgent 路由）
-        if (this.sessionStore && !this.sessionStore.getByAgent(req.fromSessionId, req.toAgentId)) {
-          const realUserId = this.sessionStore.get(req.fromSessionId)?.userId ?? `a2a:${req.fromAgentId}`;
-          const agentDef = this.agentRegistry.get(req.toAgentId);
-          this.sessionStore.create({
-            sessionId: req.fromSessionId,
-            userId: realUserId,
-            agentId: req.toAgentId,
-            remoteOrchestrator: agentDef?.remoteOrchestrator ?? baseUrl,
-          }).catch(() => {});
-        }
-
-        return result;
-      } catch (err: any) {
-        console.warn(`[A2ARouter] Remote ${baseUrl} error:`, err.message);
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        remoteAbortCtrl.abort(externalSignal.reason);
+      } else {
+        externalSignal.addEventListener('abort', () => {
+          if (!remoteAbortCtrl.signal.aborted) remoteAbortCtrl.abort(externalSignal.reason);
+        }, { once: true });
       }
     }
 
+    try {
+      for (const baseUrl of remoteUrls) {
+        if (remoteAbortCtrl.signal.aborted) break;
+        try {
+          const resp = await fetch(`${baseUrl}/a2a/call`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-A2A-Secret': A2A_SHARED_SECRET,
+              'X-A2A-Origin': ORCHESTRATOR_BASE_URL,
+            },
+            body: JSON.stringify({ ...req, waitForResult: true }),
+            signal: remoteAbortCtrl.signal,
+          });
+
+          if (resp.status === 404) continue;
+          if (!resp.ok) {
+            console.warn(`[A2ARouter] Remote ${baseUrl} returned ${resp.status}`);
+            continue;
+          }
+
+          const data = await resp.json() as A2AResult;
+          Object.assign(result, data);
+          result.finishedAt = Date.now();
+          this._setResult(callId, result);
+          eventLog.a2a('remote', `${req.fromAgentId} -> ${req.toAgentId}@${baseUrl}`, { session: req.fromSessionId, callId });
+
+          // 為跨主機委派代理人建立獨立 SessionRecord（供前台 ?agentId= 查詢與 getByAgent 路由）
+          if (this.sessionStore && !this.sessionStore.getByAgent(req.fromSessionId, req.toAgentId)) {
+            const realUserId = this.sessionStore.get(req.fromSessionId)?.userId ?? `a2a:${req.fromAgentId}`;
+            const agentDef = this.agentRegistry.get(req.toAgentId);
+            this.sessionStore.create({
+              sessionId: req.fromSessionId,
+              userId: realUserId,
+              agentId: req.toAgentId,
+              remoteOrchestrator: agentDef?.remoteOrchestrator ?? baseUrl,
+            }).catch(() => {});
+          }
+
+          return result;
+        } catch (err: any) {
+          if (remoteAbortCtrl.signal.aborted) break; // 外部取消，停止重試
+          console.warn(`[A2ARouter] Remote ${baseUrl} error:`, err.message);
+        }
+      }
+    } finally {
+      clearTimeout(remoteTimeoutId);
+    }
+
     result.status = 'error';
-    result.errorMessage = `Agent "${req.toAgentId}" not found on any remote orchestrator`;
+    result.errorMessage = remoteAbortCtrl.signal.aborted
+      ? `Remote call cancelled: ${(remoteAbortCtrl.signal.reason as Error)?.message ?? 'aborted'}`
+      : `Agent "${req.toAgentId}" not found on any remote orchestrator`;
     result.finishedAt = Date.now();
-    this.results.set(callId, result);
+    this._setResult(callId, result);
     return result;
   }
 }
-

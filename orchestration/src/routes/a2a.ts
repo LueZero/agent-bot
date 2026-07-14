@@ -134,6 +134,10 @@ export function buildA2ARouter(a2aRouter: A2ARouter, sessionStore?: SessionStore
   /**
    * POST /a2a/call/stream
    * SSE 串流委派——返回子代理人的完整事件流
+   *
+   * 關鍵修復：綁定 req.on('close') 以偵測 client 斷線（delegate.ts abort）。
+   * 斷線時立即取消 callStream 下游的 dcb fetch 與 nodeStream，
+   * 防止 zombie connection 堆積耗盡 orchestrator 的 file descriptor。
    */
   router.post('/call/stream', async (req, res) => {
     const parsed = A2ACallSchema.safeParse(req.body);
@@ -151,14 +155,24 @@ export function buildA2ARouter(a2aRouter: A2ARouter, sessionStore?: SessionStore
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders();
 
-    const send = (data: object) => res.write(`data: ${JSON.stringify(data)}\n\n`);
+    const send = (data: object) => {
+      if (!res.writableEnded) res.write(`data: ${JSON.stringify(data)}\n\n`);
+    };
+
+    // 建立外部取消控制器：client 斷線（delegate.ts abort/timeout）時立即中止 callStream
+    const abortCtrl = new AbortController();
+    const onClientClose = () => {
+      if (!abortCtrl.signal.aborted) abortCtrl.abort(new Error('client disconnected'));
+    };
+    req.on('close', onClientClose);
 
     try {
-      await a2aRouter.callStream(parsed.data, (evt) => send(evt));
+      await a2aRouter.callStream(parsed.data, (evt) => send(evt), abortCtrl.signal);
     } catch (err: any) {
       send({ type: 'error', message: err.message });
     } finally {
-      res.end();
+      req.off('close', onClientClose);
+      if (!res.writableEnded) res.end();
     }
   });
 
