@@ -236,7 +236,7 @@ export async function createSession(sessionId: string, userId: string): Promise<
   const agentConfig   = await loadAgentConfig();
   const authStorage   = buildAuthStorage(agentConfig);
   const modelRegistry = buildModelRegistry(authStorage);
-  const model         = loadModel(agentConfig);
+  const model         = loadModel(agentConfig, modelRegistry);
   const freshTools    = await loadCustomTools();
   const customTools   = [..._deps.makeToolsForSession(sessionId, userId), ...freshTools];
 

@@ -66,7 +66,7 @@ export function buildModelRegistry(auth: AuthStorage): ModelRegistry {
   return ModelRegistry.create(auth);
 }
 
-export function loadModel(config: AgentConfig): ReturnType<typeof getModel> | undefined {
+export function loadModel(config: AgentConfig, registry?: ModelRegistry): ReturnType<typeof getModel> | undefined {
   // ── 地端模型（baseUrl 存在）─────────────────────────────────────────────────
   // 直接構造 Model<'openai-completions'>，不經過 SDK 模型登錄查詢
   // 參考：https://github.com/earendil-works/pi/tree/main/packages/ai#custom-models
@@ -89,7 +89,17 @@ export function loadModel(config: AgentConfig): ReturnType<typeof getModel> | un
   }
 
   // ── 雲端模型（無 baseUrl）─────────────────────────────────────────────────
-  // 用 SDK getModel()，provider / model 需在 SDK 登錄表內
+  // 優先用 ModelRegistry.find()，它已套用 modifyModels（例如 Copilot Business 的
+  // proxy-ep → api.business.githubcopilot.com）。
+  // fallback 才用 SDK getModel()（個人版或未設定 OAuth 的情況）。
+  if (registry) {
+    const registryModel = registry.find(config.provider as any, config.model as any);
+    if (registryModel) {
+      console.log(`[runner:${AGENT_ID}] model(cloud)=${config.provider}/${config.model} → ${(registryModel as any).baseUrl ?? 'sdk-default'}`);
+      return registryModel as any;
+    }
+  }
+
   const model = getModel(config.provider as any, config.model as any);
   if (!model) {
     throw new Error(`[model-loader] Unknown provider/model: ${config.provider}/${config.model}. Check agent.json provider and model fields.`);

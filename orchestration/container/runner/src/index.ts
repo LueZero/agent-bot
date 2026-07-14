@@ -89,7 +89,7 @@ try {
 // 4. Model / Auth / Registry（供 SessionManager fallback 使用；實際每個 session 會重新從磁碟載入）
 const authStorage   = buildAuthStorage(agentConfig);
 const modelRegistry = buildModelRegistry(authStorage);
-const model         = loadModel(agentConfig);
+const model         = loadModel(agentConfig, modelRegistry);
 
 // 5. Session Manager 注入依賴
 // globalTools 已移至 session-manager.ts createSession() 內每次重新載入，
