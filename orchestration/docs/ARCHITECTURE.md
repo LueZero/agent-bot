@@ -85,6 +85,51 @@ Orchestrator 管理的 session 仍以 `SessionStore` 為準；前端、檔案、
 
 ---
 
+## 多使用者連線管理
+
+### Rate Limiting
+
+| 範疇 | 策略 | 上限 |
+|------|------|------|
+| `/api/*` 一般 API | **JWT user ID** 為 key（個人獨立配額，辦公室 NAT 不互干擾）| 1000 req / 15 min |
+| `/auth/token` | IP 為 key（防暴力破解 API Key）| 30 req / 15 min |
+| `/a2a/*` 代理人內部呼叫 | **完全豁免**（A2A 已由 `A2A_SHARED_SECRET` 保護） | — |
+| `/health` | **完全豁免** | — |
+
+### WebSocket 連線管理
+
+- 每個連線以 URL query `token` 解析出 JWT user ID 追蹤（fallback 到 IP）
+- 每位使用者最多 6 條 WS（多分頁合理使用）；無 token 時 IP fallback 上限 30
+- 頁面重整時超出限額 → 淘汰最舊連線（LIFO），防止殭屍連線累積
+- 使用 native WebSocket `ping` / `pong`（協定層），搭配 `isAlive` 旗標：
+  - 每 20 秒送出 native ping
+  - 若上次 ping 無 pong 回應 → `ws.terminate()` 主動切斷死連線
+  - 避免應用層 `ws.send({ type: 'ping' })` 在 Vite dev proxy 觸發 ECONNABORTED
+
+### SSE 串流穩定性
+
+- 所有 `res.write()` 統一透過 `safeSend()` 包裝（`writableEnded` 檢查 + try-catch）
+- `pipeSSE()` 同時監聽 `req.on('close')` 與 `res.socket?.on('error')`
+  - client 斷線立即 `nodeStream.destroy()` → 釋放上游 runner 的 SSE 連線
+- HTTP server 設定：`keepAliveTimeout = 65s`、`headersTimeout = 66s`（SSE 長連線過 nginx 反向代理不提前切斷）
+
+### A2A 委派超時階層
+
+```
+RUNNER_PROMPT_TIMEOUT_MS（30 min，每次 AI turn 總預算）
+  └─ DELEGATE_TIMEOUT_MS（29 min，delegate tool 單次委派上限）
+       └─ A2A streamTimeoutMs（= req.timeoutMs，fallback 270s）
+            └─ individual fetch timeout（120s，每次 HTTP 呼叫）
+```
+
+**逾時後的資源清理**：
+1. `innerAbortCtrl.abort()` → nodeStream 銷毀 → Promise resolve
+2. catch 區塊：`POST /sessions/:id/abort` 到下游 runner（5s timeout）
+3. 下游 runner `promptProcessingLock.delete(sessionId)` → SESSION_BUSY 鎖釋放
+4. 後續委派/重試可正常進行（不再 409 卡住）
+
+---
+
 ## 鑑權機制
 
 Orchestrator `/api/*` 依以下順序判斷（`src/middleware/auth.ts`）：
@@ -115,10 +160,10 @@ A2A 目前是節點級信任：只要 `X-A2A-Secret` 正確，Orchestrator 會�
 
 | 需求 | 後端 | 前端 | 備註 |
 |------|------|------|------|
-| 多使用者隔離 | ✅ | ✅ | JWT / API Key / Member JWT；userId 隔離 session 與工作目錄 |
+| 多使用者隔離 | ✅ | ✅ | JWT / API Key / Member JWT；userId 隔離 session 與工作目錄；Rate limit 以 JWT user ID 為 key（非 IP），每人 1000 req/15min，互不干擾；WS 連線以 JWT user ID 追蹤（每人最多 6 條），/a2a 路由豁免限制 |
 | 多代理人 | ✅ | ✅ | AgentRegistry 掃描 agents/；ChatPage 支援切換代理人 |
 | 跨主機代理人 | ✅ | ✅ | 統一 session id 設計；前端 AgentsPage 顯示遠端代理人 |
-| 代理人互相協作 | ✅ | ✅ | `delegate_agent` 工具自動帶入 shareFileIds；a2a.ts userId fallback 修正；`appendAttachmentHint` 通知 AI |
+| 代理人互相協作 | ✅ | ✅ | `delegate_agent` 工具自動帶入 shareFileIds；a2a.ts userId fallback 修正；`appendAttachmentHint` 通知 AI；A2A timeout 三層階層（RUNNER_PROMPT > DELEGATE_TIMEOUT > A2A streamTimeout）；timeout 後主動 abort 下游 runner 釋放 SESSION_BUSY 鎖 |
 | 子代理人（Subagent）| ✅ | — | `pi-subagents` 套件透過 `additionalExtensionPaths` 載入；`PI_CODING_AGENT_DIR` 由 `AGENT_DIR` 派生；子代理人 `.md` 放於 `agents/<id>/agents/`；詳見 [SUBAGENT.md](./SUBAGENT.md) |
 | 會話管理 | ✅ | ✅ | 建立/刪除/列表；JSONL auto-restore；跨主機別除通知所有 participants |
 | 即時串流回應 | ✅ | ✅ | SSE pipe；TraceCard 顯示思考/工具/委派過程 |
