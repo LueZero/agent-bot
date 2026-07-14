@@ -30,6 +30,10 @@ services:
       - "8001:9999"
     environment:
       - TZ=Asia/Taipei
+      - NODE_ENV=production
+      - PI_SKIP_VERSION_CHECK=1
+      - PI_TELEMETRY=0
+      - HOME=/home/node
       - PORT=9999
       - AGENT_ID=main
       - AGENT_DIR=/agent-config
