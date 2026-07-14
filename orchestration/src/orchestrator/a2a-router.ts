@@ -22,6 +22,9 @@ import type { SessionStore } from '../session/session-store.js';
 import type { A2ARequest, A2AResult } from '../types.js';
 import { eventLog } from '../logger.js';
 
+/** SESSION_BUSY (409) 重試間隔（ms），最多重試 BUSY_RETRY_DELAYS.length 次 */
+const BUSY_RETRY_DELAYS = [400, 800, 1500, 2500, 4000] as const;
+
 export class A2ARouter {
   // callId → result（in-memory）；每筆結果保留 5 分鐘後自動清除，防止記憶體洩漏
   private results = new Map<string, A2AResult>();
@@ -139,17 +142,26 @@ export class A2ARouter {
       // 2. 發送 prompt（同步模式，等待完整結果）
       const promptPreview = req.prompt.length > 80 ? req.prompt.slice(0, 80) + '...' : req.prompt;
       eventLog.a2a('delegate:start', `${req.fromAgentId} → ${req.toAgentId}`, { session: req.fromSessionId, callId, traceId: req.traceId, prompt: promptPreview });
-      const promptResp = await fetch(`${agentEndpoint}/sessions/${sessionId}/prompt`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: req.prompt,
-          attachments: req.resolvedAttachments,
-        }),
-        signal: req.timeoutMs
-          ? AbortSignal.timeout(req.timeoutMs)
-          : AbortSignal.timeout(120000),
-      });
+
+      // 帶 retry 的 prompt 呼叫：當目標 session 正忙（409 SESSION_BUSY）時以退讓間隔重試
+      let promptResp!: Awaited<ReturnType<typeof fetch>>;
+      for (let attempt = 0; attempt <= BUSY_RETRY_DELAYS.length; attempt++) {
+        promptResp = await fetch(`${agentEndpoint}/sessions/${sessionId}/prompt`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            message: req.prompt,
+            attachments: req.resolvedAttachments,
+          }),
+          signal: req.timeoutMs
+            ? AbortSignal.timeout(req.timeoutMs)
+            : AbortSignal.timeout(120000),
+        });
+        if (promptResp.status !== 409 || attempt >= BUSY_RETRY_DELAYS.length) break;
+        const delay = BUSY_RETRY_DELAYS[attempt];
+        eventLog.a2a('delegate:busy-retry', `${req.fromAgentId} → ${req.toAgentId} attempt ${attempt + 1}`, { callId, delay });
+        await new Promise(r => setTimeout(r, delay));
+      }
 
       if (!promptResp.ok) {
         // 若 runner 回 404，表示 in-memory session 已遺失（runner 重啟或 GC）
@@ -288,15 +300,31 @@ export class A2ARouter {
       eventLog.a2a('delegate:start', `${req.fromAgentId} → ${req.toAgentId}`, { session: sessionId, callId, traceId: req.traceId, prompt: promptPreview });
 
       // SSE 串流 prompt — 使用 innerAbortCtrl.signal（可被外部或逾時取消）
-      const sseResp = await fetch(`${localAgent.endpoint}/sessions/${sessionId}/prompt/stream`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: req.prompt,
-          attachments: req.resolvedAttachments,
-        }),
-        signal: innerAbortCtrl.signal,
-      });
+      // 帶 retry：當目標 session 正忙（409 SESSION_BUSY）時以退讓間隔重試
+      let sseResp!: Awaited<ReturnType<typeof fetch>>;
+      for (let attempt = 0; attempt <= BUSY_RETRY_DELAYS.length; attempt++) {
+        if (innerAbortCtrl.signal.aborted) break;
+        sseResp = await fetch(`${localAgent.endpoint}/sessions/${sessionId}/prompt/stream`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            message: req.prompt,
+            attachments: req.resolvedAttachments,
+          }),
+          signal: innerAbortCtrl.signal,
+        });
+        if (sseResp.status !== 409 || attempt >= BUSY_RETRY_DELAYS.length) break;
+        const delay = BUSY_RETRY_DELAYS[attempt];
+        eventLog.a2a('delegate:busy-retry', `stream ${req.fromAgentId} → ${req.toAgentId} attempt ${attempt + 1}`, { callId, delay });
+        // 在等待期間若外部 signal 觸發，立即中止等待
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, delay);
+          innerAbortCtrl.signal.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(innerAbortCtrl.signal.reason ?? new Error('A2A stream aborted'));
+          }, { once: true });
+        });
+      }
 
       if (!sseResp.ok || !sseResp.body) {
         throw new Error(`SSE request failed: HTTP ${sseResp.status}`);
