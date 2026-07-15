@@ -123,19 +123,24 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
         const textParts: string[] = [];
         let usageData: any;
         let delegationError: string | null = null; // 記錄 delegation_error/agent_error/error 訊息
-        const reader = (resp.body as any).getReader?.()
-          ?? (await import('stream').then(({ Readable }) => Readable.fromWeb(resp.body as any)));
 
-        if (reader && typeof reader.read === 'function') {
-          // Web ReadableStream（Node 22 原生 fetch）
-          const decoder = new TextDecoder();
-          let buffer = '';
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split('\n');
-            buffer = lines.pop() ?? '';
+        // 統一使用 Node.js Readable 路徑，消除雙路 reader 邏輯。
+        // 原始的「先嘗試 getReader() 再 fallback Readable.fromWeb()」有潛在無限迴圈：
+        //   Readable.fromWeb() 回傳的 Node.js Readable 也有 .read() 方法（同步，回傳 Buffer|null），
+        //   typeof reader.read === 'function' 為 true → 誤進 Web ReadableStream 分支 →
+        //   await reader.read() 回傳 Buffer（無 done/value 欄位）→ done=undefined → 無窮迴圈。
+        // 與 a2a-router.ts callStream 保持一致的實作模式。
+        const { Readable: _SSEReadable } = await import('stream');
+        const _sseStream = typeof (resp.body as any).pipe === 'function'
+          ? resp.body as unknown as NodeJS.ReadableStream
+          : _SSEReadable.fromWeb(resp.body as any);
+
+        let _sseBuf = '';
+        await new Promise<void>((resolve, reject) => {
+          _sseStream.on('data', (chunk: Buffer | string) => {
+            _sseBuf += typeof chunk === 'string' ? chunk : chunk.toString('utf-8');
+            const lines = _sseBuf.split('\n');
+            _sseBuf = lines.pop() ?? '';
             for (const line of lines) {
               if (!line.startsWith('data: ')) continue;
               try {
@@ -147,32 +152,10 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
                 }
               } catch { /* skip malformed */ }
             }
-          }
-        } else {
-          // node-fetch / polyfill（Readable stream）
-          const nodeStream = reader as NodeJS.ReadableStream;
-          let buffer = '';
-          await new Promise<void>((resolve, reject) => {
-            nodeStream.on('data', (chunk: Buffer | string) => {
-              buffer += typeof chunk === 'string' ? chunk : chunk.toString('utf-8');
-              const lines = buffer.split('\n');
-              buffer = lines.pop() ?? '';
-              for (const line of lines) {
-                if (!line.startsWith('data: ')) continue;
-                try {
-                  const evt = JSON.parse(line.slice(6)) as Record<string, unknown>;
-                  _handleDelegateEvent(evt, p.toAgentId, textParts, onUpdate);
-                  if (evt.type === 'done') usageData = (evt as any).usage;
-                  if (evt.type === 'delegation_error' || evt.type === 'agent_error' || evt.type === 'error') {
-                    delegationError = String(evt.message ?? evt.errorMessage ?? '錯誤');
-                  }
-                } catch { /* skip */ }
-              }
-            });
-            nodeStream.on('end', resolve);
-            nodeStream.on('error', reject);
           });
-        }
+          _sseStream.on('end', resolve);
+          _sseStream.on('error', reject);
+        });
 
         // 若收到 delegation_error，明確回傳錯誤（isError: true）讓主執行器知道委派失敗
         const result = textParts.join('');
@@ -222,7 +205,11 @@ function _handleDelegateEvent(
       break;
     }
     case 'text_delta':
-      if (typeof evt.delta === 'string') textParts.push(evt.delta);
+      if (typeof evt.delta === 'string') {
+        textParts.push(evt.delta);
+        // 即時串流：把累積至今的完整文字推給 onUpdate，讓前台看到子代理人回應即時成長
+        onUpdate?.({ content: [{ type: 'text', text: textParts.join('') }] });
+      }
       break;
     case 'delegation_end':
       if (typeof evt.result === 'string') textParts.push(evt.result);

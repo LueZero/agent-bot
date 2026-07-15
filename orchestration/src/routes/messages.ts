@@ -98,6 +98,15 @@ async function pipeSSE(
             if ((usage.inputTokens ?? 0) === 0 && (usage.outputTokens ?? 0) === 0) {
               safeSend(`data: ${JSON.stringify({ type: 'error', code: 'LLM_UNAVAILABLE', message: 'AI 服務暫時無法連線，請稍後再試', sessionId })}\n\n`);
             }
+            // 注入 context_usage 事件（讓前端顯示 context 用量進度條）
+            // 從 AgentRegistry 取得該代理人的 contextWindow 設定
+            const agentReg = (req.app as any)._agentRegistry as { get(id: string): { contextWindow?: number } | undefined } | undefined;
+            const ctxWindow = agentId ? (agentReg?.get(agentId)?.contextWindow ?? 0) : 0;
+            const ctxTokens = usage.inputTokens ?? 0;
+            if (ctxWindow > 0 && ctxTokens > 0) {
+              const ctxPercent = Math.min(100, Math.round((ctxTokens / ctxWindow) * 100));
+              safeSend(`data: ${JSON.stringify({ type: 'context_usage', tokens: ctxTokens, contextWindow: ctxWindow, percent: ctxPercent, sessionId })}\n\n`);
+            }
           }
         } catch {
           // 解析失敗則原樣輸出

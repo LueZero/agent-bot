@@ -202,6 +202,11 @@ export type AgentStreamEvent =
   | { type: 'tool_end'; toolName: string; isError: boolean; sessionId: string }
   | { type: 'compaction_start'; reason: 'threshold' | 'overflow' | 'manual'; sessionId: string }
   | { type: 'compaction_end'; summary: string; tokensBefore: number; sessionId: string }
+  /**
+   * 每輪 AI 回應完成後注入（由 orchestrator 根據 inputTokens / agent contextWindow 計算）。
+   * 前端可用此事件顯示 context 用量進度條，在溢出前提醒使用者。
+   */
+  | { type: 'context_usage'; tokens: number; contextWindow: number; percent: number; sessionId: string }
   | { type: 'done'; sessionId: string; usage: TokenUsage }
   | { type: 'error'; message: string; sessionId: string };
 

@@ -58,6 +58,7 @@ async function bootstrap() {
   // ── 初始化子系統 ─────────────────────────────────────────────────────────
   const agentRegistry = new AgentRegistry();
   await agentRegistry.load();
+  agentRegistry.watch(); // 熱重載：agent.json 變更時自動更新，無需重啟
 
   const sessionStore = new SessionStore();
   await sessionStore.init();

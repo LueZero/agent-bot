@@ -15,7 +15,8 @@ RUNNER_LOGS="${RUNNER_LOGS_DIR:-/logs/agents/main}"
 mkdir -p "${WORKSPACE_DIR:-/workspace}" "${SESSIONS_DIR:-/sessions}" /shared "$RUNNER_LOGS"
 
 # 修正 volume 掛載後可能由 root 建立的目錄擁有者，讓 node 用戶可寫入
-chown -R node:node "${WORKSPACE_DIR:-/workspace}" "${SESSIONS_DIR:-/sessions}" "$RUNNER_LOGS" 2>/dev/null || true
+# /shared 也一併修正：volume 掛載後可能為 root 所有，導致 node user 無法讀取共享檔
+chown -R node:node "${WORKSPACE_DIR:-/workspace}" "${SESSIONS_DIR:-/sessions}" /shared "$RUNNER_LOGS" 2>/dev/null || true
 
 echo "[entrypoint] Starting nanoclaw-pi agent runner..."
 echo "[entrypoint] Agent: ${AGENT_ID:-unknown}, Port: ${PORT:-3000}"

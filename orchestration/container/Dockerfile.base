@@ -40,7 +40,7 @@ RUN mkdir -p \
     /logs/agents \
     /agent-config/skills \
     /agent-config/extensions \
-    && chown -R node:node /app /workspace /sessions /agent-config /logs
+    && chown -R node:node /app /workspace /sessions /shared /agent-config /logs
 
 # 複製 entrypoint（root 身份）
 COPY entrypoint.sh /entrypoint.sh
