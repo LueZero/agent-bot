@@ -61,7 +61,8 @@ export interface SessionEntry {
 
 interface SessionDeps {
   agentConfig: AgentConfig;
-  model?: Model<any>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  model?: any;
   authStorage: AuthStorage;
   modelRegistry: ModelRegistry;
   agentDir: string;
