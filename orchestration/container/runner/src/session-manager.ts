@@ -19,7 +19,8 @@ import {
   estimateTokens,
 } from '@earendil-works/pi-coding-agent';
 import { cleanupSessionResources } from '@earendil-works/pi-ai';
-import type { AgentSession, ToolDefinition } from '@earendil-works/pi-coding-agent';
+import type { Model } from '@earendil-works/pi-ai';
+import type { AgentSession, ToolDefinition, AuthStorage, ModelRegistry } from '@earendil-works/pi-coding-agent';
 import { loadAgentConfig } from './agent-config.js';
 import type { AgentConfig } from './agent-config.js';
 import { SecureResourceLoader } from './secure-resource-loader.js';
@@ -46,7 +47,7 @@ export interface SessionEntry {
   createdAt: number;
   lastUsedAt: number;
   /** SettingsManager instance，用於動態調整 keepRecentTokens */
-  sm?: any;
+  sm?: SettingsManager;
   /** agentConfig snapshot，供 applyOverheadToEntry 計算使用 */
   agentConfig?: { contextWindow?: number; maxTokens?: number };
   /**
@@ -60,10 +61,9 @@ export interface SessionEntry {
 
 interface SessionDeps {
   agentConfig: AgentConfig;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  model?: any;
-  authStorage: any;
-  modelRegistry: any;
+  model?: Model<any>;
+  authStorage: AuthStorage;
+  modelRegistry: ModelRegistry;
   agentDir: string;
   /** 工廠函式：為每個 session 建立專屬工具組（含 delegate_agent + read_shared_file） */
   makeToolsForSession: (sessionId: string, userId: string) => ToolDefinition[];
@@ -111,7 +111,7 @@ export function userWorkspaceDir(userId: string): string {
 export function applyOverheadToEntry(
   entry: SessionEntry,
   overhead: number,
-  sm: any,
+  sm: SettingsManager,
   agentConfig: { contextWindow?: number; maxTokens?: number },
   sessionId: string,
 ): void {
@@ -325,35 +325,62 @@ export async function createSession(sessionId: string, userId: string): Promise<
       `threshold=${threshold} keepRecent=${keepRecentTokens} targetFill=${targetFill}`);
   }
 
-  // 偵測連續相同工具失敗 → terminate 與當前批次，讓模型有機會自行調整回覆方式
+  // ── Loop guard（透過 session.subscribe 實作）──────────────────────────────
+  //
+  // 問題背景：原本用 session.agent.afterToolCall 偵測連續工具錯誤，
+  // 但 pi 的 AgentSession 在每次 prompt() 內部會重新設定 this.agent.afterToolCall，
+  // 覆蓋掉此處設定的 guard，導致 guard 從未執行。
+  //
+  // 修正：改用 session.subscribe() 監聽 tool_execution_end 事件，
+  // pi 不會覆蓋外部訂閱者，guard 可正確觸發。
+  //
+  // 觸發條件：
+  //   1. 連續 LOOP_THRESHOLD 次相同工具 + 相同錯誤訊息 → abort session
+  //   2. 累計 MAX_AGENT_TURNS 輪次（跨 prompt）→ abort session（防無限委派）
   {
-    let _errCount = 0;
-    let _lastErrKey = '';
-    const HOOK_LOOP_THRESHOLD = 3; // 連續相同工具錯誤 3 次 → terminate batch
-    session.agent.afterToolCall = async ({ toolCall, result, isError }) => {
-      const toolName = toolCall.name; // AfterToolCallContext 用 toolCall.name，不是 toolName
-      if (isError) {
-        const rc = (result as any)?.content;
-        const txt = Array.isArray(rc) ? (rc.find((c: any) => c?.type === 'text')?.text ?? '') : '';
-        const key = `${toolName}:${txt.slice(0, 80)}`;
-        if (key === _lastErrKey) {
-          _errCount++;
-          if (_errCount >= HOOK_LOOP_THRESHOLD) {
-            agentLog('ERROR', sessionId,
-              `afterToolCall:loop_guard tool=${toolName} consecutive=${_errCount} — terminate batch`);
-            _errCount = 0; // reset 避免重複記錄
-            return { terminate: true }; // 終止此批次，讓模型調整
+    const LOOP_THRESHOLD  = 5;   // 連續相同工具錯誤 5 次 → abort
+    const MAX_AGENT_TURNS = 120; // 單 session 累計 turns 上限（防異常長跑）
+    let _errCount    = 0;
+    let _lastErrKey  = '';
+    let _totalTurns  = 0;
+
+    session.subscribe((event: any) => {
+      if (event.type === 'tool_execution_end') {
+        if (event.isError) {
+          const rc  = event.result?.content;
+          const txt = Array.isArray(rc)
+            ? (rc.find((c: any) => c?.type === 'text')?.text ?? '')
+            : (typeof event.result === 'string' ? event.result : '');
+          const key = `${event.toolName as string}:${txt.slice(0, 80)}`;
+          if (key === _lastErrKey) {
+            _errCount++;
+            if (_errCount >= LOOP_THRESHOLD) {
+              agentLog('ERROR', sessionId,
+                `loop_guard:abort tool=${event.toolName} consecutive=${_errCount} — aborting session`);
+              _errCount = 0;
+              session.abort().catch(() => {});
+            }
+          } else {
+            _lastErrKey = key;
+            _errCount   = 1;
           }
         } else {
-          _lastErrKey = key;
-          _errCount = 1;
+          // 成功工具呼叫重置計數
+          _errCount   = 0;
+          _lastErrKey = '';
         }
-      } else {
-        _errCount = 0;
+      } else if (event.type === 'agent_end') {
+        // 每次 agent_end（一次 prompt 完成）重置錯誤連續計數，累加總 turns
+        _errCount  = 0;
         _lastErrKey = '';
+        _totalTurns += (event.turns ?? 0) as number;
+        if (_totalTurns >= MAX_AGENT_TURNS) {
+          agentLog('ERROR', sessionId,
+            `loop_guard:max_turns totalTurns=${_totalTurns} >= ${MAX_AGENT_TURNS} — aborting session`);
+          session.abort().catch(() => {});
+        }
       }
-      return undefined;
-    };
+    });
   }
 
   const entry: SessionEntry = {

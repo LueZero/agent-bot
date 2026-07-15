@@ -9,12 +9,12 @@
     "start": "node dist/index.js"
   },
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "^0.79.1",
-    "@earendil-works/pi-agent-core": "^0.79.1",
-    "@earendil-works/pi-ai": "^0.79.1",
+    "@earendil-works/pi-coding-agent": "^0.79.10",
+    "@earendil-works/pi-agent-core": "^0.79.10",
+    "@earendil-works/pi-ai": "^0.79.10",
     "express": "^4.21.2",
     "nanoid": "^5.0.9",
-    "pi-subagents": "latest",
+    "pi-subagents": "0.34.0",
     "zod": "3.23.8"
   },
   "devDependencies": {
