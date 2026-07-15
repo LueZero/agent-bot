@@ -108,6 +108,30 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
         });
         return;
       }
+
+      // ── Watchdog：防止 compaction 掛住導致 session.prompt() 永遠不 resolve ──────
+      //
+      // 問題：agent:end willRetry=false 之後，pi library 可能觸發 threshold compaction。
+      // 若 compaction 的 LLM 呼叫本身也 overflow（context 已超出摘要請求所需空間），
+      // pi library 會記錄 model:final_error 但 **不 emit compaction_end**，
+      // 導致 session.prompt() 永遠不 resolve/reject。
+      // 結果：runner SSE stream 永久 open，前台 sending=true 卡死，無法下一輪對話。
+      //
+      // 修正：偵測到 agent:end willRetry=false 後，用短時 watchdog 替換主逾時。
+      // 若 session.prompt() 在 POST_AGENT_END_WATCHDOG_MS 內未 resolve（正常壓縮完成），
+      // 強制 abort session → catch 區塊送出 error 事件 → SSE 關閉 → 前台解除卡死。
+      if (event.type === 'agent_end' && !(event as any).willRetry) {
+        const POST_AGENT_END_WATCHDOG_MS = 90_000; // 90s：正常壓縮 < 30s，此為安全上限
+        if (timeout) clearTimeout(timeout);
+        timeout = setTimeout(() => {
+          if (!finished) {
+            agentLog('WARN', sessionId,
+              `watchdog:post_agent_end — session.prompt() still blocking ${POST_AGENT_END_WATCHDOG_MS}ms after agent:end (compaction may have hung), aborting to unblock SSE stream`);
+            abortPrompt('post_agent_end_watchdog').catch(() => {});
+          }
+        }, POST_AGENT_END_WATCHDOG_MS);
+      }
+
       handleEvent(event, sessionId, turnIdx, toolNames, usageRef, errorRef, send);
     });
 

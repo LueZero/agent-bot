@@ -168,7 +168,7 @@ A2A 目前是節點級信任：只要 `X-A2A-Secret` 正確，Orchestrator 會�
 | 會話管理 | ✅ | ✅ | 建立/刪除/列表；JSONL auto-restore；跨主機別除通知所有 participants |
 | 即時串流回應 | ✅ | ✅ | SSE pipe；TraceCard 顯示思考/工具/委派過程 |
 | 提示模板 | ✅ | ⏳ | Runner `/agent/prompts`；Orchestrator proxy；前端 `/` autocomplete 待實作 |
-| 壓縮 | ✅ | ✅ | Runner SSE `compaction_start/end`；自動壓縮設定依 `contextWindow` 縮放；截斷偵測 `truncated`；前台 TraceCard + 截斷警告 banner；詳見 [COMPACTION.md](./COMPACTION.md) |
+| 壓縮 | ✅ | ✅ | **四層漸進式壓縮**：L3 tool_result_budget（截斷超大 tool result，防單一大檔案爆 context）→ L2 micro_compact（舊 tool result 替換佔位符，保留最近 3 筆）→ L4 LLM 摘要（pi library 內建）。Runner SSE `compaction_start/end`；自動壓縮設定依 `contextWindow` 縮放；截斷偵測 `truncated`；前台 TraceCard + 截斷警告 banner；詳見 [COMPACTION.md](./COMPACTION.md) |
 | 檔案上傳與下載 | ✅ | ✅ | session-bound 上傳（`/api/sessions/:id/files`）；跨主機上傳會帶 `sessionId` 存到遠端；workspace 依 `?agentId=` 路由；`list_shared_files` 工具供 AI 列出已上傳檔案，`SecureResourceLoader` 注入 `FILE_TOOLS_HINT` / `WORKSPACE_TOOLS_HINT` 規範工具使用行為 |
 
 ---

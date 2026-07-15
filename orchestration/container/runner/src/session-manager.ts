@@ -374,6 +374,95 @@ export async function createSession(sessionId: string, userId: string): Promise<
           // 成功工具呼叫重置計數
           _errCount   = 0;
           _lastErrKey = '';
+
+          // ── L3: tool_result_budget ─────────────────────────────────────────
+          // 單一 tool result 超出 context budget 上限時立即截斷，防止大檔案（如數百KB
+          // 的 Config.json）一次性注入導致 context 溢出、壓縮也救不了的連鎖崩潰。
+          // ── L2: micro_compact ──────────────────────────────────────────────
+          // 保留最近 L2_KEEP_RECENT 筆完整 tool result，舊的替換為佔位符，
+          // 減少 context 累積速度，讓壓縮有更多 headroom 可用。
+          //
+          // 設計原則（同 s08 context_compact）：便宜操作先跑（0 API 呼叫），
+          // 貴的 LLM 摘要壓縮作為最後一道防線。
+          {
+            const msgs: any[] = (session as any).messages ?? [];
+            const ctxWin = ctxWindowForSm ?? 0;
+            // L3 上限：context window 的 25% × 3 char/token（對中文保守估算）
+            // 例如 ctxWindow=70399 → L3_MAX = 70399 × 3 × 0.25 ≈ 52,800 chars
+            // 預設 16,000 chars（雲端大視窗模型也受保護，避免 A2A 傳回大量內容）
+            const L3_MAX_CHARS = ctxWin > 0 ? Math.floor(ctxWin * 3 * 0.25) : 16_000;
+            const L2_KEEP_RECENT = 3; // 保留最近 3 筆 tool result 完整內容
+
+            // 收集所有有意義大小的 tool result 訊息索引
+            const toolResultIdxs: number[] = [];
+            for (let i = 0; i < msgs.length; i++) {
+              const msg = msgs[i];
+              if (!msg) continue;
+              // Format A: pi / Anthropic 格式 { role:'user', content:[{type:'tool_result',...}] }
+              if (msg.role === 'user' && Array.isArray(msg.content)) {
+                if (msg.content.some((b: any) => b?.type === 'tool_result' && typeof b.content === 'string' && b.content.length > 200))
+                  toolResultIdxs.push(i);
+              }
+              // Format B: OpenAI 格式 { role:'tool', content: string }
+              else if (msg.role === 'tool' && typeof msg.content === 'string' && msg.content.length > 200) {
+                toolResultIdxs.push(i);
+              }
+            }
+
+            // L3: 截斷最近一筆超大 tool result
+            if (toolResultIdxs.length > 0) {
+              const lastIdx = toolResultIdxs[toolResultIdxs.length - 1];
+              const msg = msgs[lastIdx];
+              if (msg.role === 'user' && Array.isArray(msg.content)) {
+                for (const block of msg.content) {
+                  if (block?.type === 'tool_result' && typeof block.content === 'string' && block.content.length > L3_MAX_CHARS) {
+                    const total = block.content.length;
+                    block.content = block.content.slice(0, L3_MAX_CHARS) +
+                      `\n\n[L3:truncated] 內容截斷（共 ${total} chars，上限 ${L3_MAX_CHARS} chars）。` +
+                      `請用 bash/Python 只讀取所需片段，避免讀整個大檔案。`;
+                    agentLog('WARN', sessionId,
+                      `l3:budget tool=${event.toolName as string} total=${total} limit=${L3_MAX_CHARS} truncated`);
+                  }
+                }
+              } else if (msg.role === 'tool' && typeof msg.content === 'string' && msg.content.length > L3_MAX_CHARS) {
+                const total = msg.content.length;
+                msgs[lastIdx] = {
+                  ...msg,
+                  content: msg.content.slice(0, L3_MAX_CHARS) +
+                    `\n\n[L3:truncated] 內容截斷（共 ${total} chars，上限 ${L3_MAX_CHARS} chars）。` +
+                    `請用 bash/Python 只讀取所需片段，避免讀整個大檔案。`,
+                };
+                agentLog('WARN', sessionId,
+                  `l3:budget tool=${event.toolName as string} total=${total} limit=${L3_MAX_CHARS} truncated`);
+              }
+            }
+
+            // L2: 壓縮舊 tool result（保留最近 L2_KEEP_RECENT 筆完整）
+            if (toolResultIdxs.length > L2_KEEP_RECENT) {
+              const toCompact = toolResultIdxs.slice(0, toolResultIdxs.length - L2_KEEP_RECENT);
+              let compacted = 0;
+              for (const idx of toCompact) {
+                const msg = msgs[idx];
+                if (msg.role === 'user' && Array.isArray(msg.content)) {
+                  let changed = false;
+                  const newContent = msg.content.map((b: any) => {
+                    if (b?.type === 'tool_result' && typeof b.content === 'string' && b.content.length > 200) {
+                      changed = true; compacted++;
+                      return { ...b, content: '[L2:compacted] 舊 tool result 已清除以節省 context 空間，需要時請重新呼叫工具。' };
+                    }
+                    return b;
+                  });
+                  if (changed) msgs[idx] = { ...msg, content: newContent };
+                } else if (msg.role === 'tool' && typeof msg.content === 'string' && msg.content.length > 200) {
+                  msgs[idx] = { ...msg, content: '[L2:compacted] 舊 tool result 已清除以節省 context 空間，需要時請重新呼叫工具。' };
+                  compacted++;
+                }
+              }
+              if (compacted > 0)
+                agentLog('INFO', sessionId,
+                  `l2:micro_compact compacted=${compacted} total=${toolResultIdxs.length} keepRecent=${L2_KEEP_RECENT}`);
+            }
+          }
         }
       } else if (event.type === 'agent_end') {
         // 每次 agent_end（一次 prompt 完成）重置錯誤連續計數，累加總 turns

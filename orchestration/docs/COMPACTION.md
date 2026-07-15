@@ -2,7 +2,65 @@
 
 本文件說明 Runner 對 pi-coding-agent 壓縮（Compaction）功能的整合策略、各模型適配方式，以及前台互動行為。
 
-官方文件：[earendil-works/pi compaction.md](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/compaction.md)
+官方文件：[earendil-works/pi compaction.md](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/compaction.md)  
+四層壓縮參考：[s08_context_compact](https://github.com/shareAI-lab/learn-claude-code/tree/main/s08_context_compact)
+
+---
+
+## 四層漸進式壓縮管線（Runner 實作）
+
+設計原則：**便宜的先跑，貴的後跑**（0 API 呼叫優先，LLM 摘要最後）。
+
+```
+工具執行完成
+     ↓
+[L3] tool_result_budget   → 截斷超大 tool result（0 API，sync，in-place）
+     ↓
+[L2] micro_compact        → 舊 tool result 替換佔位符（0 API，sync，in-place）
+     ↓
+[L4] 壓縮閾值檢查          → LLM 生成摘要（1 API，由 pi library 觸發）
+     ↓
+[應急] model:final_error  → 即使壓縮也失敗（context 已超出壓縮摘要所需空間）
+```
+
+### L3：tool_result_budget（`session-manager.ts`）
+
+**觸發**：每次 `tool_execution_end` 事件（成功工具呼叫後）  
+**條件**：最近一筆 tool result 超過 `L3_MAX_CHARS`  
+**操作**：直接截斷訊息物件（in-place），原 context 立刻生效  
+
+```
+L3_MAX_CHARS = contextWindow × 3 × 0.25  （25% of context budget）
+DCB 範例：70,399 × 3 × 0.25 ≈ 52,800 chars
+雲端預設：16,000 chars
+```
+
+**背景**：讀取 351KB Config.json（≈ 88,000 tokens），單一 tool result
+超過整個 context window（70,399 tokens），壓縮無法救援（連摘要請求也 overflow）。
+L3 在工具執行後立即截斷，防止此類「單一大檔案殺死 session」的場景。
+
+**log 範例**：
+```
+[WARN] l3:budget tool=read total=351600 limit=52800 truncated
+```
+
+### L2：micro_compact（`session-manager.ts`）
+
+**觸發**：每次 `tool_execution_end` 事件（成功工具呼叫後）  
+**條件**：session 中存在超過 `L2_KEEP_RECENT = 3` 筆 tool result  
+**操作**：舊 tool result 內容替換為佔位符（in-place），不刪除訊息結構  
+
+**作用**：防止多次讀取大量工具輸出導致 context 緩慢填滿。
+
+**log 範例**：
+```
+[INFO] l2:micro_compact compacted=7 total=10 keepRecent=3
+```
+
+### L4：LLM 摘要壓縮（pi library 內建）
+
+詳見下方「Library 壓縮機制（官方設計）」章節。  
+L3 + L2 有效降低 context 增長速度，讓 L4 的摘要請求有足夠空間執行。
 
 ---
 
