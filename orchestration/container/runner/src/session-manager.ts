@@ -325,6 +325,37 @@ export async function createSession(sessionId: string, userId: string): Promise<
       `threshold=${threshold} keepRecent=${keepRecentTokens} targetFill=${targetFill}`);
   }
 
+  // 偵測連續相同工具失敗 → terminate 與當前批次，讓模型有機會自行調整回覆方式
+  {
+    let _errCount = 0;
+    let _lastErrKey = '';
+    const HOOK_LOOP_THRESHOLD = 3; // 連續相同工具錯誤 3 次 → terminate batch
+    session.agent.afterToolCall = async ({ toolCall, result, isError }) => {
+      const toolName = toolCall.name; // AfterToolCallContext 用 toolCall.name，不是 toolName
+      if (isError) {
+        const rc = (result as any)?.content;
+        const txt = Array.isArray(rc) ? (rc.find((c: any) => c?.type === 'text')?.text ?? '') : '';
+        const key = `${toolName}:${txt.slice(0, 80)}`;
+        if (key === _lastErrKey) {
+          _errCount++;
+          if (_errCount >= HOOK_LOOP_THRESHOLD) {
+            agentLog('ERROR', sessionId,
+              `afterToolCall:loop_guard tool=${toolName} consecutive=${_errCount} — terminate batch`);
+            _errCount = 0; // reset 避免重複記錄
+            return { terminate: true }; // 終止此批次，讓模型調整
+          }
+        } else {
+          _lastErrKey = key;
+          _errCount = 1;
+        }
+      } else {
+        _errCount = 0;
+        _lastErrKey = '';
+      }
+      return undefined;
+    };
+  }
+
   const entry: SessionEntry = {
     session,
     userId,

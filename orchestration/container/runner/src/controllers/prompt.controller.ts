@@ -69,7 +69,10 @@ export function handleEvent(
     case 'tool_execution_end': {
       const toolName = toolNames.get(event.toolCallId) ?? event.toolCallId;
       toolNames.delete(event.toolCallId);
-      const isError = (event.result as any)?.isError ?? false;
+      // isError 是 Pi SDK event 的頂層欄位，不在 event.result 裡
+      // Pi 的 createErrorToolResult() 建出的 result 沒有 .isError，但事件本身有 .isError = true
+      // 備用 event.result?.details?.isError 相容自訂工具（它們用 details.isError）
+      const isError = (event as any).isError ?? (event.result as any)?.details?.isError ?? false;
       const rc      = (event.result as any)?.content;
       const summary = Array.isArray(rc) ? (rc.find((c: any) => c?.type === 'text')?.text ?? '').slice(0, 120) : '';
       agentLog(isError ? 'WARN' : 'INFO', sessionId,
