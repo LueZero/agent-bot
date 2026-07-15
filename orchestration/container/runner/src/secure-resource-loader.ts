@@ -75,6 +75,26 @@ const WORKSPACE_TOOLS_HINT = `
 - ❌ 用 \`bash\` 的 \`echo\` 或重導向寫檔，應使用 \`write_workspace_file\`。
 `.trimStart();
 
+// ── Skill 啟用規範 ────────────────────────────────────────────────────────
+const SKILL_ACTIVATION_HINT = `
+## [SYSTEM] Skill 啟用規範
+
+當任務說明或 AGENTS.md 指示「啟用某個 skill」（例如 \`skill({ name: "db-query" })\` 或「啟用 db-query skill」），
+必須依以下步驟執行，**禁止跳過直接操作**：
+
+1. 在 system prompt 的 \`<available_skills>\` 列表中，找到對應 skill 的 \`<location>\` 路徑。
+2. 使用 \`read\` 工具讀取該路徑（例如 \`/agent-config/skills/db-query/SKILL.md\`）。
+3. 取得 SKILL.md 全文後，依照其中的步驟規範執行操作。
+
+**示例**：若需要啟用 \`db-query\` skill：
+\`\`\`
+read("/agent-config/skills/db-query/SKILL.md")
+\`\`\`
+再依照讀出的規範執行 DB 連線、查詢等操作。
+
+若 \`<available_skills>\` 中找不到對應 skill，直接回報錯誤，禁止自行推斷執行方式。
+`.trimStart();
+
 // ── 共享檔案工具使用規範 ───────────────────────────────────────────────────
 const FILE_TOOLS_HINT = `
 ## [SYSTEM] 上傳檔案工具使用規範
@@ -113,6 +133,6 @@ export class SecureResourceLoader implements ResourceLoader {
 
   /** 在原有的 appendSystemPrompt 清單末尾追加工具使用規範與安全邊界。 */
   getAppendSystemPrompt(): string[] {
-    return [...this.inner.getAppendSystemPrompt(), WORKSPACE_TOOLS_HINT, FILE_TOOLS_HINT, SECURITY_BOUNDARY];
+    return [...this.inner.getAppendSystemPrompt(), SKILL_ACTIVATION_HINT, WORKSPACE_TOOLS_HINT, FILE_TOOLS_HINT, SECURITY_BOUNDARY];
   }
 }
