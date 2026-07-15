@@ -344,9 +344,14 @@ export async function createSession(sessionId: string, userId: string): Promise<
     let _errCount    = 0;
     let _lastErrKey  = '';
     let _totalTurns  = 0;
+    let _promptTurns = 0; // 本次 prompt 內的 turns，agent_end 時累加到 _totalTurns
 
     session.subscribe((event: any) => {
-      if (event.type === 'tool_execution_end') {
+      if (event.type === 'agent_start') {
+        _promptTurns = 0;
+      } else if (event.type === 'turn_end') {
+        _promptTurns++;
+      } else if (event.type === 'tool_execution_end') {
         if (event.isError) {
           const rc  = event.result?.content;
           const txt = Array.isArray(rc)
@@ -372,9 +377,11 @@ export async function createSession(sessionId: string, userId: string): Promise<
         }
       } else if (event.type === 'agent_end') {
         // 每次 agent_end（一次 prompt 完成）重置錯誤連續計數，累加總 turns
-        _errCount  = 0;
+        // 注意：pi 的 agent_end 事件沒有 turns 欄位，必須由 turn_end 事件自行計數。
+        _errCount   = 0;
         _lastErrKey = '';
-        _totalTurns += (event.turns ?? 0) as number;
+        _totalTurns += _promptTurns;
+        _promptTurns = 0;
         if (_totalTurns >= MAX_AGENT_TURNS) {
           agentLog('ERROR', sessionId,
             `loop_guard:max_turns totalTurns=${_totalTurns} >= ${MAX_AGENT_TURNS} — aborting session`);
