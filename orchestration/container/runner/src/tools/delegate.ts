@@ -207,8 +207,11 @@ function _handleDelegateEvent(
     case 'text_delta':
       if (typeof evt.delta === 'string') {
         textParts.push(evt.delta);
-        // 即時串流：把累積至今的完整文字推給 onUpdate，讓前台看到子代理人回應即時成長
-        onUpdate?.({ content: [{ type: 'text', text: textParts.join('') }] });
+        // 只傳最近 400 字元作為即時預覽（非完整累積），避免 React state 爆炸造成頁面無法滾動
+        // 最終完整結果由 execute() 回傳的 content 呈現，這裡只是進度提示
+        const _full = textParts.join('');
+        const _preview = _full.length > 400 ? '…' + _full.slice(-400) : _full;
+        onUpdate?.({ content: [{ type: 'text', text: _preview }] });
       }
       break;
     case 'delegation_end':

@@ -539,7 +539,9 @@ export default function ChatPage() {
                 break
               }
 
-              // 子代理人即時進度：附加到最近一個未完成的 delegate 追蹤項
+              // 子代理人即時進度：取代（非附加）最近一個未完成的 delegate 追蹤項
+              // 注意：後端 delegate.ts 已傳最後 400 字元預覽（非完整累積），
+              // 前端也改為 REPLACE 語意，避免雙重累積造成頁面 DOM 爆炸無法滾動
               case 'tool_progress': {
                 const progressText = (evt.text as string) ?? ''
                 if (!progressText) break
@@ -548,7 +550,7 @@ export default function ChatPage() {
                 if (lastDelegate >= 0) {
                   const updated = liveTraceRef.current.map((e, i) =>
                     i === lastDelegate
-                      ? { ...e, content: (e.content ? e.content + '\n' : '') + progressText }
+                      ? { ...e, content: progressText }  // REPLACE，非 append
                       : e
                   )
                   liveTraceRef.current = updated

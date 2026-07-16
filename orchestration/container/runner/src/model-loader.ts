@@ -71,13 +71,17 @@ export function loadModel(config: AgentConfig, registry?: ModelRegistry): Return
   // 直接構造 Model<'openai-completions'>，不經過 SDK 模型登錄查詢
   // 參考：https://github.com/earendil-works/pi/tree/main/packages/ai#custom-models
   if (config.baseUrl) {
+    // reasoning: true 表示此模型支援 thinking 模式。
+    // 設為 true 後，pi SDK 才會依 thinkingLevel 送出 enable_thinking 參數給 LM Studio。
+    // 規則：agent.json 有設 thinkingLevel（且非 "off"）→ true；否則 false（不送 thinking 參數）
+    const hasThinking = !!config.thinkingLevel && config.thinkingLevel !== 'off';
     const customModel = {
       id:            config.model,
       name:          config.model,
       api:           'openai-completions' as const,
       provider:      config.provider,
       baseUrl:       config.baseUrl,
-      reasoning:     false,
+      reasoning:     hasThinking,
       input:         ['text'] as Array<'text' | 'image'>,
       cost:          { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow: config.contextWindow ?? 32768,
