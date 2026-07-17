@@ -14,7 +14,7 @@ cp .env.example .env
 
 | 變數 | 預設值 | 說明 |
 |------|--------|------|
-| `API_PORT` | `9000` | 監聽 port |
+| `API_PORT` | `8000` | 監聽 port |
 | `API_HOST` | `0.0.0.0` | 監聽位址 |
 | `DB_HOST` | `192.168.8.199` | PostgreSQL 主機 |
 | `DB_PORT` | `5432` | PostgreSQL port |
