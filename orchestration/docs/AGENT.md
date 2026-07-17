@@ -97,7 +97,7 @@ agent.json 有 "baseUrl"？
   "id": "my-agent",              // 必填，須與 agents/ 目錄名稱一致
   "name": "我的代理人",           // 必填，前台顯示名稱
   "description": "功能說明",      // 顯示於 AgentsPage 及 delegate_agent 工具描述
-  "endpoint": "http://localhost:8003",  // 本機必填：Agent Runner URL
+  "endpoint": "http://localhost:xxx",  // 本機必填：Agent Runner URL
 
   // ── 模型設定 ──────────────────────────────────────────────────────────────
   "provider": "github-copilot",  // 雲端 SDK 值 或 地端自由字串
@@ -407,7 +407,7 @@ agents/analyst/
   "id": "analyst",
   "name": "資料分析代理人",
   "description": "專精資料分析、統計與視覺化的代理人",
-  "endpoint": "http://localhost:8003",
+  "endpoint": "http://localhost:1234",
   "provider": "anthropic",
   "model": "claude-opus-4-5",
   "apiKey": "env:ANTHROPIC_API_KEY",
@@ -451,10 +451,10 @@ description: Analyse datasets using Python. Generates statistics, visualisations
   "id": "coder",
   "name": "程式代理人",
   "description": "全棧開發代理人，使用本地 GPU 模型",
-  "endpoint": "http://localhost:8002",
+  "endpoint": "http://localhost:1234",
   "provider": "vllm",
   "model": "nvidia/Gemma-4-26B-A4B-NVFP4",
-  "baseUrl": "http://192.168.71.24:8000/v1",
+  "baseUrl": "http://192.168.71.24:1234/v1",
   "apiKey": "none",
   "contextWindow": 32768,
   "maxTokens": 8192,
@@ -576,7 +576,7 @@ contextTokens > contextWindow - reserveTokens（預設 16384）
   "id": "my-agent",
   "name": "我的代理人",
   "description": "代理人功能描述",
-  "endpoint": "http://localhost:8003",
+  "endpoint": "http://localhost:1234",
   "tools": ["read", "write", "edit", "bash", "grep", "find", "ls"],
   "provider": "github-copilot",
   "model": "gpt-4o",
@@ -596,7 +596,7 @@ agent-my-agent:
   container_name: nanoclaw-agent-my-agent
   restart: unless-stopped
   ports:
-    - "8003:9999"          # host port 需與 endpoint 一致
+    - "xxx:9999"          # host port 需與 endpoint 一致
   environment:
     - TZ=Asia/Taipei
     - PORT=9999
@@ -618,7 +618,7 @@ agent-my-agent:
     - pi-net
 ```
 
-> **Docker 模式 endpoint 自動改寫**：容器內偵測到 `/.dockerenv` 時，`localhost:8003` 自動改寫為 `http://nanoclaw-agent-my-agent:9999`（Bridge 網路內部名稱）。
+> **Docker 模式 endpoint 自動改寫**：容器內偵測到 `/.dockerenv` 時，`localhost:xxx` 自動改寫為 `http://nanoclaw-agent-my-agent:9999`（Bridge 網路內部名稱）。
 
 ---
 
@@ -632,9 +632,9 @@ agent-my-agent:
 {
   "id": "odt",
   "name": "ODT 代理人",
-  "remoteOrchestrator": "http://localhost:9001",  // 遠端 Orchestrator URL
+  "remoteOrchestrator": "http://localhost:xxx",  // 遠端 Orchestrator URL
   "remoteAgentId": "odt",
-  "endpoint": "http://localhost:8011",            // Agent Runner URL
+  "endpoint": "http://localhost:xxx",            // Agent Runner URL
   "tools": ["read", "write", "edit", "bash", "grep", "find", "ls"],
   "provider": "github-copilot",
   "model": "gpt-4o",

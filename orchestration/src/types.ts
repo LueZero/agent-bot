@@ -44,7 +44,7 @@ export interface AgentDefinition {
   /**
    * 跨主機代理人配置：若設定此欄位，則此代理人實際運行在遠端 nanoclaw-pi worker。
    * 本機 orchestrator 會自動將 session 與訊息透明代理到遠端。
-   * @example "http://worker-host:3100"
+   * @example "http://worker-host:9000"
    */
   remoteOrchestrator?: string;
   /**

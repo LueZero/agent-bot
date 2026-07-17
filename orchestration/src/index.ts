@@ -14,7 +14,7 @@ import 'dotenv/config';
 import express from 'express';
 import { createServer } from 'http';
 import cors from 'cors';
-import rateLimit from 'express-rate-limit';
+import rateLimit, { ipKeyGenerator } from 'express-rate-limit';
 import path from 'path';
 import fs from 'fs/promises';
 import { fileURLToPath } from 'url';
@@ -110,7 +110,7 @@ async function bootstrap() {
         if (uid) return `u:${uid}`;
       } catch { /* fall through */ }
     }
-    return req.ip ?? 'unknown';
+    return ipKeyGenerator(req.ip ?? '');
   }
 
   // 全域：每位使用者 1000 req / 15min；A2A 與健康檢查豁免

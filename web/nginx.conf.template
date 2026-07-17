@@ -1,0 +1,54 @@
+# nginx.conf.template — nanoclaw-pi-web
+#
+# 啟動時由 nginx Docker entrypoint 透過 envsubst 替換：
+#   $API_URL  → API 服務位址（e.g. http://host.docker.internal:18000）
+#   $ORCH_URL → Orchestrator 位址（e.g. http://host.docker.internal:19000）
+#
+# 其他 nginx 內建變數（$host、$http_upgrade 等）不受影響，
+# 因 docker-compose 設定了 NGINX_ENVSUBST_TEMPLATE_VARS=API_URL ORCH_URL
+
+server {
+    listen 80;
+    server_name _;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # ── Orchestration (WebSocket + REST) ─────────────────────────────────────
+    # 對應 vite.config.ts proxy: /api/orchestration → target:19000, rewrite 去掉前綴
+    location /api/orchestration/ {
+        proxy_pass $ORCH_URL/;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        # SSE（Server-Sent Events）必須關閉緩衝，否則事件無法即時推送到瀏覽器
+        proxy_buffering off;
+        proxy_cache off;
+    }
+
+    # ── API (members, auth, ams, dcb, duty, fcs ...) ─────────────────────────
+    # 對應 vite.config.ts proxy: /api → target:18000（保留 /api 前綴，API 本身有 /api/* 路由）
+    location /api/ {
+        proxy_pass $API_URL;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_read_timeout 300s;
+        client_max_body_size 200m;
+    }
+
+    # ── SPA fallback ─────────────────────────────────────────────────────────
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    # ── 靜態資源快取 ──────────────────────────────────────────────────────────
+    location ~* \.(js|css|png|jpg|jpeg|gif|ico|svg|woff2?)$ {
+        expires 1y;
+        add_header Cache-Control "public, immutable";
+    }
+}

@@ -17,6 +17,6 @@ RUN npx tsc
 # 複製 agents 目錄（代理人定義）
 COPY agents ./agents
 
-EXPOSE 3100
+EXPOSE 9000
 
 CMD ["node", "dist/index.js"]

@@ -66,12 +66,12 @@ services:
       timeout: 10s
       retries: 3
 
-  # ── Orchestrator（生產用）───────────────────────────────────────────────
+  # ── Orchestrator（生產用）─────────────────────────────────────────────── # ── Orchestrator（生產用）───────────────────────────────────────────────
   orchestrator:
     build:
       context: .
       dockerfile: Dockerfile.orchestrator
-    container_name: nanoclaw-pi-orchestrator
+    container_name: nanoclaw-orchestrator
     restart: unless-stopped
     ports:
       - "${PORT:-9000}:9999"
@@ -80,13 +80,16 @@ services:
       - PORT=9999
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET is required}
       - A2A_SHARED_SECRET=${A2A_SHARED_SECRET:?A2A_SHARED_SECRET is required}
+      # MEMBER_JWT_SECRET 必須與 nanoclaw-pi-api 的 MEMBER_JWT_SECRET 相同
+      # 用來驗證 api 簽發的會員 JWT；未設定時 fallback 到 JWT_SECRET
+      - MEMBER_JWT_SECRET=${MEMBER_JWT_SECRET:-}
       - API_KEY=${API_KEY:-}
       - ORCHESTRATOR_BASE_URL=${ORCHESTRATOR_BASE_URL:-http://localhost:9000}
     volumes:
       # Session metadata (sessions.json) → data/sessions/（與本機 dev 共用，前台統一查詢）
       - ./data/sessions:/app/data/sessions
-      # 上傳檔案 → data/workspace/uploads/ （與 agent 容器的 /shared 共享）
-      - ./data/workspace/uploads:/app/data/uploads
+      # 工作區
+      - ./data/workspace:/app/data/workspace
       - ./agents:/app/agents:ro
     networks:
       - pi-net
