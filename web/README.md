@@ -53,7 +53,7 @@ npm run preview
 
 建議至少先啟動以下兩個服務：
 
-1. `orchestration`（預設 `http://localhost:8000`）
-2. `api`（預設 `http://localhost:9000`）
+1. `orchestration`（預設 `http://localhost:9000`）
+2. `api`（預設 `http://localhost:8000`）
 
 若後端未啟動，前端頁面可載入，但聊天資料與部分 API 會出現連線錯誤。
