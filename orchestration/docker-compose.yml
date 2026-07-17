@@ -74,7 +74,7 @@ services:
     container_name: nanoclaw-pi-orchestrator
     restart: unless-stopped
     ports:
-      - "${PORT:-8000}:9999"
+      - "${PORT:-9000}:9999"
     environment:
       - NODE_ENV=production
       - PORT=9999
