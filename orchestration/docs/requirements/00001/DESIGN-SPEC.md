@@ -89,7 +89,7 @@ Runner 啟動時向 orchestrator 的 `/a2a/agents` 查詢可被委派的代理�
 // 啟動時執行
 const agentsResp = await fetch(`${ORCHESTRATOR_URL}/a2a/agents`, ...);
 availableAgents = list.filter(a => a.id !== AGENT_ID);
-// 工具 description 動態包含：[目前可委派代理人： coder (...)  odt (...)]
+// 工具 description 動態包含：[目前可委派代理人： XXX (...)  XXX (...)]
 ```
 
 AI 看到的 description 是實際已註冊的代理人，不會猜測或呼叫不存在的 agent。
@@ -128,7 +128,7 @@ async call(req: A2ARequest): Promise<A2AResult> {
 
   if (localAgent?.endpoint) {
     return this._callLocal(callId, req, result, localAgent.endpoint);
-    // 適用：本機 runner（coder:8002）、跨主機委派（odt/agent.json 同時有 endpoint + remoteOrchestrator）
+    // 適用：本機 runner（coder:8002）、跨主機委派（xxx/agent.json 同時有 endpoint + remoteOrchestrator）
   } else {
     return this._callRemote(callId, req, result);
     // 適用：廣播 REMOTE_ORCHESTRATORS，目標在另一個節點上
@@ -137,11 +137,11 @@ async call(req: A2ARequest): Promise<A2AResult> {
 ```
 
 > **為何跨主機委派也走 `_callLocal`？**  
-> `agents/odt/agent.json` 同時有兩個欄位：
+> `agents/xxx/agent.json` 同時有兩個欄位：
 > - `remoteOrchestrator`：Pi 建立跨主機 session 時用
-> - `endpoint`：odt-runner 的直接 URL（如 `http://odt-host:8011`）
+> - `endpoint`：xxx-runner 的直接 URL（如 `http://xxx-host:8011`）
 >
-> A2ARouter 看到 `endpoint` 就直接打 runner，runner 以 auto-restore 機制接收，不需繞回 ODT Orchestrator。
+> A2ARouter 看到 `endpoint` 就直接打 runner，runner 以 auto-restore 機制接收，不需繞回 XXX Orchestrator。
 
 #### _callLocal：共用 sessionId（`src/orchestrator/a2a-router.ts`）
 
@@ -230,7 +230,7 @@ onEvent({ ...evt, delegatedTo: toAgentId, delegationCallId: callId })
 
 ## 需求 3：直接訪問跨主機代理人
 
-> 前台點擊 ODT 代理人直接訪問，SESSION 要在遠端協調者處理，但本機要能管控到去刪除或新增
+> 前台點擊 XXX 代理人直接訪問，SESSION 要在遠端協調者處理，但本機要能管控到去刪除或新增
 
 ### 設計
 
@@ -244,14 +244,14 @@ const session = await sessionStore.create({
   // 不含 agentEndpoint（Pi 側不直接打 runner）
 });
 
-// 帶入 Pi 生成的 sessionId，讓 ODT 沿用同一個 ID
-POST ODT:9001/api/sessions {
+// 帶入 Pi 生成的 sessionId，讓 XXX 沿用同一個 ID
+POST XXX:9001/api/sessions {
   agentId: remoteAgentId,
   sessionId: session.sessionId,   // ← 統一 ID（B1 修復）
   // Header: X-A2A-Secret, X-Forwarded-User
 }
 
-// 若 ODT 失敗 → rollback
+// 若 XXX 失敗 → rollback
 await sessionStore.delete(session.sessionId);  // 不留孤兒（需求5）
 ```
 
@@ -261,17 +261,17 @@ await sessionStore.delete(session.sessionId);  // 不留孤兒（需求5）
 
 | 節點 | 記錄用途 |
 |------|---------|
-| Pi | `sessionId → remoteOrchestrator`，代理所有請求到 ODT |
-| ODT | `sessionId → agentEndpoint`，代理到 odt-runner |
+| Pi | `sessionId → remoteOrchestrator`，代理所有請求到 XXX |
+| XXX | `sessionId → agentEndpoint`，代理到 xxx-runner |
 
-兩端用同一個 sessionId，刪除時 Pi 通知 ODT，ODT 清自己的記錄，不會不同步。
+兩端用同一個 sessionId，刪除時 Pi 通知 XXX，XXX 清自己的記錄，不會不同步。
 
 #### 前台訊息全程由 Pi 代理
 
 ```
 前台 → POST Pi/api/sessions/:id/stream
-  Pi 查 session.remoteOrchestrator → proxy → ODT/api/sessions/:id/stream
-  ODT 查自己的 session.agentEndpoint → proxy → odt-runner SSE
+  Pi 查 session.remoteOrchestrator → proxy → xxx/api/sessions/:id/stream
+  XXX 查自己的 session.agentEndpoint → proxy → xxx-runner SSE
   SSE 事件反向透傳回前台
 ```
 
@@ -397,7 +397,7 @@ if (session.remoteOrchestrator) {
 if (session.remoteOrchestrator) {
   // 跨主機 session：attachmentIds 已是遠端 fileId（上傳時 proxy 回傳的）
   // 直接傳給遠端 Orchestrator，無需轉換
-  POST ODT/api/messages/send { sessionId, message, attachmentIds }
+  POST XXX/api/messages/send { sessionId, message, attachmentIds }
 } else {
   // 本機 session：查 FileService 取得 containerPath，帶入 runner
   containerPath = `/shared/${fileService.getMetadata(attachmentId).storagePath}`;
@@ -490,9 +490,9 @@ api.piWorkspaceFiles(activeSession.id, activeSession.agentId)
 ```typescript
 // ── 跨主機 session ──
 const session = await sessionStore.create({ remoteOrchestrator, ... });
-const remoteResp = await fetch(`${ODT}/api/sessions`, { ... });
+const remoteResp = await fetch(`${XXX}/api/sessions`, { ... });
 if (!remoteResp.ok) {
-  await sessionStore.delete(session.sessionId);  // ODT 失敗 → rollback
+  await sessionStore.delete(session.sessionId);  // XXX 失敗 → rollback
 }
 
 // ── 本機 session ──
@@ -515,7 +515,7 @@ const allRecords = sessionStore.getAllBySessionId(id);
 
 // 對每筆記錄：
 for (const r of allRecords) {
-  if (r.remoteOrchestrator) await DELETE ODT/api/sessions/:id  // 跨主機（等待，去重）
+  if (r.remoteOrchestrator) await DELETE XXX/api/sessions/:id  // 跨主機（等待，去重）
   if (r.agentEndpoint)      DELETE runner/sessions/:id          // 本機 runner（fire-and-forget）
 }
 // 移除所有本機 SessionRecord（一次清空）
@@ -547,7 +547,7 @@ async function getOrRestoreSession(sessionId: string): Promise<SessionEntry | nu
 
 | # | 檔案 | 問題 | 修復 |
 |---|------|------|------|
-| B1 | `sessions.ts` | endpoint 分支建立 session 時未帶 `sessionId`，ODT 自己生成新 ID → Pi 查不到 → Session not found | 加入 `sessionId: parsed.data.sessionId` |
+| B1 | `sessions.ts` | endpoint 分支建立 session 時未帶 `sessionId`，XXX 自己生成新 ID → Pi 查不到 → Session not found | 加入 `sessionId: parsed.data.sessionId` |
 | B2 | `a2a-router.ts callStream` | 使用 `a2a-stream-${callId}` 臨時 ID，委派歷史寫到錯誤 JSONL；finally 刪除了 session | 改用 `fromSessionId`，移除 DELETE |
 | B3 | `a2a-router.ts _callLocal/callStream` | runner 收到的 userId 是 `a2a:default`，`read_shared_file` 的 `/shared/<userId>/` 路徑算錯，附件讀取失敗 | 從 `sessionStore.get(fromSessionId)?.userId` 取真實 userId |
 | B4 | `a2a.ts` + `a2a-router.ts` + `runner/index.ts` | `shareFileIds` 只同步了檔案，runner `/prompt` 請求未帶 `attachments`，AI 不知道附件路徑 | 新增 `resolvedAttachments`：a2a.ts 計算路徑，A2ARouter 帶進 runner prompt；runner 同步端點補 attachments 處理 |
@@ -557,8 +557,8 @@ async function getOrRestoreSession(sessionId: string): Promise<SessionEntry | nu
 | B8 | `sessions.ts` + `session-store.ts` | `fileRegistry` 在 `SessionRecord` 中追蹤 fileId 映射，跨主機上傳時前台收到的已是遠端 fileId，不需轉換 | 移除 `fileRegistry`；`GET /:id/files` 改用 `remoteOrchestrator` 判斷直接 proxy 或 `listForSession()` |
 | B9 | `sessions.ts` | 跨主機 session 檔案刪除走舊 `DELETE /api/files/:remoteId`，Pi 找不到該檔 | 新增 `DELETE /api/sessions/:id/files/:fileId`：有 `remoteOrchestrator` 則 proxy 到遠端 |
 | B10 | `a2a-router.ts _callRemote` | 跨主機 A2A 委派完成後，在 Pi 沒有建立 SessionRecord → 前台 `?agentId=coder` 查不到委派 session | `_callRemote` 廣播成功後呼叫 `sessionStore.create({ remoteOrchestrator })` |
-| B11 | `a2a.ts A2ACallSchema` | `resolvedAttachments` 不在 schema 中，ODT 接到跨主機委派請求時會丟棄已解析路徑，重新處理 shareFileIds 找不到 Pi 檔案 | 加入 `resolvedAttachments` 到 schema；若已提供則跳過 shareFileIds 處理 |
+| B11 | `a2a.ts A2ACallSchema` | `resolvedAttachments` 不在 schema 中，XXX 接到跨主機委派請求時會丟棄已解析路徑，重新處理 shareFileIds 找不到 Pi 檔案 | 加入 `resolvedAttachments` 到 schema；若已提供則跳過 shareFileIds 處理 |
 | B12 | `sessions.ts` + `messages.ts` + `pi/web api.ts` + `ChatPage.tsx` | `GET /api/sessions/:id/messages` 沒有代理人篩選，永遠打主記錄（default runner），切換到 coder session 看到的是 default 的歷史訊息 | 加入 `?agentId=` query param；後端用 `getByAgent()` 找正確 runner；前台兩處 `piMessages()` 呼叫都傳入 `activeSession.agentId` |
 | B13 | `container/runner/src/index.ts` 同步 `/prompt` 端點 | 只訂閱 `text_delta` 事件，缺少 `turn:start`/`tool:*`/`agent:end` logging，且不回傳 `usage` → 委派代理人（coder）日誌靜默，`delegate:done` 顯示 `in=- out=- cost=-` | 改用與 `/prompt/stream` 相同的完整 `session.subscribe()` switch 處理；response 加入 `usage` 欄位 |
-| G1 | `pi/web ChatPage.tsx` + `api.ts` | `handleFileSelect` 永遠呼叫 `api.piFileUpload()` 存 Pi 本機，跨主機 session 附件 ODT 讀不到 | 有 activeSession 時改用 `api.piSessionFileUpload(sessionId, file)` |
-| B14 | `sessions.ts` + `api.ts` + `ChatPage.tsx` | files 端點（POST/GET/DELETE）一律用 `sessionStore.get(id)` 取第一筆，delegation 場景下拿到的是 `default`（Pi 本機）而非 `odt`（跨主機） → 上傳/下載/列表全打錯主機 | 四個 files 端點加入 `?agentId=` query param，使用 `getByAgent()` 精確查找；`api.ts` 四個 function 加 `agentId?` 參數；`ChatPage.tsx` 所有 files 呼叫帶入 `activeSession.agentId` |
+| G1 | `pi/web ChatPage.tsx` + `api.ts` | `handleFileSelect` 永遠呼叫 `api.piFileUpload()` 存 Pi 本機，跨主機 session 附件 XXX 讀不到 | 有 activeSession 時改用 `api.piSessionFileUpload(sessionId, file)` |
+| B14 | `sessions.ts` + `api.ts` + `ChatPage.tsx` | files 端點（POST/GET/DELETE）一律用 `sessionStore.get(id)` 取第一筆，delegation 場景下拿到的是 `default`（Pi 本機）而非 `xxx`（跨主機） → 上傳/下載/列表全打錯主機 | 四個 files 端點加入 `?agentId=` query param，使用 `getByAgent()` 精確查找；`api.ts` 四個 function 加 `agentId?` 參數；`ChatPage.tsx` 所有 files 呼叫帶入 `activeSession.agentId` |

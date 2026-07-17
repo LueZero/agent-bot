@@ -37,7 +37,7 @@ Web  :5174
                     ▼             ▼             ▼
               Agent Runner  Agent Runner   Agent Runner  ...
                  :8001         :8002         :800x
-               agent-main    agent-ams      (自訂)
+               agent-main    agent-xxx      (自訂)
 ```
 
 每個 Agent Runner 以 `pi` SDK 運行，Orchestrator 透過 `agents/` 目錄自動掃描並載入所有代理人，無需額外設定。詳見 [orchestration/docs/ARCHITECTURE.md](orchestration/docs/ARCHITECTURE.md)。

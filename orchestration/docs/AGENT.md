@@ -628,12 +628,12 @@ agent-my-agent:
 `agent.json` 可同時包含 `remoteOrchestrator` 和 `endpoint`，兩個專案共用同一份檔案。
 
 ```json
-// agents/odt/agent.json（兩個專案共用同一份上版控）
+// agents/xxx/agent.json（兩個專案共用同一份上版控）
 {
-  "id": "odt",
-  "name": "ODT 代理人",
+  "id": "xxx",
+  "name": "xxx 代理人",
   "remoteOrchestrator": "http://localhost:xxx",  // 遠端 Orchestrator URL
-  "remoteAgentId": "odt",
+  "remoteAgentId": "xxx",
   "endpoint": "http://localhost:xxx",            // Agent Runner URL
   "tools": ["read", "write", "edit", "bash", "grep", "find", "ls"],
   "provider": "github-copilot",
@@ -658,14 +658,14 @@ Orchestrator 收到請求建立 SESSION
 
 | 專案 | PORT | remoteOrchestrator | 判斷結果 |
 |---|---|---|---|
-| Pi | 9000 | localhost:9001 | 9001 ≠ 9000 → 轉發到 ODT |
-| ODT | 9001 | localhost:9001 | 9001 = 9001 → isSelf 跨過，用 endpoint |
+| Pi | 9000 | localhost:9001 | 9001 ≠ 9000 → 轉發到 XXX |
+| XXX | 9001 | localhost:9001 | 9001 = 9001 → isSelf 跨過，用 endpoint |
 
 **必要步驟：**
 
-1. 建立 `agents/odt/agent.json`（含兩個欄位，共用一份上版控）
-2. 建立 `agents/odt/AGENTS.md`（系統提示）
-3. 建立 `agents/odt/Dockerfile`
+1. 建立 `agents/xxx/agent.json`（含兩個欄位，共用一份上版控）
+2. 建立 `agents/xxx/AGENTS.md`（系統提示）
+3. 建立 `agents/xxx/Dockerfile`
 4. `docker-compose.yml` 要已定義對應服務
 5. 遠端機器需獨立部署完整 Orchestrator + Agent Runner
 6. ⚠️ 兩端 `A2A_SHARED_SECRET` **必須相同**

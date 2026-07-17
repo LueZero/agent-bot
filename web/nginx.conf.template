@@ -30,7 +30,7 @@ server {
         proxy_cache off;
     }
 
-    # ── API (members, auth, ams, dcb, duty, fcs ...) ─────────────────────────
+    # ── API (members, auth ...) ─────────────────────────
     # 對應 vite.config.ts proxy: /api → target:18000（保留 /api 前綴，API 本身有 /api/* 路由）
     location /api/ {
         proxy_pass $API_URL;

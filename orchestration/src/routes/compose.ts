@@ -31,13 +31,7 @@ const COMPOSE_DIR = path.resolve(__dirname, '..', '..');
 // ── 允許操作的 service 名稱（排除 agent-base 與 orchestrator）──────────────
 const ALLOWED_SERVICES = new Set([
   'agent-main',
-  'agent-ams',
-  'agent-dcb',
-  'agent-duty',
-  'agent-fcs',
-  'agent-lib',
-  'agent-phm',
-  'agent-odt',
+  'agent-*'
 ]);
 
 // ── compose 環境 → compose 檔案名稱 ─────────────────────────────────────────
@@ -102,14 +96,7 @@ async function getContainerState(name: string): Promise<ContainerState> {
 
 // ── 服務靜態 metadata（供前台顯示）──────────────────────────────────────────
 const SERVICE_META: Record<string, { name: string; port: number; description: string }> = {
-  'agent-main':  { name: 'Main',  port: 8001, description: '主 Agent Runner' },
-  'agent-ams':   { name: 'AMS',   port: 8002, description: '告警管理系統' },
-  'agent-dcb':   { name: 'DCB',   port: 8003, description: '數位控制匯流排' },
-  'agent-duty':  { name: 'Duty',  port: 8004, description: '值班監控' },
-  'agent-fcs':   { name: 'FCS',   port: 8005, description: '飛行控制系統' },
-  'agent-lib':   { name: 'Lib',   port: 8006, description: '知識庫' },
-  'agent-phm':   { name: 'PHM',   port: 8007, description: '預測性健康管理' },
-  'agent-odt':   { name: 'ODT',   port: 8011, description: '跨主機代理（ODT）' },
+  'agent-main':  { name: 'Main',  port: 8001, description: '主 Agent Runner' }
 };
 
 // ── 路由建立 ─────────────────────────────────────────────────────────────────

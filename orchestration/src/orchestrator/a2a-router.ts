@@ -110,8 +110,8 @@ export class A2ARouter {
           userId: realUserId,
           agentId: req.toAgentId,
           agentEndpoint,
-          // 若目標代理人同時有 remoteOrchestrator（如 odt），也一併記錄
-          // 讓前台 ?agentId=odt 可路由訊息，刪除時也能通知遠端清理
+          // 若目標代理人同時有 remoteOrchestrator（如 xxx），也一併記錄
+          // 讓前台 ?agentId=xxx 可路由訊息，刪除時也能通知遠端清理
           ...(agentDef?.remoteOrchestrator ? { remoteOrchestrator: agentDef.remoteOrchestrator } : {}),
         }).catch(() => {});
       }

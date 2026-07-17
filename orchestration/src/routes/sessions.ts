@@ -65,7 +65,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     if (agentDef.remoteOrchestrator && !isSelf(agentDef.remoteOrchestrator)) {
       try {
         const remoteAgentId = agentDef.remoteAgentId ?? agentId;
-        // Pi 先建立 session（取得 sessionId），再帶給 ODT 使用（統一 ID）
+        // Pi 先建立 session（取得 sessionId），再帶給 XXX 使用（統一 ID）
         const session = await sessionStore.create({ userId, agentId, remoteOrchestrator: agentDef.remoteOrchestrator });
         const remoteResp = await fetch(`${agentDef.remoteOrchestrator}/api/sessions`, {
           method: 'POST',

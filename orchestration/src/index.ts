@@ -96,7 +96,7 @@ async function bootstrap() {
   //             上限 1000/15min ≈ 1.1 req/s，正常監控頁重整不受影響
   //
   // 舊設定 300/15min 全 IP 共用會導致：多位使用者 + A2A 內部呼叫 + 監控頁重整
-  // 短時間打爆限制 → 前端全部變「載入中」，DCB 收到 429 無法執行委派任務
+  // 短時間打爆限制 → 前端全部變「載入中」，XXX 收到 429 無法執行委派任務
 
   /** 從 Authorization header 安全解析 JWT sub/id（失敗回退 IP） */
   function extractRateLimitKey(req: import('express').Request): string {

@@ -54,13 +54,6 @@ pi/web  (${VITE_PORT:-5174})
 | api | `${API_PORT:-8000}` | — | — |
 | orchestrator | `${PORT:-9000}` | `${PORT:-8000}` | `9999` |
 | agent-main | `agent.json → endpoint`（預設 `8001`）| `8001` | `9999` |
-| agent-ams | `agent.json → endpoint`（預設 `8002`）| `8002` | `9999` |
-| agent-dcb | `agent.json → endpoint`（預設 `8003`）| `8003` | `9999` |
-| agent-duty | `agent.json → endpoint`（預設 `8004`）| `8004` | `9999` |
-| agent-fcs | `agent.json → endpoint`（預設 `8005`）| `8005` | `9999` |
-| agent-lib | `agent.json → endpoint`（預設 `8006`）| `8006` | `9999` |
-| agent-phm | `agent.json → endpoint`（預設 `8007`）| `8007` | `9999` |
-| agent-odt | `agent.json → endpoint`（預設 `8011`）| `8011` | `9999` |
 
 > **本機開發**：Orchestrator 讀取 `PORT` env，預設 `9000`。  
 > **Docker 部署**：orchestrator host port 由 `${PORT:-8000}` 決定，容器內固定 `9999`。  
@@ -232,13 +225,6 @@ A2A 目前是節點級信任：只要 `X-A2A-Secret` 正確，Orchestrator 會�
 |------|---------|-----------|---------|------|
 | `agent-base` | —（build only）| — | — | |
 | `agent-main` | `nanoclaw-agent-main` | `8001` | `9999` | |
-| `agent-ams` | `nanoclaw-agent-ams` | `8002` | `9999` | |
-| `agent-dcb` | `nanoclaw-agent-dcb` | `8003` | `9999` | |
-| `agent-duty` | `nanoclaw-agent-duty` | `8004` | `9999` | |
-| `agent-fcs` | `nanoclaw-agent-fcs` | `8005` | `9999` | |
-| `agent-lib` | `nanoclaw-agent-lib` | `8006` | `9999` | |
-| `agent-phm` | `nanoclaw-agent-phm` | `8007` | `9999` | |
-| `agent-odt` | `nanoclaw-agent-odt` | `8011` | `9999` | 跨主機選用 |
 |  | 動態新增 |  |  | |
 
 ### Volume Bind-Mount

@@ -23,8 +23,8 @@ const A2ACallSchema = z.object({
   prompt: z.string().min(1),
   shareFileIds: z.array(z.string()).optional(),
   /**
-   * 上游已解析的附件（跨主機中繼時由 Pi 填入後傳給 ODT）。
-   * 若存在則直接使用，跳過 shareFileIds 重新處理（ODT 不持有 Pi 的檔案）。
+   * 上游已解析的附件（跨主機中繼時由 Pi 填入後傳給 xxx）。
+   * 若存在則直接使用，跳過 shareFileIds 重新處理（xxx 不持有 Pi 的檔案）。
    */
   resolvedAttachments: z.array(z.object({
     fileId: z.string(),
@@ -136,7 +136,7 @@ export function buildA2ARouter(a2aRouter: A2ARouter, sessionStore?: SessionStore
    * SSE 串流委派——返回子代理人的完整事件流
    *
    * 關鍵修復：綁定 req.on('close') 以偵測 client 斷線（delegate.ts abort）。
-   * 斷線時立即取消 callStream 下游的 dcb fetch 與 nodeStream，
+   * 斷線時立即取消 callStream 下游的 xxx fetch 與 nodeStream，
    * 防止 zombie connection 堆積耗盡 orchestrator 的 file descriptor。
    */
   router.post('/call/stream', async (req, res) => {

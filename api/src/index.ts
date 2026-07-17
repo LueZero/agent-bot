@@ -4,10 +4,6 @@ import { config } from "./config.js";
 import { initPgSchema, pool } from "./services/pg.js";
 import { cleanupExpiredTokens } from "./services/memberDb.js";
 import { registerMemberRoutes } from "./routes/members/index.js";
-import { registerAmsRoutes } from "./routes/ams/index.js";
-import { registerDcbRoutes } from "./routes/dcb/index.js";
-import { registerDutyRoutes } from "./routes/duty/index.js";
-import { registerFcsRoutes } from "./routes/fcs/index.js";
 import fastifyMultipart from "@fastify/multipart";
 
 process.on("unhandledRejection", (reason) => {
@@ -24,7 +20,7 @@ const app = Fastify({
       ? { transport: { target: "pino-pretty", options: { colorize: true } } }
       : {}),
   },
-  bodyLimit: 200 * 1024 * 1024, // 200 MB (FCS image uploads)
+  bodyLimit: 200 * 1024 * 1024, // 200 MB (image uploads)
 });
 
 await app.register(fastifyCors, {
@@ -43,10 +39,6 @@ await app.register(fastifyMultipart, { limits: { fileSize: 200 * 1024 * 1024 } }
 
 // ── Routes ─────────────────────────────────────────────────────────────────
 await registerMemberRoutes(app);
-await registerAmsRoutes(app);
-await registerDcbRoutes(app);
-await registerDutyRoutes(app);
-await registerFcsRoutes(app);
 
 // ── Health ─────────────────────────────────────────────────────────────────
 app.get("/health", async () => ({

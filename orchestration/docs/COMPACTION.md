@@ -31,7 +31,7 @@
 
 ```
 L3_MAX_CHARS = contextWindow × 3 × 0.25  （25% of context budget）
-DCB 範例：70,399 × 3 × 0.25 ≈ 52,800 chars
+XXX 範例：70,399 × 3 × 0.25 ≈ 52,800 chars
 雲端預設：16,000 chars
 ```
 
