@@ -96,7 +96,7 @@ AI 看到的 description 是實際已註冊的代理人，不會猜測或呼叫�
 
 #### 委派交接協議與 `delegate_status`（`container/runner/src/tools/delegate.ts`）
 
-目前 DCB、AMS 已開放 `delegate_status`。`delegate_agent` 對這兩個目標送出 A2A 請求前，使用 `buildDelegationPrompt()` 在原始任務後附加本次委派交接協議；不修改目標代理人的 system prompt、`AGENTS.md` 或 skill，也不需要前端介入。
+目前已開放 `delegate_status`。`delegate_agent` 對這兩個目標送出 A2A 請求前，使用 `buildDelegationPrompt()` 在原始任務後附加本次委派交接協議；不修改目標代理人的 system prompt、`AGENTS.md` 或 skill，也不需要前端介入。
 
 `delegate_status` 回報欄位如下：
 
@@ -114,7 +114,7 @@ Runner 從 A2A SSE 的 `tool_start` 事件擷取 `delegate_status` 參數，處�
 - `completed`：將結果與結構化狀態回傳 Main，不建立續派鎖。
 - `completed` 同時帶有非空 `remaining`，或 `canProceedNext: false`：由 `normalizeDelegateStatusReport()` 正規化為 `partial`，再套用續派鎖。
 - `partial` / `blocked`：將狀態寫入目前 Main session 的回合鎖，回傳 `requiresMainDecision: true`；Main 本回合再次呼叫 `delegate_agent` 時會被拒絕。
-- DCB / AMS 未呼叫 `delegate_status`：路由合成 `blocked` 狀態，原因為未依交接協議回報，不使用自然語言內容猜測完成度。
+- 未呼叫 `delegate_status`：路由合成 `blocked` 狀態，原因為未依交接協議回報，不使用自然語言內容猜測完成度。
 - 每次使用者對 Main 發起新的 prompt 時，`beginDelegationTurn(sessionId)` 會清除上一回合的續派鎖，讓 Main 依使用者的新決定繼續處理。
 
 此機制只負責 A2A 交接與 Main 的續派控制；不建立委派代理人到前端的額外詢問通道。
