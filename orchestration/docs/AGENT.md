@@ -289,6 +289,8 @@ Main 透過 `delegate_agent` 委派 DCB 或 AMS 時，runner 會在原始任務�
 - `partial`：只完成一部分或仍需使用者決定；Main 本回合停止續派。
 - `blocked`：目前無法繼續；Main 本回合停止續派。
 
+`completed` 不得同時提供非空 `remaining`，且 `canProceedNext` 必須為 `true`。若代理人回報「completed 但仍等待使用者確認」等矛盾組合，工具與 Main 路由都會將它正規化為 `partial`。
+
 若 DCB 或 AMS 未呼叫 `delegate_status`，`delegate_agent` 不會從一般回覆文字推測完成度，而會合成 `blocked` 狀態並鎖住 Main 本回合的下一次委派。使用者對 Main 發出下一個 prompt 時才會重置該回合鎖。
 
 目前已在 `agents/dcb/agent.json` 與 `agents/ams/agent.json` 開放 `delegate_status`；其他代理人尚未加入此交接協議。

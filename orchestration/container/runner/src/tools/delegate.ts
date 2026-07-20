@@ -11,7 +11,7 @@ import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { ORCHESTRATOR_URL, A2A_SHARED_SECRET, AGENT_ID, DELEGATE_TIMEOUT_MS } from '../config.js';
 import { agentLog } from '../logger.js';
 import { getSessionAttachments } from '../session-manager.js';
-import type { DelegateStatusReport } from './delegate-status.js';
+import { normalizeDelegateStatusReport, type DelegateStatusReport } from './delegate-status.js';
 
 // partial / blocked 回傳後，本回合不得再委派；下一則使用者訊息進入時重置。
 const _delegationTurnGates = new Map<string, { agentId: string; report: DelegateStatusReport }>();
@@ -57,12 +57,11 @@ function buildDelegationPrompt(toAgentId: string, taskPrompt: string): string {
   if (!DELEGATE_STATUS_AGENTS.has(toAgentId)) return taskPrompt;
 
   return `${taskPrompt}\n\n` +
-    `[A2A 委派交接協議]\n` +
+    `[委派交接協議]\n` +
     `這是本次委派的傳輸協議，不是工作內容的一部分。完成工作後必須呼叫 delegate_status，且該呼叫必須是本次任務最後一個工具呼叫：\n` +
     `- completed：委派工作已完整完成。\n` +
     `- partial：只完成一部分，仍有待辦或需要使用者決定。\n` +
     `- blocked：目前無法繼續。\n` +
-    `若涉及發布 MQ、正式環境寫入或其他需要確認的動作，不要直接向使用者提問；請回報 partial，並在 remaining 清楚寫出待確認事項。\n` +
     `不得只在一般回覆文字中描述狀態而省略 delegate_status。`;
 }
 
@@ -224,7 +223,7 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
           return { content: text('（代理人無回覆內容）'), details: { isError: false } };
         }
         // delegateStatus 在 SSE data callback 中賦值；建立明確快照供 TS 控制流分析。
-        const finalDelegateStatus = (delegateStatus ?? (
+        const submittedDelegateStatus = (delegateStatus ?? (
           DELEGATE_STATUS_AGENTS.has(p.toAgentId)
             ? {
                 completion: 'blocked',
@@ -234,6 +233,9 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
               }
             : null
         )) as DelegateStatusReport | null;
+        const finalDelegateStatus = submittedDelegateStatus
+          ? normalizeDelegateStatusReport(submittedDelegateStatus)
+          : null;
         if (finalDelegateStatus && finalDelegateStatus.completion !== 'completed') {
           _delegationTurnGates.set(fromSessionId, { agentId: p.toAgentId, report: finalDelegateStatus });
           const nextChoice = finalDelegateStatus.canProceedNext
