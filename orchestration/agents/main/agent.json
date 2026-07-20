@@ -8,6 +8,7 @@
   "model": "gpt-4o",
   "contextWindow": 128000,
   "maxTokens": 4096,
+  "thinkingLevel": "medium",
   "compat": {
     "supportsDeveloperRole": false,
     "supportsReasoningEffort": false,

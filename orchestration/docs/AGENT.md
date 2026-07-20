@@ -125,7 +125,7 @@ agent.json 有 "baseUrl"？
   "thinkingLevel": "low",        // "low" | "medium" | "high" — 不填表示停用
 
   // ── 工具控制 ──────────────────────────────────────────────────────────────
-  "tools": ["read", "write", "edit", "bash", "grep", "find", "ls", "delegate_agent"],
+  "tools": ["read", "write", "edit", "bash", "grep", "find", "ls", "delegate_agent", "delegate_status"],
   "excludeTools": [],            // 排除特定工具
   "noTools": null,               // "all" 停用所有 | "builtin" 只停用內建
 
@@ -270,11 +270,28 @@ export default [tool1, tool2, tool3];
 | `find` | 查找檔案 |
 | `ls` | 列出目錄 |
 | `delegate_agent` | 委派子任務給其他代理人（系統自動注入）|
+| `delegate_status` | 委派對象回報 `completed`、`partial` 或 `blocked` 結構化完成狀態（需列入目標代理人的 `agent.json` tools）|
 | `list_shared_files` | 列出使用者已上傳的所有共享檔案（路徑＋大小）；系統自動注入 |
 | `read_shared_file` | 讀取共享檔案內容；超過 200KB 只回傳前段 |
 | `link_workspace_file` | 取得 workspace 檔案的顯示標記與下載連結 |
 | `write_workspace_file` | 將文字或二進位內容寫入 workspace 目錄 |
 | `subagent` | 在容器內 spawn 子代理人進程（需安裝 `pi-subagents`，base image 已預裝）|
+
+---
+
+## 委派完成狀態交接
+
+Main 透過 `delegate_agent` 委派 DCB 或 AMS 時，runner 會在原始任務後附加本次 A2A 交接協議，不需要修改目標代理人的 system prompt、`AGENTS.md` 或 skill，也不需要前端直接承接委派代理人的詢問。
+
+支援此協議的代理人應在工作結束時呼叫 `delegate_status`：
+
+- `completed`：委派工作完整完成，Main 可繼續後續委派。
+- `partial`：只完成一部分或仍需使用者決定；Main 本回合停止續派。
+- `blocked`：目前無法繼續；Main 本回合停止續派。
+
+若 DCB 或 AMS 未呼叫 `delegate_status`，`delegate_agent` 不會從一般回覆文字推測完成度，而會合成 `blocked` 狀態並鎖住 Main 本回合的下一次委派。使用者對 Main 發出下一個 prompt 時才會重置該回合鎖。
+
+目前已在 `agents/dcb/agent.json` 與 `agents/ams/agent.json` 開放 `delegate_status`；其他代理人尚未加入此交接協議。
 
 ---
 

@@ -44,6 +44,7 @@ import {
 import { loadAgentConfig } from './agent-config.js';
 import { buildAuthStorage, buildModelRegistry, loadModel, PI_AUTH_PATH } from './model-loader.js';
 import { makeDelegateAgentTool, setAvailableAgents } from './tools/delegate.js';
+import { makeDelegateStatusTool } from './tools/delegate-status.js';
 import { makeReadSharedFileTool } from './tools/read-shared-file.js';
 import { makeListSharedFilesTool } from './tools/list-shared-files.js';
 import { makeWriteWorkspaceFileTool } from './tools/write-workspace-file.js';
@@ -102,6 +103,7 @@ initSessionManager({
   agentDir: AGENT_DIR,
   makeToolsForSession: (sessionId, userId) => [
     makeDelegateAgentTool(sessionId),
+    makeDelegateStatusTool(),
     makeListSharedFilesTool(userId),
     makeReadSharedFileTool(userId),
     makeWriteWorkspaceFileTool(userId),

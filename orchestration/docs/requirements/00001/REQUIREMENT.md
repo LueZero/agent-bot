@@ -41,6 +41,14 @@ A2ARouter 委派完成後，目標 agentId 在 SessionStore 建立**獨立 Sessi
 
 Runner 啟動時向 orchestrator 的 `/a2a/agents` 查詢可委派代理人列表，動態組建工具 description。AI 看到的是實際已註冊的代理人，不會猜測或呼叫不存在的 agent。
 
+### 委派完成狀態與續派控制
+
+- 支援 `delegate_status` 的委派對象完成工作時，必須回報 `completed`、`partial` 或 `blocked`，並提供摘要、剩餘事項及是否可進入下一個委派。
+- `delegate_agent` 在 A2A 任務訊息中附加本次交接協議，不依賴修改目標代理人的 system prompt、`AGENTS.md` 或 skill。
+- `completed` 代表本次委派已完整完成；`partial` 或 `blocked` 代表 Main 必須停止本回合後續委派，先將剩餘事項交由使用者決定。
+- 若支援此協議的委派對象未呼叫 `delegate_status`，路由不得從一般回覆文字推測完成度，必須視為 `blocked` 並禁止本回合續派。
+- 使用者確認仍由 Main 的既有 session 對話處理；委派代理人的獨立 session 不直接銜接前端詢問流程。
+
 ### 狀態：✅ 符合（已更新實作）
 
 ---

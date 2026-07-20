@@ -11,6 +11,14 @@ import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { ORCHESTRATOR_URL, A2A_SHARED_SECRET, AGENT_ID, DELEGATE_TIMEOUT_MS } from '../config.js';
 import { agentLog } from '../logger.js';
 import { getSessionAttachments } from '../session-manager.js';
+import type { DelegateStatusReport } from './delegate-status.js';
+
+// partial / blocked 回傳後，本回合不得再委派；下一則使用者訊息進入時重置。
+const _delegationTurnGates = new Map<string, { agentId: string; report: DelegateStatusReport }>();
+
+export function beginDelegationTurn(sessionId: string): void {
+  _delegationTurnGates.delete(sessionId);
+}
 
 // ── 可委派代理人清單快取（避免每次 delegate 前都呼叫 /a2a/agents）─────────────
 let _agentListCache: Array<{ id: string }> = [];
@@ -37,6 +45,25 @@ export interface DelegateAgentInfo {
   id: string;
   name: string;
   description?: string;
+}
+
+/**
+ * Agents which currently expose the delegate_status custom tool.
+ * Keep the protocol in the delegation transport instead of agent/system prompts.
+ */
+const DELEGATE_STATUS_AGENTS = new Set(['dcb', 'ams']);
+
+function buildDelegationPrompt(toAgentId: string, taskPrompt: string): string {
+  if (!DELEGATE_STATUS_AGENTS.has(toAgentId)) return taskPrompt;
+
+  return `${taskPrompt}\n\n` +
+    `[A2A 委派交接協議]\n` +
+    `這是本次委派的傳輸協議，不是工作內容的一部分。完成工作後必須呼叫 delegate_status，且該呼叫必須是本次任務最後一個工具呼叫：\n` +
+    `- completed：委派工作已完整完成。\n` +
+    `- partial：只完成一部分，仍有待辦或需要使用者決定。\n` +
+    `- blocked：目前無法繼續。\n` +
+    `若涉及發布 MQ、正式環境寫入或其他需要確認的動作，不要直接向使用者提問；請回報 partial，並在 remaining 清楚寫出待確認事項。\n` +
+    `不得只在一般回覆文字中描述狀態而省略 delegate_status。`;
 }
 
 let _agents: DelegateAgentInfo[] = [];
@@ -73,6 +100,21 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
       const text = (msg: string) => [{ type: 'text' as const, text: msg }];
       const preview = p.prompt.length > 80 ? p.prompt.slice(0, 80) + '...' : p.prompt;
 
+      const gate = _delegationTurnGates.get(fromSessionId);
+      if (gate) {
+        agentLog('WARN', fromSessionId,
+          `delegate:blocked_by_status previous=${gate.agentId} completion=${gate.report.completion} next=${p.toAgentId}`);
+        return {
+          content: text(
+            `本回合不能繼續委派給「${p.toAgentId}」。` +
+            `前一位代理人「${gate.agentId}」目前狀態為 ${gate.report.completion}：` +
+            `${gate.report.remaining ?? gate.report.summary}。` +
+            '請 Main 先詢問使用者要繼續目前代理人或進入下一位代理人。'
+          ),
+          details: { isError: true, blockedByDelegateStatus: gate.report },
+        };
+      }
+
       // ── Health pre-check：確認 Orchestrator 可達且目標代理人已註冊 ──────────
       const knownAgents = await _fetchKnownAgents();
       if (knownAgents.length > 0 && !knownAgents.some(a => a.id === p.toAgentId)) {
@@ -100,7 +142,7 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
             fromAgentId: AGENT_ID,
             fromSessionId,
             toAgentId: p.toAgentId,
-            prompt: p.prompt,
+            prompt: buildDelegationPrompt(p.toAgentId, p.prompt),
             shareFileIds: mergedFileIds.length > 0 ? mergedFileIds : undefined,
             waitForResult: true,
             timeoutMs,
@@ -123,6 +165,7 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
         const textParts: string[] = [];
         let usageData: any;
         let delegationError: string | null = null; // 記錄 delegation_error/agent_error/error 訊息
+        let delegateStatus: DelegateStatusReport | null = null;
 
         // 統一使用 Node.js Readable 路徑，消除雙路 reader 邏輯。
         // 原始的「先嘗試 getReader() 再 fallback Readable.fromWeb()」有潛在無限迴圈：
@@ -145,6 +188,17 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
               if (!line.startsWith('data: ')) continue;
               try {
                 const evt = JSON.parse(line.slice(6)) as Record<string, unknown>;
+                if (evt.type === 'tool_start' && evt.toolName === 'delegate_status') {
+                  const args = evt.args as Partial<DelegateStatusReport> | undefined;
+                  if (
+                    args &&
+                    (args.completion === 'completed' || args.completion === 'partial' || args.completion === 'blocked') &&
+                    typeof args.summary === 'string' &&
+                    typeof args.canProceedNext === 'boolean'
+                  ) {
+                    delegateStatus = args as DelegateStatusReport;
+                  }
+                }
                 _handleDelegateEvent(evt, p.toAgentId, textParts, onUpdate);
                 if (evt.type === 'done') usageData = (evt as any).usage;
                 if (evt.type === 'delegation_error' || evt.type === 'agent_error' || evt.type === 'error') {
@@ -169,10 +223,42 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
           agentLog('WARN', fromSessionId, `delegate:empty to=${p.toAgentId}`);
           return { content: text('（代理人無回覆內容）'), details: { isError: false } };
         }
+        // delegateStatus 在 SSE data callback 中賦值；建立明確快照供 TS 控制流分析。
+        const finalDelegateStatus = (delegateStatus ?? (
+          DELEGATE_STATUS_AGENTS.has(p.toAgentId)
+            ? {
+                completion: 'blocked',
+                summary: `${p.toAgentId} 已回覆工作結果，但未依 A2A 交接協議回報完成狀態。`,
+                remaining: '必須由原委派代理人補呼叫 delegate_status，才能判斷是否可進入下一個委派。',
+                canProceedNext: false,
+              }
+            : null
+        )) as DelegateStatusReport | null;
+        if (finalDelegateStatus && finalDelegateStatus.completion !== 'completed') {
+          _delegationTurnGates.set(fromSessionId, { agentId: p.toAgentId, report: finalDelegateStatus });
+          const nextChoice = finalDelegateStatus.canProceedNext
+            ? '請詢問使用者要「繼續交給目前代理人處理剩餘事項」或「交給下一位代理人」。'
+            : '目前不能安全進入下一位代理人，請詢問使用者要補充、重試或停止。';
+          return {
+            content: text(
+              `${result}\n\n---\n` +
+              `[委派狀態：${finalDelegateStatus.completion}]\n` +
+              `已完成：${finalDelegateStatus.summary}\n` +
+              `尚未處理：${finalDelegateStatus.remaining ?? '未提供'}\n` +
+              `${nextChoice}\n本回合不得再呼叫 delegate_agent。`
+            ),
+            details: { delegationStatus: finalDelegateStatus, requiresMainDecision: true },
+          };
+        }
         const resultPreview = result.slice(0, 120);
         agentLog('INFO', fromSessionId,
           `delegate:done to=${p.toAgentId} traceId=${traceId} in=${usageData?.inputTokens ?? '-'} out=${usageData?.outputTokens ?? '-'} cost=${usageData?.totalCostUsd?.toFixed(6) ?? '-'} result="${resultPreview}${result.length > 120 ? '...' : ''}"`);
-        return { content: text(result), details: {} };
+        return {
+          content: text(result),
+          details: finalDelegateStatus
+            ? { delegationStatus: finalDelegateStatus, requiresMainDecision: false }
+            : {},
+        };
       } catch (err: any) {
         agentLog('ERROR', fromSessionId, `delegate:exception to=${p.toAgentId} traceId=${traceId} err=${err.message}`);
         return { content: text(`委派例外：${err.message}`), details: { isError: true } };
@@ -215,7 +301,8 @@ function _handleDelegateEvent(
       }
       break;
     case 'delegation_end':
-      if (typeof evt.result === 'string') textParts.push(evt.result);
+      // text_delta 通常已有完整內容；只在沒有 delta 時採用最終 result，避免重複內容。
+      if (textParts.length === 0 && typeof evt.result === 'string') textParts.push(evt.result);
       break;
     case 'delegation_error':
     case 'agent_error':

@@ -20,6 +20,7 @@ import { getOrRestoreSession, setSessionAttachments, recalcOverheadFromSession, 
 import { promptProcessingLock, promptAborters } from '../services/prompt-lock.service.js';
 import { handleEvent } from '../controllers/prompt.controller.js';
 import { sumUsage, appendAttachmentHint } from '../utils/content.js';
+import { beginDelegationTurn } from '../tools/delegate.js';
 
 // ── Router factory ────────────────────────────────────────────────────────────
 
@@ -67,6 +68,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
       return res.status(409).json({ error: 'Session is busy', code: 'SESSION_BUSY', sessionId });
     }
     promptProcessingLock.add(sessionId);
+    beginDelegationTurn(sessionId);
 
     entry.lastUsedAt = Date.now();
     res.setHeader('Content-Type', 'text/event-stream');
@@ -220,6 +222,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
       return res.status(409).json({ error: 'Session is busy', code: 'SESSION_BUSY', sessionId });
     }
     promptProcessingLock.add(sessionId);
+    beginDelegationTurn(sessionId);
 
     const textParts = [] as string[];
     const toolNames = new Map<string, string>();
