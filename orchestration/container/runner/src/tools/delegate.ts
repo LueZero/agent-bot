@@ -13,7 +13,7 @@ import { agentLog } from '../logger.js';
 import { getSessionAttachments } from '../session-manager.js';
 import { normalizeDelegateStatusReport, type DelegateStatusReport } from './delegate-status.js';
 
-// partial / blocked 回傳後，本回合不得再委派；下一則使用者訊息進入時重置。
+// 需要使用者決定時，本回合不得再委派；下一則使用者訊息進入時重置。
 const _delegationTurnGates = new Map<string, { agentId: string; report: DelegateStatusReport }>();
 
 export function beginDelegationTurn(sessionId: string): void {
@@ -47,15 +47,7 @@ export interface DelegateAgentInfo {
   description?: string;
 }
 
-/**
- * Agents which currently expose the delegate_status custom tool.
- * Keep the protocol in the delegation transport instead of agent/system prompts.
- */
-const DELEGATE_STATUS_AGENTS = new Set(['dcb', 'ams']);
-
 function buildDelegationPrompt(toAgentId: string, taskPrompt: string): string {
-  if (!DELEGATE_STATUS_AGENTS.has(toAgentId)) return taskPrompt;
-
   return `${taskPrompt}\n\n` +
     `[委派交接協議]\n` +
     `這是本次委派的傳輸協議，不是工作內容的一部分。完成工作後必須呼叫 delegate_status，且該呼叫必須是本次任務最後一個工具呼叫：\n` +
@@ -126,7 +118,8 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
       agentLog('INFO', fromSessionId, `delegate:start to=${p.toAgentId} traceId=${traceId} prompt="${preview}"`);
 
       // 自動帶入當前 session 的附件 fileId
-      const storedFileIds = getSessionAttachments(fromSessionId).map(a => a.fileId).filter(Boolean);
+      const sessionAttachments = getSessionAttachments(fromSessionId);
+      const storedFileIds = sessionAttachments.map(a => a.fileId).filter(Boolean);
       const mergedFileIds = [...new Set([...(p.shareFileIds ?? []), ...storedFileIds])];
 
       try {
@@ -165,6 +158,8 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
         let usageData: any;
         let delegationError: string | null = null; // 記錄 delegation_error/agent_error/error 訊息
         let delegateStatus: DelegateStatusReport | null = null;
+        let delegateStatusCallId: string | null = null;
+        let toolCallAfterDelegateStatus = false;
 
         // 統一使用 Node.js Readable 路徑，消除雙路 reader 邏輯。
         // 原始的「先嘗試 getReader() 再 fallback Readable.fromWeb()」有潛在無限迴圈：
@@ -187,16 +182,13 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
               if (!line.startsWith('data: ')) continue;
               try {
                 const evt = JSON.parse(line.slice(6)) as Record<string, unknown>;
-                if (evt.type === 'tool_start' && evt.toolName === 'delegate_status') {
-                  const args = evt.args as Partial<DelegateStatusReport> | undefined;
-                  if (
-                    args &&
-                    (args.completion === 'completed' || args.completion === 'partial' || args.completion === 'blocked') &&
-                    typeof args.summary === 'string' &&
-                    typeof args.canProceedNext === 'boolean'
-                  ) {
-                    delegateStatus = args as DelegateStatusReport;
-                  }
+                if (evt.type === 'tool_start') {
+                  if (delegateStatusCallId && evt.toolName !== 'delegate_status') toolCallAfterDelegateStatus = true;
+                  if (evt.toolName === 'delegate_status') delegateStatusCallId = String(evt.toolCallId ?? '');
+                }
+                if (evt.type === 'tool_end' && evt.toolName === 'delegate_status' && evt.isError !== true) {
+                  const report = (evt.details as any)?.delegateStatus as DelegateStatusReport | undefined;
+                  if (report) delegateStatus = report;
                 }
                 _handleDelegateEvent(evt, p.toAgentId, textParts, onUpdate);
                 if (evt.type === 'done') usageData = (evt as any).usage;
@@ -223,19 +215,20 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
           return { content: text('（代理人無回覆內容）'), details: { isError: false } };
         }
         // delegateStatus 在 SSE data callback 中賦值；建立明確快照供 TS 控制流分析。
-        const submittedDelegateStatus = (delegateStatus ?? (
-          DELEGATE_STATUS_AGENTS.has(p.toAgentId)
-            ? {
-                completion: 'blocked',
-                summary: `${p.toAgentId} 已回覆工作結果，但未依 A2A 交接協議回報完成狀態。`,
-                remaining: '必須由原委派代理人補呼叫 delegate_status，才能判斷是否可進入下一個委派。',
-                canProceedNext: false,
-              }
-            : null
-        )) as DelegateStatusReport | null;
+        const submittedDelegateStatus = (delegateStatus ?? {
+          completion: 'blocked',
+          summary: `${p.toAgentId} 已回覆工作結果，但未成功提交委派狀態。`,
+          remaining: '必須由原委派代理人以 delegate_status 補交有效的結構化狀態。',
+          canProceedNext: false,
+        }) as DelegateStatusReport;
         const finalDelegateStatus = submittedDelegateStatus
           ? normalizeDelegateStatusReport(submittedDelegateStatus)
           : null;
+        if (finalDelegateStatus && toolCallAfterDelegateStatus) {
+          finalDelegateStatus.completion = 'partial';
+          finalDelegateStatus.remaining = 'delegate_status 之後仍有其他工具呼叫，該狀態不是最後交接結果。';
+          finalDelegateStatus.canProceedNext = false;
+        }
         if (finalDelegateStatus && finalDelegateStatus.completion !== 'completed') {
           _delegationTurnGates.set(fromSessionId, { agentId: p.toAgentId, report: finalDelegateStatus });
           const nextChoice = finalDelegateStatus.canProceedNext

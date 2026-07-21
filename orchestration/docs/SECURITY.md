@@ -113,27 +113,25 @@
 ### 2.5 Layer 4 — SecureResourceLoader（System Prompt 安全邊界）
 
 **位置**：`orchestration/container/runner/src/secure-resource-loader.ts`  
-**機制**：包覆 `DefaultResourceLoader`，透過 `getAppendSystemPrompt()` 鉤子，在不修改任何 `AGENTS.md` 的情況下，對所有 `AgentSession` 自動附加安全邊界段落。
+**機制**：包覆 `OperationalResourceLoader`，透過 `getAppendSystemPrompt()` 鉤子，在不修改任何 `AGENTS.md` 的情況下，對所有 `AgentSession` 自動附加安全邊界段落。操作規範與安全政策分層，`SecureResourceLoader` 不再持有 Skill 或檔案工具提示。
 
 #### 注入順序（`getAppendSystemPrompt()` 回傳陣列）
 
 ```
 原有 AGENTS.md 內容
   ↓
-WORKSPACE_TOOLS_HINT   ← Workspace 檔案工具使用規範
+OperationalResourceLoader
+  ├─ SKILL_ACTIVATION_HINT
+  ├─ WORKSPACE_TOOLS_HINT
+  └─ SHARED_FILE_TOOLS_HINT
   ↓
-FILE_TOOLS_HINT        ← 上傳檔案工具使用規範
-  ↓
-SECURITY_BOUNDARY      ← 安全邊界（最高優先）
+SecureResourceLoader
+  └─ SECURITY_BOUNDARY ← 安全邊界（最後附加）
 ```
 
-#### WORKSPACE_TOOLS_HINT（工具行為引導）
+#### OperationalResourceLoader（工具行為引導）
 
-指導 AI 產出檔案時必須依序執行：`write_workspace_file` → `link_workspace_file` → 回覆中貼標記。禁止用 `bash echo` 寫檔或自行拼接下載 URL。
-
-#### FILE_TOOLS_HINT（工具行為引導）
-
-指導 AI 查詢上傳檔案時必須先呼叫 `list_shared_files`，再用 `read_shared_file` 讀取內容。禁止用 `ls`、`bash`、`find` 去 `/workspace` 尋找上傳檔案（上傳檔案在 `/shared/`，不在工作目錄）。
+位置：`orchestration/container/runner/src/operational-resource-loader.ts`。集中處理 Skill 啟用、Workspace 產出與共享檔案讀取方式；訊息已有 `[委派附件]` 路徑時直接使用 `read_shared_file`，沒有附件清單時才呼叫 `list_shared_files`。這些是產品操作規範，不屬於不可變安全政策。
 
 #### SECURITY_BOUNDARY（安全邊界內容摘要）
 

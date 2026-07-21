@@ -96,7 +96,7 @@ AI 看到的 description 是實際已註冊的代理人，不會猜測或呼叫�
 
 #### 委派交接協議與 `delegate_status`（`container/runner/src/tools/delegate.ts`）
 
-目前已開放 `delegate_status`。`delegate_agent` 對這兩個目標送出 A2A 請求前，使用 `buildDelegationPrompt()` 在原始任務後附加本次委派交接協議；不修改目標代理人的 system prompt、`AGENTS.md` 或 skill，也不需要前端介入。
+Runner 對所有代理人自動注入 `delegate_status`。`delegate_agent` 對任何目標送出 A2A 請求前，使用 `buildDelegationPrompt()` 在原始任務後附加本次委派交接協議；不修改目標代理人的 system prompt、`AGENTS.md` 或 skill，也不需要前端介入。
 
 `delegate_status` 回報欄位如下：
 
@@ -109,7 +109,7 @@ AI 看到的 description 是實際已註冊的代理人，不會猜測或呼叫�
 }
 ```
 
-Runner 從 A2A SSE 的 `tool_start` 事件擷取 `delegate_status` 參數，處理規則如下：
+Runner 會記錄 `delegate_status` 的 `tool_start` call ID，但只從成功的 `tool_end.details.delegateStatus` 接受已執行、已正規化的狀態，處理規則如下：
 
 - `completed`：將結果與結構化狀態回傳 Main，不建立續派鎖。
 - `completed` 同時帶有非空 `remaining`，或 `canProceedNext: false`：由 `normalizeDelegateStatusReport()` 正規化為 `partial`，再套用續派鎖。
@@ -306,7 +306,7 @@ await sessionStore.delete(session.sessionId);  // 不留孤兒（需求5）
 
 ### 需求 4.1：委派時的附件同步
 
-> 委派對象本機就直接複製檔案過去、若是跨主機必須把檔案拋過去對方那邊
+> 本機目標共用 `/shared`，不複製檔案；跨主機目標先把檔案上傳到遠端 FileService，再使用遠端回傳的有效路徑。
 
 #### shareFileIds 處理（`src/routes/a2a.ts`）
 
@@ -348,7 +348,9 @@ if (parsed.data.resolvedAttachments?.length) {
     }
   }
 }
-// callReq 帶入 resolvedAttachments → A2ARouter 傳給 runner /prompt
+// /a2a/call 與 /a2a/call/stream 共用此解析函式。
+// callReq 同時帶入 resolvedAttachments，並在 prompt 附加 [委派附件] 真實路徑；
+// A2ARouter 再傳給 runner /prompt 或 /prompt/stream。
 ```
 
 #### delegate tool 自動帶入 shareFileIds（`container/runner/src/tools/delegate.ts`）
@@ -360,20 +362,21 @@ delegate tool 在 `execute()` 中自動從 `getSessionAttachments(fromSessionId)
 // 自動帶入當前 session 的附件 fileId（無須 AI 手動指定）
 const storedFileIds = getSessionAttachments(fromSessionId).map(a => a.fileId);
 const mergedFileIds = [...new Set([...(p.shareFileIds ?? []), ...storedFileIds])];
-// mergedFileIds 帶入 POST /a2a/call { shareFileIds }
+// mergedFileIds 帶入 POST /a2a/call/stream { shareFileIds }
 ```
 
-#### runner 附件提示 AI（`container/runner/src/index.ts` — `appendAttachmentHint()`）
+#### A2A 與 Runner 附件提示
 
 ```typescript
-// POST /sessions/:id/prompt/stream 和 /prompt 共用此邏輯
-// setSessionAttachments 先存，供 delegate tool 查詢；appendAttachmentHint 讓 AI 知道路徑
+// a2a.ts 在本機/遠端路徑解析完成後，先把 [委派附件] 加入委派 prompt。
+// POST /sessions/:id/prompt/stream 和 /prompt 仍共用以下 Runner 邏輯：
 setSessionAttachments(sessionId, attachments);
 await entry.session.prompt(appendAttachmentHint(message, attachments));
 
-// appendAttachmentHint 只附加路徑提示，不含委派相關指令
+// 委派 prompt 已有 [委派附件] 時不重複附加；直接呼叫 Runner 時才補 [附件]。
 function appendAttachmentHint(message: string, attachments: any[]): string {
   if (!attachments?.length) return message;
+  if (message.includes('[委派附件]')) return message;
   const list = attachments.map(a =>
     `  • ${a.originalName}  路徑：${a.containerPath}  MIME：${a.mimeType}`
   ).join('\n');

@@ -98,7 +98,11 @@ export function handleEvent(
           } catch { /* ignore parse error */ }
         }
       }
-      send?.({ type: 'tool_end', toolName, toolCallId: event.toolCallId, isError, sessionId, agentId: AGENT_ID }); break;
+      send?.({
+        type: 'tool_end', toolName, toolCallId: event.toolCallId, isError,
+        details: (event.result as any)?.details,
+        sessionId, agentId: AGENT_ID,
+      }); break;
     }
 
     // tool_execution_update: onUpdate() callback 觸發，轉傳工具執行中的即時進度給前台

@@ -156,13 +156,13 @@ A2A 目前是節點級信任：只要 `X-A2A-Secret` 正確，Orchestrator 會�
 | 多使用者隔離 | ✅ | ✅ | JWT / API Key / Member JWT；userId 隔離 session 與工作目錄；Rate limit 以 JWT user ID 為 key（非 IP），每人 1000 req/15min，互不干擾；WS 連線以 JWT user ID 追蹤（每人最多 6 條），/a2a 路由豁免限制 |
 | 多代理人 | ✅ | ✅ | AgentRegistry 掃描 agents/；ChatPage 支援切換代理人 |
 | 跨主機代理人 | ✅ | ✅ | 統一 session id 設計；前端 AgentsPage 顯示遠端代理人 |
-| 代理人互相協作 | ✅ | ✅ | `delegate_agent` 工具自動帶入 shareFileIds；a2a.ts userId fallback 修正；`appendAttachmentHint` 通知 AI；A2A timeout 三層階層（RUNNER_PROMPT > DELEGATE_TIMEOUT > A2A streamTimeout）；timeout 後主動 abort 下游 runner 釋放 SESSION_BUSY 鎖 |
+| 代理人互相協作 | ✅ | ✅ | `delegate_agent` 自動帶入 `shareFileIds`；`/a2a/call` 與 `/a2a/call/stream` 共用附件解析；A2A 傳輸層以 `[委派附件]` 附加已驗證路徑，Runner 的 `appendAttachmentHint` 作為非委派入口 fallback；A2A timeout 三層階層（RUNNER_PROMPT > DELEGATE_TIMEOUT > A2A streamTimeout）|
 | 子代理人（Subagent）| ✅ | — | `pi-subagents` 套件透過 `additionalExtensionPaths` 載入；`PI_CODING_AGENT_DIR` 由 `AGENT_DIR` 派生；子代理人 `.md` 放於 `agents/<id>/agents/`；詳見 [SUBAGENT.md](./SUBAGENT.md) |
 | 會話管理 | ✅ | ✅ | 建立/刪除/列表；JSONL auto-restore；跨主機別除通知所有 participants |
 | 即時串流回應 | ✅ | ✅ | SSE pipe；TraceCard 顯示思考/工具/委派過程 |
 | 提示模板 | ✅ | ⏳ | Runner `/agent/prompts`；Orchestrator proxy；前端 `/` autocomplete 待實作 |
 | 壓縮 | ✅ | ✅ | **四層漸進式壓縮**：L3 tool_result_budget（截斷超大 tool result，防單一大檔案爆 context）→ L2 micro_compact（舊 tool result 替換佔位符，保留最近 3 筆）→ L4 LLM 摘要（pi library 內建）。Runner SSE `compaction_start/end`；自動壓縮設定依 `contextWindow` 縮放；截斷偵測 `truncated`；前台 TraceCard + 截斷警告 banner；詳見 [COMPACTION.md](./COMPACTION.md) |
-| 檔案上傳與下載 | ✅ | ✅ | session-bound 上傳（`/api/sessions/:id/files`）；跨主機上傳會帶 `sessionId` 存到遠端；workspace 依 `?agentId=` 路由；`list_shared_files` 工具供 AI 列出已上傳檔案，`SecureResourceLoader` 注入 `FILE_TOOLS_HINT` / `WORKSPACE_TOOLS_HINT` 規範工具使用行為 |
+| 檔案上傳與下載 | ✅ | ✅ | session-bound 上傳（`/api/sessions/:id/files`）；跨主機先上傳遠端 FileService，再傳遠端有效 `/shared/...` 路徑；workspace 依 `?agentId=` 路由；`OperationalResourceLoader` 注入 Skill、共享檔案與 Workspace 工具規範，`SecureResourceLoader` 僅注入安全邊界 |
 
 ---
 

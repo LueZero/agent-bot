@@ -43,11 +43,11 @@ Runner 啟動時向 orchestrator 的 `/a2a/agents` 查詢可委派代理人列�
 
 ### 委派完成狀態與續派控制
 
-- 支援 `delegate_status` 的委派對象完成工作時，必須回報 `completed`、`partial` 或 `blocked`，並提供摘要、剩餘事項及是否可進入下一個委派。
+- 所有被 `delegate_agent` 委派的代理人完成工作時，必須回報 `completed`、`partial` 或 `blocked`，並提供摘要、剩餘事項及是否可進入下一個委派；工具由 Runner 自動注入。
 - `delegate_agent` 在 A2A 任務訊息中附加本次交接協議，不依賴修改目標代理人的 system prompt、`AGENTS.md` 或 skill。
 - `completed` 代表本次委派已完整完成；`partial` 或 `blocked` 代表 Main 必須停止本回合後續委派，先將剩餘事項交由使用者決定。
 - `completed` 不得同時包含剩餘事項或回報不可安全續派；若欄位互相矛盾，路由必須正規化為 `partial`。
-- 若支援此協議的委派對象未呼叫 `delegate_status`，路由不得從一般回覆文字推測完成度，必須視為 `blocked` 並禁止本回合續派。
+- 若委派對象未成功呼叫 `delegate_status`、狀態工具執行失敗，或狀態後仍有其他工具呼叫，路由不得從一般回覆文字推測完成度，必須視為未完成交接並禁止本回合續派。
 - 使用者確認仍由 Main 的既有 session 對話處理；委派代理人的獨立 session 不直接銜接前端詢問流程。
 
 ### 狀態：✅ 符合（已更新實作）
@@ -94,13 +94,13 @@ Pi 和本機 runner 挂載同一個 `/shared` 目錄，不需物理複製。直�
 #### 設計
 
 - Agent 呼叫 `delegate_agent { prompt }` — **`shareFileIds` 由 delegate tool 自動注入，AI 不需手動指定**
-- `tools/delegate.ts`：`getSessionAttachments(fromSessionId)` 取得當次 prompt 所有附件 fileId，自動合併後帶入 POST `/a2a/call`
+- `tools/delegate.ts`：`getSessionAttachments(fromSessionId)` 取得當次 prompt 所有附件 fileId，自動合併後帶入 POST `/a2a/call/stream`
 - `a2a.ts` 處理 `shareFileIds`（userId 從 `X-Forwarded-User` header，沒有時 fallback 到 `sessionStore.get(fromSessionId)?.userId`）：
   - **本機目標**：Pi 的 `/shared` 與 runner 的 `/shared` 是同一個 mount，直接計算 `containerPath = /shared/<storagePath>`
   - **跨主機目標**：讀取檔案內容，上傳到遠端 `POST /api/files/upload`，取得遠端 `fileId` 和 `storagePath`，計算 `containerPath = /shared/<remoteStoragePath>`
-- 兩種情況都填入 `resolvedAttachments`，A2ARouter 帶進 runner 的 `/prompt` 或 `/prompt/stream` 請求
-- Runner 呼叫 `appendAttachmentHint()` 在訊息末段附加 `[附件] 路徑：... 使用 read_shared_file 讀取` 提示；`setSessionAttachments` 同步存附件供 delegate tool 使用
-- AI 也可主動呼叫 `list_shared_files`（無參數）列出當前使用者所有已上傳檔案，`SecureResourceLoader` 的 `FILE_TOOLS_HINT` 已注入 system prompt 指引此行為
+- `/a2a/call` 與 `/a2a/call/stream` 共用附件解析；兩種情況都填入 `resolvedAttachments`，並在解析完成後把真實路徑以 `[委派附件]` 附加到委派提示詞
+- A2ARouter 將同一份 `message` 與 `resolvedAttachments` 帶進 Runner；Runner 偵測到 `[委派附件]` 時不重複附加，非委派入口則由 `appendAttachmentHint()` 補上附件提示
+- AI 也可主動呼叫 `list_shared_files`；相關操作方式由 `OperationalResourceLoader` 注入，與 `SecureResourceLoader` 的安全邊界分開
 
 #### 狀態：✅ 符合（2026-06-12 更新實作）
 

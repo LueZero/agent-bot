@@ -23,8 +23,8 @@ const A2ACallSchema = z.object({
   prompt: z.string().min(1),
   shareFileIds: z.array(z.string()).optional(),
   /**
-   * 上游已解析的附件（跨主機中繼時由 Pi 填入後傳給 xxx）。
-   * 若存在則直接使用，跳過 shareFileIds 重新處理（xxx 不持有 Pi 的檔案）。
+   * 上游已解析的附件（跨主機中繼時由 Pi 填入後傳給 ODT）。
+   * 若存在則直接使用，跳過 shareFileIds 重新處理（ODT 不持有 Pi 的檔案）。
    */
   resolvedAttachments: z.array(z.object({
     fileId: z.string(),
@@ -45,6 +45,70 @@ function verifyA2ASecret(req: import('express').Request): boolean {
 
 export function buildA2ARouter(a2aRouter: A2ARouter, sessionStore?: SessionStore, fileService?: FileService) {
   const router = Router();
+
+  /** Resolve file IDs independently from the task prompt for both sync and SSE delegation. */
+  const resolveCallAttachments = async (
+    data: z.infer<typeof A2ACallSchema>,
+    req: import('express').Request,
+  ) => {
+    const resolvedAttachments = [...(data.resolvedAttachments ?? [])];
+    if (resolvedAttachments.length > 0) {
+      const prompt = data.prompt.includes('[委派附件]')
+        ? data.prompt
+        : `${data.prompt}\n\n[委派附件]\n以下為本次任務可直接讀取的附件路徑，請使用 read_shared_file：\n${resolvedAttachments
+            .map(file => `- ${file.originalName}：${file.containerPath}（${file.mimeType}）`)
+            .join('\n')}`;
+      return { ...data, prompt, resolvedAttachments };
+    }
+    if (!data.shareFileIds?.length || !fileService || !sessionStore) {
+      return { ...data, resolvedAttachments: undefined };
+    }
+
+    const userId = (req.headers['x-forwarded-user'] as string)
+      || sessionStore.get(data.fromSessionId)?.userId
+      || 'system';
+    for (const fileId of data.shareFileIds) {
+      try {
+        const { buffer, record } = await fileService.readFile(fileId, userId, data.fromSessionId);
+        const agentDef = (req.app as any)._agentRegistry?.get(data.toAgentId);
+        const targetOrchestrator = agentDef?.remoteOrchestrator;
+        if (targetOrchestrator) {
+          const form = new FormData();
+          form.append('file', new Blob([new Uint8Array(buffer)], { type: record.mimeType }), record.originalName);
+          form.append('sessionId', data.fromSessionId);
+          const uploadResp = await fetch(`${targetOrchestrator}/api/files/upload`, {
+            method: 'POST',
+            headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId },
+            body: form as any,
+          }).catch((e: any) => { console.warn('[A2A] share file to remote failed:', e.message); return null; });
+          if (uploadResp?.ok) {
+            const remoteRecord = await uploadResp.json() as { fileId: string; storagePath: string };
+            resolvedAttachments.push({
+              fileId: remoteRecord.fileId,
+              containerPath: `/shared/${remoteRecord.storagePath}`,
+              originalName: record.originalName,
+              mimeType: record.mimeType,
+            });
+          }
+        } else {
+          resolvedAttachments.push({
+            fileId: record.fileId,
+            containerPath: `/shared/${record.storagePath}`,
+            originalName: record.originalName,
+            mimeType: record.mimeType,
+          });
+        }
+      } catch (e: any) {
+        console.warn(`[A2A] shareFileIds: failed to sync file ${fileId}:`, e.message);
+      }
+    }
+    const prompt = resolvedAttachments.length > 0 && !data.prompt.includes('[委派附件]')
+      ? `${data.prompt}\n\n[委派附件]\n以下為本次任務可直接讀取的附件路徑，請使用 read_shared_file：\n${resolvedAttachments
+          .map(file => `- ${file.originalName}：${file.containerPath}（${file.mimeType}）`)
+          .join('\n')}`
+      : data.prompt;
+    return { ...data, prompt, resolvedAttachments: resolvedAttachments.length ? resolvedAttachments : undefined };
+  };
 
   // A2A 鑑權 middleware
   router.use((req, res, next) => {
@@ -70,59 +134,7 @@ export function buildA2ARouter(a2aRouter: A2ARouter, sessionStore?: SessionStore
     }
 
     try {
-      // shareFileIds：委派前先將檔案同步到目標 session，並收集解析後的附件路徑
-      // 若上游已提供 resolvedAttachments（跨主機中繼場景），直接沿用，不再重新處理
-      const resolvedAttachments: Array<{ fileId: string; containerPath: string; originalName: string; mimeType: string }> =
-        parsed.data.resolvedAttachments ?? [];
-
-      if (resolvedAttachments.length === 0 && parsed.data.shareFileIds?.length && fileService && sessionStore) {
-        // 優先用 X-Forwarded-User，若無則從 sessionStore 查原始 userId
-        // （delegate tool 呼叫時不帶 header，需 fallback 到 session owner）
-        const userId =
-          (req.headers['x-forwarded-user'] as string) ||
-          sessionStore.get(parsed.data.fromSessionId)?.userId ||
-          'system';
-        const fromSessionId = parsed.data.fromSessionId;
-        for (const fileId of parsed.data.shareFileIds) {
-          try {
-            const { buffer, record } = await fileService.readFile(fileId, userId, fromSessionId);
-            const agentDef = (req.app as any)._agentRegistry?.get(parsed.data.toAgentId);
-            const targetOrchestrator = agentDef?.remoteOrchestrator;
-            if (targetOrchestrator) {
-              // 跨主機：上傳到遠端 FileService，取得遠端的 fileId 和路徑
-              const form = new FormData();
-              form.append('file', new Blob([new Uint8Array(buffer)], { type: record.mimeType }), record.originalName);
-              form.append('sessionId', fromSessionId);
-              const uploadResp = await fetch(`${targetOrchestrator}/api/files/upload`, {
-                method: 'POST',
-                headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId },
-                body: form as any,
-              }).catch((e: any) => { console.warn('[A2A] share file to remote failed:', e.message); return null; });
-              if (uploadResp?.ok) {
-                const remoteRecord = await uploadResp.json() as { fileId: string; storagePath: string };
-                resolvedAttachments.push({
-                  fileId: remoteRecord.fileId,
-                  containerPath: `/shared/${remoteRecord.storagePath}`,
-                  originalName: record.originalName,
-                  mimeType: record.mimeType,
-                });
-              }
-            } else {
-              // 本機：/shared 共用目錄，直接用本機 storagePath 計算容器路徑
-              resolvedAttachments.push({
-                fileId: record.fileId,
-                containerPath: `/shared/${record.storagePath}`,
-                originalName: record.originalName,
-                mimeType: record.mimeType,
-              });
-            }
-          } catch (e: any) {
-            console.warn(`[A2A] shareFileIds: failed to sync file ${fileId}:`, e.message);
-          }
-        }
-      }
-
-      const callReq = { ...parsed.data, resolvedAttachments: resolvedAttachments.length ? resolvedAttachments : undefined };
+      const callReq = await resolveCallAttachments(parsed.data, req);
       const result = await a2aRouter.call(callReq);
       console.log(`[A2A] call ${parsed.data.fromAgentId} → ${parsed.data.toAgentId} status=${result.status}`);
       res.json(result);
@@ -136,7 +148,7 @@ export function buildA2ARouter(a2aRouter: A2ARouter, sessionStore?: SessionStore
    * SSE 串流委派——返回子代理人的完整事件流
    *
    * 關鍵修復：綁定 req.on('close') 以偵測 client 斷線（delegate.ts abort）。
-   * 斷線時立即取消 callStream 下游的 xxx fetch 與 nodeStream，
+   * 斷線時立即取消 callStream 下游的 dcb fetch 與 nodeStream，
    * 防止 zombie connection 堆積耗盡 orchestrator 的 file descriptor。
    */
   router.post('/call/stream', async (req, res) => {
@@ -168,7 +180,8 @@ export function buildA2ARouter(a2aRouter: A2ARouter, sessionStore?: SessionStore
     req.on('close', onClientClose);
 
     try {
-      await a2aRouter.callStream(parsed.data, (evt) => send(evt), abortCtrl.signal);
+      const callReq = await resolveCallAttachments(parsed.data, req);
+      await a2aRouter.callStream(callReq, (evt) => send(evt), abortCtrl.signal);
     } catch (err: any) {
       send({ type: 'error', message: err.message });
     } finally {

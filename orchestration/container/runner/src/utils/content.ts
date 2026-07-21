@@ -42,6 +42,8 @@ export function hasAssistantText(msg: any): boolean {
  */
 export function appendAttachmentHint(message: string, attachments: any[]): string {
   if (!attachments || attachments.length === 0) return message;
+  // delegate_agent may already place the resolved paths in the transported prompt.
+  if (message.includes('[委派附件]')) return message;
   const list = attachments
     .map((a: any) => `  • ${a.originalName}  路徑：${a.containerPath}  MIME：${a.mimeType}`)
     .join('\n');

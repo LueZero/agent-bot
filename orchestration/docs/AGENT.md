@@ -270,7 +270,7 @@ export default [tool1, tool2, tool3];
 | `find` | 查找檔案 |
 | `ls` | 列出目錄 |
 | `delegate_agent` | 委派子任務給其他代理人（系統自動注入）|
-| `delegate_status` | 委派對象回報 `completed`、`partial` 或 `blocked` 結構化完成狀態（需列入目標代理人的 `agent.json` tools）|
+| `delegate_status` | 委派對象回報 `completed`、`partial` 或 `blocked` 結構化完成狀態（Runner 對所有代理人自動注入）|
 | `list_shared_files` | 列出使用者已上傳的所有共享檔案（路徑＋大小）；系統自動注入 |
 | `read_shared_file` | 讀取共享檔案內容；超過 200KB 只回傳前段 |
 | `link_workspace_file` | 取得 workspace 檔案的顯示標記與下載連結 |
@@ -283,7 +283,9 @@ export default [tool1, tool2, tool3];
 
 Main 透過 `delegate_agent` 委派時，runner 會在原始任務後附加本次 A2A 交接協議，不需要修改目標代理人的 system prompt、`AGENTS.md` 或 skill，也不需要前端直接承接委派代理人的詢問。
 
-支援此協議的代理人應在工作結束時呼叫 `delegate_status`：
+若本輪含上傳附件，Main 仍只把使用者原文交給 `delegate_agent`；A2A 傳輸層會在本機或遠端檔案解析完成後，將已驗證的 `/shared/...` 路徑以 `[委派附件]` 區塊附加到目標代理人實際收到的提示詞。跨主機使用遠端 FileService 回傳的路徑，不傳來源主機路徑。
+
+所有透過 `delegate_agent` 接收任務的代理人，都應在工作結束時呼叫 `delegate_status`，且必須是最後一個工具呼叫。Main 只採信成功執行後由 `tool_end.details.delegateStatus` 回傳的狀態，不採信尚未驗證的 `tool_start` 參數或一般回覆文字：
 
 - `completed`：委派工作完整完成，Main 可繼續後續委派。
 - `partial`：只完成一部分或仍需使用者決定；Main 本回合停止續派。

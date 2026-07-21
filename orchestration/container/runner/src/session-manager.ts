@@ -24,6 +24,7 @@ import type { AgentSession, ToolDefinition, AuthStorage, ModelRegistry } from '@
 import { loadAgentConfig } from './agent-config.js';
 import type { AgentConfig } from './agent-config.js';
 import { SecureResourceLoader } from './secure-resource-loader.js';
+import { OperationalResourceLoader } from './operational-resource-loader.js';
 import { buildAuthStorage, buildModelRegistry, loadModel } from './model-loader.js';
 import { loadCustomTools } from './tools/loader.js';
 import { AGENT_ID, SESSIONS_DIR, WORKSPACE_BASE } from './config.js';
@@ -210,12 +211,12 @@ export async function createSession(sessionId: string, userId: string): Promise<
   await fs.mkdir(workspaceDir,  { recursive: true });
   await fs.writeFile(metaFile, JSON.stringify({ userId, sessionId }), 'utf-8').catch(() => {});
 
-  const loader = new SecureResourceLoader(new DefaultResourceLoader({
+  const loader = new SecureResourceLoader(new OperationalResourceLoader(new DefaultResourceLoader({
     cwd: workspaceDir,
     agentDir: _deps.agentDir,
     // 若 pi-subagents 已安裝（/app/node_modules/pi-subagents），自動載入 subagent 工具
     ...(piSubagentsDir ? { additionalExtensionPaths: [piSubagentsDir] } : {}),
-  }));
+  })));
   await loader.reload();
 
   // 判斷是建立還是續接
