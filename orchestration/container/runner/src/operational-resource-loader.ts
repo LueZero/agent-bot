@@ -26,7 +26,16 @@ const SHARED_FILE_TOOLS_HINT = `
 
 /** Product/tool usage guidance, deliberately separate from the immutable security boundary. */
 export class OperationalResourceLoader implements ResourceLoader {
-  constructor(private readonly inner: ResourceLoader) {}
+  private readonly enabledTools: ReadonlySet<string> | null;
+
+  constructor(private readonly inner: ResourceLoader, enabledTools?: readonly string[]) {
+    this.enabledTools = enabledTools ? new Set(enabledTools) : null;
+  }
+
+  private hasTool(name: string): boolean {
+    // No explicit allowlist means pi's built-ins/custom tools decide availability.
+    return this.enabledTools === null || this.enabledTools.has(name);
+  }
 
   getExtensions()          { return this.inner.getExtensions(); }
   getSkills()              { return this.inner.getSkills(); }
@@ -37,11 +46,16 @@ export class OperationalResourceLoader implements ResourceLoader {
   extendResources(paths: Parameters<ResourceLoader['extendResources']>[0]) { return this.inner.extendResources(paths); }
   reload(options?: Parameters<ResourceLoader['reload']>[0]) { return this.inner.reload(options); }
   getAppendSystemPrompt(): string[] {
-    return [
-      ...this.inner.getAppendSystemPrompt(),
-      SKILL_ACTIVATION_HINT,
-      WORKSPACE_TOOLS_HINT,
-      SHARED_FILE_TOOLS_HINT,
-    ];
+    const hints = [...this.inner.getAppendSystemPrompt()];
+
+    if (this.hasTool('read')) hints.push(SKILL_ACTIVATION_HINT);
+    if (this.hasTool('write_workspace_file') && this.hasTool('link_workspace_file')) {
+      hints.push(WORKSPACE_TOOLS_HINT);
+    }
+    if (this.hasTool('read_shared_file') && this.hasTool('list_shared_files')) {
+      hints.push(SHARED_FILE_TOOLS_HINT);
+    }
+
+    return hints;
   }
 }

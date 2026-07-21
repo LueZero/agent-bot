@@ -211,12 +211,15 @@ export async function createSession(sessionId: string, userId: string): Promise<
   await fs.mkdir(workspaceDir,  { recursive: true });
   await fs.writeFile(metaFile, JSON.stringify({ userId, sessionId }), 'utf-8').catch(() => {});
 
+  // Load the allowlist before composing operational hints. A model must never be
+  // instructed to call a tool that this agent does not actually expose.
+  const agentConfig = await loadAgentConfig();
   const loader = new SecureResourceLoader(new OperationalResourceLoader(new DefaultResourceLoader({
     cwd: workspaceDir,
     agentDir: _deps.agentDir,
     // 若 pi-subagents 已安裝（/app/node_modules/pi-subagents），自動載入 subagent 工具
     ...(piSubagentsDir ? { additionalExtensionPaths: [piSubagentsDir] } : {}),
-  })));
+  }), agentConfig.tools));
   await loader.reload();
 
   // 判斷是建立還是續接
@@ -235,7 +238,6 @@ export async function createSession(sessionId: string, userId: string): Promise<
   // 修改 agent.json（model / maxTokens / provider）或新增/修改自訂工具後，
   // 開新對話即可生效，不需重建或重啟容器。
   // AGENTS.md / skills / prompts 本來就由 DefaultResourceLoader 每次重載，毋須額外處理。
-  const agentConfig   = await loadAgentConfig();
   const authStorage   = buildAuthStorage(agentConfig);
   const modelRegistry = buildModelRegistry(authStorage);
   const model         = loadModel(agentConfig, modelRegistry);
