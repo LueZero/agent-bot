@@ -26,9 +26,9 @@ export const SAMPLING_BY_TASK_MODE = {
 } as const;
 
 export const OUTPUT_TOKEN_LIMITS_BY_TASK_MODE = {
-  execution: 8_192,
-  analysis: 4_096,
-  design: 8_192,
+  execution: 12_288,
+  analysis: 8_192,
+  design: 12_288,
 } as const;
 
 export function classifyTaskMode(prompt: string): PromptRunState['taskMode'] {
@@ -44,10 +44,10 @@ export function expectsProjectVerification(prompt: string): boolean {
 }
 
 export const LOOP_POLICY = {
-  softTurnReminder: 12,
-  maxTurnsPerPrompt: 24,
+  softTurnReminder: 20,
+  maxTurnsPerPrompt: 32,
   // This is a last-resort safety ceiling. Repetition guards should stop loops first.
-  maxToolCallsPerPrompt: 100,
+  maxToolCallsPerPrompt: 140,
   maxConsecutiveSameError: 3,
   maxConsecutiveIdenticalCalls: 3,
   // Backward-compatible name used by the tool hook.

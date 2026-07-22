@@ -227,9 +227,9 @@ Runner 透過 `container/runner/src/runtime-policy.ts` 與 `session-manager.ts` 
 
 | 限制 | 預設值 | 行為 |
 |------|-------:|------|
-| Soft turn 提醒 | 12 | 要求停止擴張搜尋並以現有證據收斂 |
-| 最大模型 turn | 24 | 到達上限後中止本次 prompt；下一則使用者訊息建立新預算 |
-| 最大工具呼叫 | 100 | 最終安全硬上限；正常循環應先由模式偵測攔截 |
+| Soft turn 提醒 | 20 | 要求停止擴張搜尋並以現有證據收斂 |
+| 最大模型 turn | 32 | 到達上限後中止本次 prompt；下一則使用者訊息建立新預算 |
+| 最大工具呼叫 | 140 | 最終安全硬上限；正常循環應先由模式偵測攔截 |
 | 連續相同工具與參數 | 3 次 | 阻擋當下重複呼叫，要求 Agent 反思並改用其他工具或參數；不立即停止 prompt |
 | 短工具循環 | 長度 2–4 的模式連續 3 次 | 阻擋觸發循環的當下呼叫，允許 Agent 換方式繼續 |
 | 相同連續錯誤 | 3 次 | 進入可恢復狀態；下一次需改用其他工具或實質不同參數 |
@@ -257,7 +257,7 @@ Context 壓縮門檻、回應保留區與 `keepRecentTokens` 會在 Session 建�
 
 #### Sampling
 
-Runner 在 Pi SDK 的 `before_provider_request` hook 顯式加入 sampling：execution 使用 temperature `0.1`、analysis 使用 `0.2`、design 使用 `0.3`，`top_p` 均為 `1`。單次輸出上限為 execution/design `8192`、analysis `4096` tokens，且不會高於 `agent.json.maxTokens` 或 provider payload 原值。`agent.json` 的 `temperature`、`topP` 可覆寫 sampling，但不改變 Skill 或代理人職責。
+Runner 在 Pi SDK 的 `before_provider_request` hook 顯式加入 sampling：execution 使用 temperature `0.1`、analysis 使用 `0.2`、design 使用 `0.3`，`top_p` 均為 `1`。單次輸出上限為 execution/design `12288`、analysis `8192` tokens，且不會高於 `agent.json.maxTokens` 或 provider payload 原值。`agent.json` 的 `temperature`、`topP` 可覆寫 sampling，但不改變 Skill 或代理人職責。
 
 Provider hook 只改寫 adapter 原本已產生的欄位：輸出上限支援 `max_tokens`、`max_completion_tokens`、`max_output_tokens`；sampling 只在 payload 已有 `temperature`、`top_p` 或 `topP` 時調整。Runner 不把 OpenAI 欄位硬塞進 Anthropic、Google、Responses 或 Copilot payload；未出現的欄位交由 Pi provider adapter 管理。
 

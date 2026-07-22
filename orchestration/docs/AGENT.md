@@ -570,10 +570,10 @@ Runner 對每一則使用者 prompt 建立獨立的執行安全狀態；不設�
 
 | 項目 | 現行值 |
 |------|-------:|
-| 單次 provider 輸出 | execution/design 8,192；analysis 4,096 tokens |
-| 收斂提醒 | 12 turns |
-| 最大模型回合 | 24 turns |
-| 最大工具呼叫 | 100 次 |
+| 單次 provider 輸出 | execution/design 12,288；analysis 8,192 tokens |
+| 收斂提醒 | 20 turns |
+| 最大模型回合 | 32 turns |
+| 最大工具呼叫 | 140 次 |
 | 連續相同呼叫 | 3 次 |
 | 長度 2–4 的短循環 | 連續 3 組 |
 | 相同連續工具錯誤 | 3 次 |
