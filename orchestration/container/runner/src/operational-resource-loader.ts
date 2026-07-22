@@ -24,10 +24,10 @@ const SKILL_ACTIVATION_HINT = `
 When a skill is explicitly required or clearly relevant to project verification, read its SKILL.md first. Load only references needed for the task, reuse evidence already present in the conversation, and fall back to primary project files when no suitable skill exists.
 `.trimStart();
 
-const WORKSPACE_TOOLS_HINT = `
-## [SYSTEM] Workspace 檔案工具使用規範
+const LINK_WORKSPACE_FILE_HINT = `
+## [SYSTEM] Workspace 產出連結規範
 
-產出可下載檔案時，依序使用 write_workspace_file、link_workspace_file，並將 link_workspace_file 回傳的 file-card 原樣嵌入回覆。只使用相對路徑，不使用絕對路徑或 ../。
+需要產出檔案時，依任務指定的 skill、AGENTS.md 或專案規範，使用可用的檔案工具寫入其指定產出區；平台不代替 skill 決定寫入位置。檔案完成後，以 link_workspace_file 傳入相對於 workspace 的路徑，並將其回傳的 file-card 原樣嵌入回覆。不得使用絕對路徑或 ../。
 `.trimStart();
 
 const SHARED_FILE_TOOLS_HINT = `
@@ -67,8 +67,8 @@ export class OperationalResourceLoader implements ResourceLoader {
     ];
 
     if (this.hasTool('read')) hints.push(SKILL_ACTIVATION_HINT);
-    if (this.hasTool('write_workspace_file') && this.hasTool('link_workspace_file')) {
-      hints.push(WORKSPACE_TOOLS_HINT);
+    if (this.hasTool('link_workspace_file')) {
+      hints.push(LINK_WORKSPACE_FILE_HINT);
     }
     if (this.hasTool('read_shared_file') && this.hasTool('list_shared_files')) {
       hints.push(SHARED_FILE_TOOLS_HINT);

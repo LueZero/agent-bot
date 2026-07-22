@@ -144,32 +144,6 @@ export default function ChatPage() {
   const traceStartedAtRef = useRef<number>(0)
   const [persistedTraces, setPersistedTraces] = useState<Map<string, TraceRecord>>(new Map())
 
-  // File cards (AI-generated files via write_workspace_file)
-  const liveFileCardsRef = useRef<FileCardMeta[]>([])
-  const [persistedFileCards, setPersistedFileCards] = useState<Map<string, FileCardMeta[]>>(new Map())
-
-  /** localStorage key for file cards of a given session */
-  const fcStorageKey = (sid: string) => `pi_filecards:${sid}`
-
-  /** 讀取 localStorage 中某 session 的 file cards */
-  const loadFileCardsFromStorage = (sid: string): Map<string, FileCardMeta[]> => {
-    try {
-      const raw = localStorage.getItem(fcStorageKey(sid))
-      if (!raw) return new Map()
-      const obj: Record<string, FileCardMeta[]> = JSON.parse(raw)
-      return new Map(Object.entries(obj))
-    } catch { return new Map() }
-  }
-
-  /** 將 file cards Map 寫入 localStorage */
-  const saveFileCardsToStorage = (sid: string, map: Map<string, FileCardMeta[]>) => {
-    try {
-      const obj: Record<string, FileCardMeta[]> = {}
-      map.forEach((v, k) => { obj[k] = v })
-      localStorage.setItem(fcStorageKey(sid), JSON.stringify(obj))
-    } catch { /* ignore quota errors */ }
-  }
-
   const abortRef = useRef<AbortController | null>(null)
   // Start open on desktop, closed on mobile
   const [showSidebar, setShowSidebar] = useState(() => typeof window !== 'undefined' ? window.innerWidth >= 768 : true)
@@ -293,12 +267,10 @@ export default function ChatPage() {
     abortRef.current?.abort()
     setSending(false)
     setCompacting(false)
-    // 切換 session 時清除 trace 狀態，並從 localStorage 還原 file cards
+    // 切換 session 時清除 trace 狀態；file-card 由訊息中的標記直接還原。
     setLiveTrace([])
     liveTraceRef.current = []
-    liveFileCardsRef.current = []
     setPersistedTraces(new Map())
-    setPersistedFileCards(loadFileCardsFromStorage(activeSession.id))
     // 切換 session 時重設 token 顯示，等 stats 回來後再填入
     setLastInputTokens(null)
     setReservedContextTokens(0)
@@ -420,9 +392,8 @@ export default function ChatPage() {
     setStreamContent('')
     setStreamError(null)
 
-    // 重置 trace + file cards
+    // 重置 trace
     liveTraceRef.current = []
-    liveFileCardsRef.current = []
     setLiveTrace([])
     traceStartedAtRef.current = Date.now()
 
@@ -567,17 +538,6 @@ export default function ChatPage() {
                 break
               }
 
-              case 'file_created': {
-                const fc: FileCardMeta = {
-                  name: (evt.name as string) ?? '',
-                  relativePath: (evt.relativePath as string) ?? '',
-                  mimeType: (evt.mimeType as string) ?? 'application/octet-stream',
-                  sizeBytes: (evt.sizeBytes as number) ?? 0,
-                }
-                liveFileCardsRef.current = [...liveFileCardsRef.current, fc]
-                break
-              }
-
               case 'compaction_start': {
                 const newEvt: TraceEvent = {
                   type: 'compaction',
@@ -677,15 +637,6 @@ export default function ChatPage() {
                 }
                 liveTraceRef.current = []
                 setLiveTrace([])
-                // 將 file cards 綁定到最後一條 AI 訊息，並持久化到 localStorage
-                if (lastAiMsg && liveFileCardsRef.current.length > 0) {
-                  setPersistedFileCards(prev => {
-                    const next = new Map(prev).set(lastAiMsg.id, liveFileCardsRef.current)
-                    saveFileCardsToStorage(activeSession.id, next)
-                    return next
-                  })
-                }
-                liveFileCardsRef.current = []
                 // finish_reason=length 可能是輸出上限，也可能是可用 context 不足。
                 if (wasTruncated) {
                   setStreamError('⚠️ 回應達到模型輸出長度上限，或可用 Context 不足。若 Context 接近門檻，系統會在下一輪自動壓縮；你也可以要求接續回答。')
@@ -699,7 +650,6 @@ export default function ChatPage() {
               case 'error':
                 setStreamContent('')
                 liveTraceRef.current = []
-                liveFileCardsRef.current = []
                 setLiveTrace([])
                 setStreamError((evt.message as string) ?? '串流發生錯誤')
                 setSending(false)
@@ -708,7 +658,6 @@ export default function ChatPage() {
               case 'agent_error':
                 setStreamContent('')
                 liveTraceRef.current = []
-                liveFileCardsRef.current = []
                 setLiveTrace([])
                 setStreamError((evt.message as string) ?? '代理人發生錯誤')
                 setSending(false)
@@ -720,7 +669,6 @@ export default function ChatPage() {
       // stream ended without done event — fetch latest messages so the reply isn't lost
       setStreamContent('')
       liveTraceRef.current = []
-      liveFileCardsRef.current = []
       setLiveTrace([])
       api.piMessages(activeSession.id, activeSession.agentId ?? undefined)
         .then(msgs => { if (msgs.length > 0) setMessages(msgs) })
@@ -759,7 +707,6 @@ export default function ChatPage() {
       setSending(false)
       setStreamContent('')
       liveTraceRef.current = []
-      liveFileCardsRef.current = []
       setLiveTrace([])
       setStreamError('已停止目前處理')
     }
@@ -1207,16 +1154,6 @@ export default function ChatPage() {
                 agentId={activeSession?.agentId ?? ''}
               />
             )
-            if (msg.role === 'assistant' && persistedFileCards.has(msg.id)) {
-              items.push(
-                <FileCardsRow
-                  key={`files-${msg.id}`}
-                  cards={persistedFileCards.get(msg.id)!}
-                  sessionId={activeSession?.id ?? ''}
-                  agentId={activeSession?.agentId ?? ''}
-                />
-              )
-            }
             return items
           })}
 
@@ -1891,29 +1828,6 @@ function TraceEventRow({
         {durationLabel && (
           <span className="ml-auto text-[10px] text-th-text-3 font-mono flex-shrink-0">{durationLabel}</span>
         )}
-      </div>
-    </div>
-  )
-}
-
-// ── FileCardsRow ──────────────────────────────────────────────────────────────
-
-/** 在 AI 訊息下方顯示該輪產出的檔案（圖片預覽 / 程式碼 / 下載） */
-function FileCardsRow({
-  cards,
-  sessionId,
-  agentId,
-}: {
-  cards: FileCardMeta[]
-  sessionId: string
-  agentId: string
-}) {
-  return (
-    <div className="flex justify-start pl-0">
-      <div className="flex flex-col gap-2 max-w-[80%]">
-        {cards.map(card => (
-          <FileCard key={card.relativePath} card={card} sessionId={sessionId} agentId={agentId} />
-        ))}
       </div>
     </div>
   )

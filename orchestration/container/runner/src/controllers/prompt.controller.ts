@@ -78,26 +78,6 @@ export function handleEvent(
       agentLog(isError ? 'WARN' : 'INFO', sessionId,
         `tool:end name=${toolName} id=${event.toolCallId.split('|')[0]} isError=${isError}${summary ? ` result="${summary}"` : ''}`);
 
-      // write_workspace_file 成功 → 發送 file_created 事件給前台
-      if (toolName === 'write_workspace_file' && !isError && Array.isArray(rc)) {
-        const textBlock = rc.find((c: any) => c?.type === 'text');
-        if (textBlock?.text) {
-          try {
-            const meta = JSON.parse(textBlock.text);
-            if (meta.__fileCreated) {
-              send?.({
-                type: 'file_created',
-                name: meta.name,
-                relativePath: meta.relativePath,
-                mimeType: meta.mimeType,
-                sizeBytes: meta.sizeBytes,
-                sessionId,
-                agentId: AGENT_ID,
-              });
-            }
-          } catch { /* ignore parse error */ }
-        }
-      }
       send?.({
         type: 'tool_end', toolName, toolCallId: event.toolCallId, isError,
         details: (event.result as any)?.details,

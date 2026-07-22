@@ -1,7 +1,7 @@
 /**
  * 自訂工具：link_workspace_file
  *
- * AI 在寫入檔案後呼叫此工具，取得一段可嵌入回覆文字的 Markdown 標記。
+ * AI 依 skill 或專案規範產出檔案後呼叫此工具，取得一段可嵌入回覆文字的 Markdown 標記。
  * 前台的 ReactMarkdown 自訂 renderer 會將該標記渲染為可預覽 / 下載的檔案卡片。
  *
  * 此設計的好處：
@@ -9,8 +9,8 @@
  *   - 不依賴 in-memory SSE state
  *
  * AI 工作流程：
- *   1. write_workspace_file(path, content)  → 寫入檔案
- *   2. link_workspace_file(path)            → 取得嵌入標記
+ *   1. 依 skill / AGENTS.md / 專案規範，以可用檔案工具寫入指定產出區
+ *   2. link_workspace_file(path) → 取得嵌入標記
  *   3. 在回覆文字中「原樣」包含該標記
  */
 import fs from 'fs/promises';
@@ -70,13 +70,13 @@ export function makeLinkWorkspaceFileTool(userId: string, sessionId: string): To
       '取得 workspace 中某個檔案的顯示標記和下載連結，讓使用者可在聊天室直接預覽或下載。',
       '',
       '使用方式：',
-      '  1. 呼叫此工具，傳入已寫入 workspace 的相對路徑。',
-      '  2. 工具返回一段 ```file-card 標記和下載網址。',
-      '  3. 將該標記「原樣」貼入你的回覆文字中，不得修改或省略。',
+      '  1. 先依目前任務的 skill、AGENTS.md 或專案規範，以可用檔案工具將成果寫入指定產出區。',
+      '  2. 呼叫此工具，傳入已存在檔案相對於 workspace 的路徑。',
+      '  3. 工具返回一段 ```file-card 標記和下載網址。',
+      '  4. 將該標記「原樣」貼入你的回覆文字中，不得修改或省略。',
       '',
-      '典型呼叫順序：',
-      '  write_workspace_file("output/report.md", content)',
-      '  link_workspace_file("output/report.md")',
+      '範例（實際路徑由 skill 或專案規範決定）：',
+      '  link_workspace_file("designated-output/report.md")',
       '  （回覆文字中包含 link_workspace_file 回傳的完整標記）',
     ].join('\n'),
     parameters: Type.Object({
@@ -111,7 +111,7 @@ export function makeLinkWorkspaceFileTool(userId: string, sessionId: string): To
         stat = await fs.stat(absPath);
       } catch {
         return {
-          content: [{ type: 'text' as const, text: `錯誤：找不到檔案 ${relPath}，請先確認已用 write_workspace_file 寫入。` }],
+          content: [{ type: 'text' as const, text: `錯誤：找不到檔案 ${relPath}，請確認檔案已由對應 skill 或可用檔案工具寫入 workspace。` }],
           details: { isError: true },
         };
       }

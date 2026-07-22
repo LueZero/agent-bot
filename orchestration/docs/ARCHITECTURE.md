@@ -164,7 +164,7 @@ A2A 目前是節點級信任：只要 `X-A2A-Secret` 正確，Orchestrator 會�
 | 即時串流回應 | ✅ | ✅ | SSE pipe；TraceCard 顯示思考/工具/委派過程 |
 | 提示模板 | ✅ | ⏳ | Runner `/agent/prompts`；Orchestrator proxy；前端 `/` autocomplete 待實作 |
 | 壓縮 | ✅ | ✅ | **Context 保護**：Pi 內建工具使用 SDK 原生輸出限制／分頁；Runner 不通用截斷平台與專案自訂工具；對話歷史最後由 Pi library LLM 摘要壓縮。SSE 提供 `compaction_start/end`；壓縮設定與回應保留區依 `contextWindow` / `maxTokens` 縮放；詳見 [COMPACTION.md](./COMPACTION.md) |
-| 檔案上傳與下載 | ✅ | ✅ | session-bound 上傳（`/api/sessions/:id/files`）；跨主機先上傳遠端 FileService，再傳遠端有效 `/shared/...` 路徑；workspace 依 `?agentId=` 路由；`OperationalResourceLoader` 注入 Skill、共享檔案與 Workspace 工具規範，`SecureResourceLoader` 僅注入安全邊界 |
+| 檔案上傳與下載 | ✅ | ✅ | session-bound 上傳（`/api/sessions/:id/files`）；跨主機先上傳遠端 FileService，再傳遠端有效 `/shared/...` 路徑；workspace 依 `?agentId=` 路由；成果由各代理人的 skill／專案規範決定產出區，Runner 僅提供既有檔案的 `link_workspace_file`；`SecureResourceLoader` 僅注入安全邊界 |
 
 ---
 
@@ -267,7 +267,7 @@ Provider hook 只改寫 adapter 原本已產生的欄位：輸出上限支援 `m
 
 若重複循環／錯誤在可恢復介入後仍連續忽略指示，或達最大 turn／工具硬上限，Runner 才將本次 prompt 標記為 `paused`，在 `done` 事件回傳 `continuation.canContinue=true`、停止原因與接續指示。Session 訊息、工具結果及工作區變更都保留；使用者確認後以同一 session 開始下一個 prompt，取得新的回合／工具安全額度。
 
-委派沿用主 session ID。若被委派 Agent 因執行政策暫停且來不及提交 `delegate_status`，`delegate_agent` 會合成 `partial` 狀態，記錄停止原因及剩餘工作，禁止主 Agent 在同一回合跳到下一位代理人；下一則使用者確認後可再次委派同一 Agent，從其既有 session 歷史接續。
+委派沿用主 session ID。委派結束以 `delegate_status` 的 `success`／`needs_confirmation` 兩種狀態交接；有效狀態工具結果帶有 `terminate: true`，Pi SDK 會立即結束該次委派，避免模型在下一回合重複回報。若被委派 Agent 因執行政策暫停且來不及提交狀態，`delegate_agent` 會合成 `needs_confirmation`，記錄停止原因及剩餘工作，禁止主 Agent 在同一回合跳到下一位代理人；下一則使用者確認後可再次委派同一 Agent，從其既有 session 歷史接續。
 
 #### Context 使用量
 

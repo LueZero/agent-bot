@@ -293,11 +293,10 @@ export default [tool1, tool2, tool3];
 | `find` | 查找檔案 |
 | `ls` | 列出目錄 |
 | `delegate_agent` | 委派子任務給其他代理人（系統自動注入）|
-| `delegate_status` | 委派對象回報 `completed`、`partial` 或 `blocked` 結構化完成狀態（Runner 對所有代理人自動注入）|
+| `delegate_status` | 委派對象回報 `success` 或 `needs_confirmation` 結構化狀態（Runner 對所有代理人自動注入）|
 | `list_shared_files` | 列出使用者已上傳的所有共享檔案（路徑＋大小）；系統自動注入 |
 | `read_shared_file` | 讀取共享檔案內容；超過 200KB 只回傳前段 |
-| `link_workspace_file` | 取得 workspace 檔案的顯示標記與下載連結 |
-| `write_workspace_file` | 將文字或二進位內容寫入 workspace 目錄 |
+| `link_workspace_file` | 為已由 skill／專案檔案工具寫入指定產出區的 workspace 檔案，取得顯示標記與下載連結 |
 | `subagent` | 在容器內 spawn 子代理人進程（需安裝 `pi-subagents`，base image 已預裝）|
 
 ---
@@ -308,13 +307,12 @@ Main 透過 `delegate_agent` 委派時，runner 會在原始任務後附加本�
 
 若本輪含上傳附件，Main 仍只把使用者原文交給 `delegate_agent`；A2A 傳輸層會在本機或遠端檔案解析完成後，將已驗證的 `/shared/...` 路徑以 `[委派附件]` 區塊附加到目標代理人實際收到的提示詞。跨主機使用遠端 FileService 回傳的路徑，不傳來源主機路徑。
 
-所有透過 `delegate_agent` 接收任務的代理人，都應在工作結束時呼叫 `delegate_status`，且必須是最後一個工具呼叫。Main 只採信成功執行後由 `tool_end.details.delegateStatus` 回傳的狀態，不採信尚未驗證的 `tool_start` 參數或一般回覆文字：
+所有透過 `delegate_agent` 接收任務的代理人，都應在工作結束時只呼叫一次 `delegate_status`。有效回報會帶 `terminate: true`，由 Pi SDK 立即結束該次委派，不再建立下一個模型回合。Main 只採信成功執行後由 `tool_end.details.delegateStatus` 回傳的第一個有效狀態，不採信尚未驗證的 `tool_start` 參數或一般回覆文字：
 
-- `completed`：委派工作完整完成，Main 可繼續後續委派。
-- `partial`：只完成一部分或仍需使用者決定；Main 本回合停止續派。
-- `blocked`：目前無法繼續；Main 本回合停止續派。
+- `success`：委派工作完整完成，Main 可繼續處理。
+- `needs_confirmation`：有剩餘工作、阻礙或決策需求；Main 本回合停止續派並請使用者確認。
 
-`completed` 不得同時提供非空 `remaining`，且 `canProceedNext` 必須為 `true`。若代理人回報「completed 但仍等待使用者確認」等矛盾組合，工具與 Main 路由都會將它正規化為 `partial`。
+`needs_confirmation` 必須提供 `remaining`。傳輸邊界仍可讀取舊版 `completed`／`partial`／`blocked` 與 `canProceedNext`，並正規化為上述兩種狀態，以支援滾動升級及舊 Session 重播；新工具 schema 不再提供舊欄位。
 
 ---
 
@@ -582,7 +580,7 @@ Runner 對每一則使用者 prompt 建立獨立的執行安全狀態；不設�
 
 上表三種重複條件首次觸發時只會阻擋當下呼叫，要求 Agent 反思後改用其他工具或實質不同參數，同一 prompt 可繼續。若 Agent 連續 2 次忽略介入、再送出已被阻擋的呼叫，才升級為政策暫停。
 
-政策型停止以 `done.paused=true` 回傳，並附 `continuation`。Session 歷史、工具結果與工作區修改不會清除；使用者確認後以同一 Session 接續，並取得新的回合／工具安全額度。委派 Agent 政策暫停時會形成 `partial` 交接，下一輪可再次委派同一 Agent 沿用歷史。完整事件契約見 [ARCHITECTURE.md](./ARCHITECTURE.md#暫停與接續契約)。
+政策型停止以 `done.paused=true` 回傳，並附 `continuation`。Session 歷史、工具結果與工作區修改不會清除；使用者確認後以同一 Session 接續，並取得新的回合／工具安全額度。委派 Agent 政策暫停時會形成 `needs_confirmation` 交接，下一輪可再次委派同一 Agent 沿用歷史。完整事件契約見 [ARCHITECTURE.md](./ARCHITECTURE.md#暫停與接續契約)。
 
 ---
 

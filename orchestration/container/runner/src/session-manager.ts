@@ -383,13 +383,16 @@ export async function createSession(sessionId: string, userId: string): Promise<
     () => entryRef?.promptRun,
     { temperature: agentConfig.temperature, topP: agentConfig.topP, maxTokens: agentConfig.maxTokens },
   );
+  const effectiveToolNames = agentConfig.tools
+    ? [...new Set([...agentConfig.tools, ...customTools.map(tool => tool.name)])]
+    : undefined;
   const loader = new SecureResourceLoader(new OperationalResourceLoader(new DefaultResourceLoader({
     cwd: workspaceDir,
     agentDir: _deps.agentDir,
     extensionFactories: [loopGuardExtension],
     // 若 pi-subagents 已安裝（/app/node_modules/pi-subagents），自動載入 subagent 工具
     ...(piSubagentsDir ? { additionalExtensionPaths: [piSubagentsDir] } : {}),
-  }), agentConfig.tools));
+  }), effectiveToolNames));
   await loader.reload();
 
   // 判斷是建立還是續接

@@ -47,7 +47,6 @@ import { makeDelegateAgentTool, setAvailableAgents } from './tools/delegate.js';
 import { makeDelegateStatusTool } from './tools/delegate-status.js';
 import { makeReadSharedFileTool } from './tools/read-shared-file.js';
 import { makeListSharedFilesTool } from './tools/list-shared-files.js';
-import { makeWriteWorkspaceFileTool } from './tools/write-workspace-file.js';
 import { makeLinkWorkspaceFileTool } from './tools/link-workspace-file.js';
 import { initSessionManager } from './session-manager.js';
 import { createSessionRouter } from './routes/session.routes.js';
@@ -106,7 +105,6 @@ initSessionManager({
     makeDelegateStatusTool(),
     makeListSharedFilesTool(userId),
     makeReadSharedFileTool(userId),
-    makeWriteWorkspaceFileTool(userId),
     makeLinkWorkspaceFileTool(userId, sessionId),
   ],
 });
@@ -142,6 +140,5 @@ app.listen(PORT, () => {
   console.log(`  model:    ${agentConfig.provider}/${agentConfig.model}${agentConfig.baseUrl ? ` → ${agentConfig.baseUrl}` : ''}`);
   console.log(`  auth:     ${authLine}`);
   console.log(`  tools:    ${agentConfig.tools?.join(', ') ?? '(built-ins)'}`);
-  console.log(`  custom:   delegate_agent, list_shared_files, read_shared_file (+ tools/ reloaded per session)`);
   console.log(`  authPath: ${PI_AUTH_PATH}`);
 });

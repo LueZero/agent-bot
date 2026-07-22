@@ -44,7 +44,7 @@ if (!absPath.startsWith(userSharedDir + path.sep) && absPath !== userSharedDir) 
 // SHARED_DIR = /shared，對應 Pi 的 data/workspace/uploads/<userId>/
 ```
 
-`link_workspace_file` 工具（`container/runner/src/tools/link-workspace-file.ts`）的 workspace 沙盒同樣使用 `path.sep` 尾端檢查，與 `write_workspace_file` 保持一致：
+`link_workspace_file` 工具（`container/runner/src/tools/link-workspace-file.ts`）只連結已存在的 workspace 檔案，其 workspace 沙盒使用 `path.sep` 尾端檢查：
 
 ```typescript
 // 正確：加上 path.sep 防止 /workspace/userId123extra/ 繞過
@@ -54,6 +54,8 @@ if (!absPath.startsWith(path.resolve(userWsDir) + path.sep) && absPath !== path.
 ```
 
 每位使用者的 workspace 和上傳檔案**完全隔離**，不同使用者無法互相存取。
+
+Runner 不註冊通用 workspace 寫入工具，也不注入固定產出目錄。代理人依目前任務的 skill、`AGENTS.md` 或專案規範，以其被允許的檔案工具寫入指定產出區；`OperationalResourceLoader` 以 `agent.json` 工具與 Runner 自訂工具合併後的實際有效集合為準，僅在 `link_workspace_file` 可用時注入 `LINK_WORKSPACE_FILE_HINT`。成果完成後呼叫該工具產生持久化於訊息歷史的 `file-card`，前端不再依賴額外的檔案建立 SSE 事件或 localStorage 檔案卡副本。
 
 #### 後續訊息路由
 
@@ -89,7 +91,7 @@ Runner 啟動時向 orchestrator 的 `/a2a/agents` 查詢可被委派的代理�
 // 啟動時執行
 const agentsResp = await fetch(`${ORCHESTRATOR_URL}/a2a/agents`, ...);
 availableAgents = list.filter(a => a.id !== AGENT_ID);
-// 工具 description 動態包含：[目前可委派代理人： XXX (...)  XXX (...)]
+// 工具 description 動態包含：[目前可委派代理人： coder (...)  remote-agent (...)]
 ```
 
 AI 看到的 description 是實際已註冊的代理人，不會猜測或呼叫不存在的 agent。
@@ -102,20 +104,22 @@ Runner 對所有代理人自動注入 `delegate_status`。`delegate_agent` 對�
 
 ```typescript
 {
-  completion: 'completed' | 'partial' | 'blocked',
+  status: 'success' | 'needs_confirmation',
   summary: string,
   remaining?: string,
-  canProceedNext: boolean,
 }
 ```
 
-Runner 會記錄 `delegate_status` 的 `tool_start` call ID，但只從成功的 `tool_end.details.delegateStatus` 接受已執行、已正規化的狀態，處理規則如下：
+Runner 只從成功的 `tool_end.details.delegateStatus` 接受已執行、已正規化的第一個有效狀態，處理規則如下：
 
-- `completed`：將結果與結構化狀態回傳 Main，不建立續派鎖。
-- `completed` 同時帶有非空 `remaining`，或 `canProceedNext: false`：由 `normalizeDelegateStatusReport()` 正規化為 `partial`，再套用續派鎖。
-- `partial` / `blocked`：將狀態寫入目前 Main session 的回合鎖，回傳 `requiresMainDecision: true`；Main 本回合再次呼叫 `delegate_agent` 時會被拒絕。
-- 未呼叫 `delegate_status`：路由合成 `blocked` 狀態，原因為未依交接協議回報，不使用自然語言內容猜測完成度。
+- `success`：將結果與結構化狀態回傳 Main，不建立續派鎖。
+- `needs_confirmation`：必須提供 `remaining`，將狀態寫入目前 Main session 的回合鎖並回傳 `requiresMainDecision: true`；Main 本回合再次呼叫 `delegate_agent` 時會被拒絕。
+- 有效的 `delegate_status` 工具結果回傳 `terminate: true`，由 Pi SDK 在該工具批次後結束委派，不再要求模型產生下一回合；無效參數不帶終止旗標，允許代理人修正一次。
+- 未呼叫 `delegate_status`：合成 `needs_confirmation`，不使用自然語言內容猜測完成度；若目標 Runner 明確回傳政策型 `paused + continuation`，保留停止原因與同 Session 接續指示。
+- `delegate_status` 執行失敗，或其後仍有其他工具呼叫：視為未完成最終交接，禁止本回合續派。
+- 傳輸邊界仍接受舊版 `completed`／`partial`／`blocked` 與 `canProceedNext`，正規化為新狀態以支援滾動升級及舊 Session；新工具 schema 僅公開兩種新狀態。
 - 每次使用者對 Main 發起新的 prompt 時，`beginDelegationTurn(sessionId)` 會清除上一回合的續派鎖，讓 Main 依使用者的新決定繼續處理。
+- A2A 沿用 `fromSessionId`；政策暫停後再次委派同一代理人時，目標端會載入既有 Session 歷史，而不是從頭開始。
 
 此機制只負責 A2A 交接與 Main 的續派控制；不建立委派代理人到前端的額外詢問通道。
 
@@ -153,7 +157,7 @@ async call(req: A2ARequest): Promise<A2AResult> {
 
   if (localAgent?.endpoint) {
     return this._callLocal(callId, req, result, localAgent.endpoint);
-    // 適用：本機 runner（coder:8002）、跨主機委派（xxx/agent.json 同時有 endpoint + remoteOrchestrator）
+    // 適用：本機 runner（coder:8002）、跨主機委派（remote-agent/agent.json 同時有 endpoint + remoteOrchestrator）
   } else {
     return this._callRemote(callId, req, result);
     // 適用：廣播 REMOTE_ORCHESTRATORS，目標在另一個節點上
@@ -162,11 +166,11 @@ async call(req: A2ARequest): Promise<A2AResult> {
 ```
 
 > **為何跨主機委派也走 `_callLocal`？**  
-> `agents/xxx/agent.json` 同時有兩個欄位：
+> `agents/remote-agent/agent.json` 同時有兩個欄位：
 > - `remoteOrchestrator`：Pi 建立跨主機 session 時用
-> - `endpoint`：xxx-runner 的直接 URL（如 `http://xxx-host:8011`）
+> - `endpoint`：remote-agent-runner 的直接 URL（如 `http://remote-agent-host:8011`）
 >
-> A2ARouter 看到 `endpoint` 就直接打 runner，runner 以 auto-restore 機制接收，不需繞回 XXX Orchestrator。
+> A2ARouter 看到 `endpoint` 就直接打 runner，runner 以 auto-restore 機制接收，不需繞回 遠端站點 Orchestrator。
 
 #### _callLocal：共用 sessionId（`src/orchestrator/a2a-router.ts`）
 
@@ -255,7 +259,7 @@ onEvent({ ...evt, delegatedTo: toAgentId, delegationCallId: callId })
 
 ## 需求 3：直接訪問跨主機代理人
 
-> 前台點擊 XXX 代理人直接訪問，SESSION 要在遠端協調者處理，但本機要能管控到去刪除或新增
+> 前台點擊 遠端站點 代理人直接訪問，SESSION 要在遠端協調者處理，但本機要能管控到去刪除或新增
 
 ### 設計
 
@@ -269,14 +273,14 @@ const session = await sessionStore.create({
   // 不含 agentEndpoint（Pi 側不直接打 runner）
 });
 
-// 帶入 Pi 生成的 sessionId，讓 XXX 沿用同一個 ID
-POST XXX:9001/api/sessions {
+// 帶入 Pi 生成的 sessionId，讓 遠端站點 沿用同一個 ID
+POST http://remote-host:9001/api/sessions {
   agentId: remoteAgentId,
   sessionId: session.sessionId,   // ← 統一 ID（B1 修復）
   // Header: X-A2A-Secret, X-Forwarded-User
 }
 
-// 若 XXX 失敗 → rollback
+// 若 遠端站點 失敗 → rollback
 await sessionStore.delete(session.sessionId);  // 不留孤兒（需求5）
 ```
 
@@ -286,17 +290,17 @@ await sessionStore.delete(session.sessionId);  // 不留孤兒（需求5）
 
 | 節點 | 記錄用途 |
 |------|---------|
-| Pi | `sessionId → remoteOrchestrator`，代理所有請求到 XXX |
-| XXX | `sessionId → agentEndpoint`，代理到 xxx-runner |
+| Pi | `sessionId → remoteOrchestrator`，代理所有請求到 遠端站點 |
+| 遠端站點 | `sessionId → agentEndpoint`，代理到 remote-agent-runner |
 
-兩端用同一個 sessionId，刪除時 Pi 通知 XXX，XXX 清自己的記錄，不會不同步。
+兩端用同一個 sessionId，刪除時 Pi 通知 遠端站點，遠端站點 清自己的記錄，不會不同步。
 
 #### 前台訊息全程由 Pi 代理
 
 ```
 前台 → POST Pi/api/sessions/:id/stream
-  Pi 查 session.remoteOrchestrator → proxy → xxx/api/sessions/:id/stream
-  XXX 查自己的 session.agentEndpoint → proxy → xxx-runner SSE
+  Pi 查 session.remoteOrchestrator → proxy → 遠端站點/api/sessions/:id/stream
+  遠端站點 查自己的 session.agentEndpoint → proxy → remote-agent-runner SSE
   SSE 事件反向透傳回前台
 ```
 
@@ -425,7 +429,7 @@ if (session.remoteOrchestrator) {
 if (session.remoteOrchestrator) {
   // 跨主機 session：attachmentIds 已是遠端 fileId（上傳時 proxy 回傳的）
   // 直接傳給遠端 Orchestrator，無需轉換
-  POST XXX/api/messages/send { sessionId, message, attachmentIds }
+  POST <remote-orchestrator>/api/messages/send { sessionId, message, attachmentIds }
 } else {
   // 本機 session：查 FileService 取得 containerPath，帶入 runner
   containerPath = `/shared/${fileService.getMetadata(attachmentId).storagePath}`;
@@ -518,9 +522,9 @@ api.piWorkspaceFiles(activeSession.id, activeSession.agentId)
 ```typescript
 // ── 跨主機 session ──
 const session = await sessionStore.create({ remoteOrchestrator, ... });
-const remoteResp = await fetch(`${XXX}/api/sessions`, { ... });
+const remoteResp = await fetch(`${REMOTE_ORCHESTRATOR}/api/sessions`, { ... });
 if (!remoteResp.ok) {
-  await sessionStore.delete(session.sessionId);  // XXX 失敗 → rollback
+  await sessionStore.delete(session.sessionId);  // 遠端站點 失敗 → rollback
 }
 
 // ── 本機 session ──
@@ -543,7 +547,7 @@ const allRecords = sessionStore.getAllBySessionId(id);
 
 // 對每筆記錄：
 for (const r of allRecords) {
-  if (r.remoteOrchestrator) await DELETE XXX/api/sessions/:id  // 跨主機（等待，去重）
+  if (r.remoteOrchestrator) await DELETE <remote-orchestrator>/api/sessions/:id  // 跨主機（等待，去重）
   if (r.agentEndpoint)      DELETE runner/sessions/:id          // 本機 runner（fire-and-forget）
 }
 // 移除所有本機 SessionRecord（一次清空）
@@ -575,7 +579,7 @@ async function getOrRestoreSession(sessionId: string): Promise<SessionEntry | nu
 
 | # | 檔案 | 問題 | 修復 |
 |---|------|------|------|
-| B1 | `sessions.ts` | endpoint 分支建立 session 時未帶 `sessionId`，XXX 自己生成新 ID → Pi 查不到 → Session not found | 加入 `sessionId: parsed.data.sessionId` |
+| B1 | `sessions.ts` | endpoint 分支建立 session 時未帶 `sessionId`，遠端站點 自己生成新 ID → Pi 查不到 → Session not found | 加入 `sessionId: parsed.data.sessionId` |
 | B2 | `a2a-router.ts callStream` | 使用 `a2a-stream-${callId}` 臨時 ID，委派歷史寫到錯誤 JSONL；finally 刪除了 session | 改用 `fromSessionId`，移除 DELETE |
 | B3 | `a2a-router.ts _callLocal/callStream` | runner 收到的 userId 是 `a2a:default`，`read_shared_file` 的 `/shared/<userId>/` 路徑算錯，附件讀取失敗 | 從 `sessionStore.get(fromSessionId)?.userId` 取真實 userId |
 | B4 | `a2a.ts` + `a2a-router.ts` + `runner/index.ts` | `shareFileIds` 只同步了檔案，runner `/prompt` 請求未帶 `attachments`，AI 不知道附件路徑 | 新增 `resolvedAttachments`：a2a.ts 計算路徑，A2ARouter 帶進 runner prompt；runner 同步端點補 attachments 處理 |
@@ -585,8 +589,8 @@ async function getOrRestoreSession(sessionId: string): Promise<SessionEntry | nu
 | B8 | `sessions.ts` + `session-store.ts` | `fileRegistry` 在 `SessionRecord` 中追蹤 fileId 映射，跨主機上傳時前台收到的已是遠端 fileId，不需轉換 | 移除 `fileRegistry`；`GET /:id/files` 改用 `remoteOrchestrator` 判斷直接 proxy 或 `listForSession()` |
 | B9 | `sessions.ts` | 跨主機 session 檔案刪除走舊 `DELETE /api/files/:remoteId`，Pi 找不到該檔 | 新增 `DELETE /api/sessions/:id/files/:fileId`：有 `remoteOrchestrator` 則 proxy 到遠端 |
 | B10 | `a2a-router.ts _callRemote` | 跨主機 A2A 委派完成後，在 Pi 沒有建立 SessionRecord → 前台 `?agentId=coder` 查不到委派 session | `_callRemote` 廣播成功後呼叫 `sessionStore.create({ remoteOrchestrator })` |
-| B11 | `a2a.ts A2ACallSchema` | `resolvedAttachments` 不在 schema 中，XXX 接到跨主機委派請求時會丟棄已解析路徑，重新處理 shareFileIds 找不到 Pi 檔案 | 加入 `resolvedAttachments` 到 schema；若已提供則跳過 shareFileIds 處理 |
+| B11 | `a2a.ts A2ACallSchema` | `resolvedAttachments` 不在 schema 中，遠端站點 接到跨主機委派請求時會丟棄已解析路徑，重新處理 shareFileIds 找不到 Pi 檔案 | 加入 `resolvedAttachments` 到 schema；若已提供則跳過 shareFileIds 處理 |
 | B12 | `sessions.ts` + `messages.ts` + `pi/web api.ts` + `ChatPage.tsx` | `GET /api/sessions/:id/messages` 沒有代理人篩選，永遠打主記錄（default runner），切換到 coder session 看到的是 default 的歷史訊息 | 加入 `?agentId=` query param；後端用 `getByAgent()` 找正確 runner；前台兩處 `piMessages()` 呼叫都傳入 `activeSession.agentId` |
 | B13 | `container/runner/src/index.ts` 同步 `/prompt` 端點 | 只訂閱 `text_delta` 事件，缺少 `turn:start`/`tool:*`/`agent:end` logging，且不回傳 `usage` → 委派代理人（coder）日誌靜默，`delegate:done` 顯示 `in=- out=- cost=-` | 改用與 `/prompt/stream` 相同的完整 `session.subscribe()` switch 處理；response 加入 `usage` 欄位 |
-| G1 | `pi/web ChatPage.tsx` + `api.ts` | `handleFileSelect` 永遠呼叫 `api.piFileUpload()` 存 Pi 本機，跨主機 session 附件 XXX 讀不到 | 有 activeSession 時改用 `api.piSessionFileUpload(sessionId, file)` |
-| B14 | `sessions.ts` + `api.ts` + `ChatPage.tsx` | files 端點（POST/GET/DELETE）一律用 `sessionStore.get(id)` 取第一筆，delegation 場景下拿到的是 `default`（Pi 本機）而非 `xxx`（跨主機） → 上傳/下載/列表全打錯主機 | 四個 files 端點加入 `?agentId=` query param，使用 `getByAgent()` 精確查找；`api.ts` 四個 function 加 `agentId?` 參數；`ChatPage.tsx` 所有 files 呼叫帶入 `activeSession.agentId` |
+| G1 | `pi/web ChatPage.tsx` + `api.ts` | `handleFileSelect` 永遠呼叫 `api.piFileUpload()` 存 Pi 本機，跨主機 session 附件 遠端站點 讀不到 | 有 activeSession 時改用 `api.piSessionFileUpload(sessionId, file)` |
+| B14 | `sessions.ts` + `api.ts` + `ChatPage.tsx` | files 端點（POST/GET/DELETE）一律用 `sessionStore.get(id)` 取第一筆，delegation 場景下拿到的是 `default`（Pi 本機）而非 `remote-agent`（跨主機） → 上傳/下載/列表全打錯主機 | 四個 files 端點加入 `?agentId=` query param，使用 `getByAgent()` 精確查找；`api.ts` 四個 function 加 `agentId?` 參數；`ChatPage.tsx` 所有 files 呼叫帶入 `activeSession.agentId` |

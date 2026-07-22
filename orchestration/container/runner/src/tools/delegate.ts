@@ -50,11 +50,10 @@ export interface DelegateAgentInfo {
 function buildDelegationPrompt(toAgentId: string, taskPrompt: string): string {
   return `${taskPrompt}\n\n` +
     `[委派交接協議]\n` +
-    `這是本次委派的傳輸協議，不是工作內容的一部分。完成工作後必須呼叫 delegate_status，且該呼叫必須是本次任務最後一個工具呼叫：\n` +
-    `- completed：委派工作已完整完成。\n` +
-    `- partial：只完成一部分，仍有待辦或需要使用者決定。\n` +
-    `- blocked：目前無法繼續。\n` +
-    `不得只在一般回覆文字中描述狀態而省略 delegate_status。`;
+    `這是本次委派的傳輸協議，不是工作內容的一部分。完成工作後只呼叫一次 delegate_status；有效回報會由平台立即結束本次委派：\n` +
+    `- success：委派工作已完整完成。\n` +
+    `- needs_confirmation：仍有待辦、阻礙或需要主代理／使用者決定，並在 remaining 說明。\n` +
+    `不得只在一般回覆文字中描述狀態而省略 delegate_status，也不得在回報後繼續輸出或呼叫工具。`;
 }
 
 let _agents: DelegateAgentInfo[] = [];
@@ -94,11 +93,11 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
       const gate = _delegationTurnGates.get(fromSessionId);
       if (gate) {
         agentLog('WARN', fromSessionId,
-          `delegate:blocked_by_status previous=${gate.agentId} completion=${gate.report.completion} next=${p.toAgentId}`);
+          `delegate:blocked_by_status previous=${gate.agentId} status=${gate.report.status} next=${p.toAgentId}`);
         return {
           content: text(
             `本回合不能繼續委派給「${p.toAgentId}」。` +
-            `前一位代理人「${gate.agentId}」目前狀態為 ${gate.report.completion}：` +
+            `前一位代理人「${gate.agentId}」目前狀態為 ${gate.report.status}：` +
             `${gate.report.remaining ?? gate.report.summary}。` +
             '請 Main 先詢問使用者要繼續目前代理人或進入下一位代理人。'
           ),
@@ -159,7 +158,6 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
         let delegationPaused: { reason: string; instruction?: string } | null = null;
         let delegationError: string | null = null; // 記錄 delegation_error/agent_error/error 訊息
         let delegateStatus: DelegateStatusReport | null = null;
-        let delegateStatusCallId: string | null = null;
         let toolCallAfterDelegateStatus = false;
 
         // 統一使用 Node.js Readable 路徑，消除雙路 reader 邏輯。
@@ -184,14 +182,19 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
               try {
                 const evt = JSON.parse(line.slice(6)) as Record<string, unknown>;
                 if (evt.type === 'tool_start') {
-                  if (delegateStatusCallId && evt.toolName !== 'delegate_status') toolCallAfterDelegateStatus = true;
-                  if (evt.toolName === 'delegate_status') delegateStatusCallId = String(evt.toolCallId ?? '');
+                  if (delegateStatus && evt.toolName !== 'delegate_status') toolCallAfterDelegateStatus = true;
                 }
                 if (evt.type === 'tool_end' && evt.toolName === 'delegate_status' && evt.isError !== true) {
-                  const report = (evt.details as any)?.delegateStatus as DelegateStatusReport | undefined;
-                  if (report) delegateStatus = report;
+                  const report = (evt.details as any)?.delegateStatus as Parameters<typeof normalizeDelegateStatusReport>[0] | undefined;
+                  // First valid handoff wins. This also protects a newer parent
+                  // from an older delegated runner that repeats the status call.
+                  if (report && !delegateStatus) delegateStatus = normalizeDelegateStatusReport(report);
                 }
-                _handleDelegateEvent(evt, p.toAgentId, textParts, onUpdate);
+                // Ignore stray model text after an accepted handoff. New runners
+                // terminate immediately; this branch covers rolling upgrades.
+                if (!(delegateStatus && evt.type === 'text_delta')) {
+                  _handleDelegateEvent(evt, p.toAgentId, textParts, onUpdate);
+                }
                 if (evt.type === 'done') {
                   usageData = (evt as any).usage;
                   if ((evt as any).paused === true) {
@@ -219,43 +222,37 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
           const partialNote = result.trim() ? `\n\n部分結果：${result}` : '';
           return { content: text(`委派失敗：${delegationError}${partialNote}`), details: { isError: true } };
         }
-        if (!result.trim() && !delegationPaused) {
+        if (!result.trim() && !delegationPaused && !delegateStatus) {
           agentLog('WARN', fromSessionId, `delegate:empty to=${p.toAgentId}`);
           return { content: text('（代理人無回覆內容）'), details: { isError: false } };
         }
         // delegateStatus 在 SSE data callback 中賦值；建立明確快照供 TS 控制流分析。
         const pausedSnapshot = delegationPaused as { reason: string; instruction?: string } | null;
         const submittedDelegateStatus = (delegateStatus ?? (pausedSnapshot ? {
-          completion: 'partial',
+          status: 'needs_confirmation',
           summary: `${p.toAgentId} 已保存目前進度，因執行政策暫停。`,
           remaining: `以相同 session 接續原委派工作（原因：${pausedSnapshot.reason}）。`,
-          canProceedNext: false,
         } : {
-          completion: 'blocked',
+          status: 'needs_confirmation',
           summary: `${p.toAgentId} 已回覆工作結果，但未成功提交委派狀態。`,
           remaining: '必須由原委派代理人以 delegate_status 補交有效的結構化狀態。',
-          canProceedNext: false,
         })) as DelegateStatusReport;
         const finalDelegateStatus = submittedDelegateStatus
           ? normalizeDelegateStatusReport(submittedDelegateStatus)
           : null;
         if (finalDelegateStatus && toolCallAfterDelegateStatus) {
-          finalDelegateStatus.completion = 'partial';
+          finalDelegateStatus.status = 'needs_confirmation';
           finalDelegateStatus.remaining = 'delegate_status 之後仍有其他工具呼叫，該狀態不是最後交接結果。';
-          finalDelegateStatus.canProceedNext = false;
         }
-        if (finalDelegateStatus && finalDelegateStatus.completion !== 'completed') {
+        if (finalDelegateStatus && finalDelegateStatus.status === 'needs_confirmation') {
           _delegationTurnGates.set(fromSessionId, { agentId: p.toAgentId, report: finalDelegateStatus });
-          const nextChoice = finalDelegateStatus.canProceedNext
-            ? '請詢問使用者要「繼續交給目前代理人處理剩餘事項」或「交給下一位代理人」。'
-            : '目前不能安全進入下一位代理人，請詢問使用者要補充、重試或停止。';
           return {
             content: text(
               `${result}\n\n---\n` +
-              `[委派狀態：${finalDelegateStatus.completion}]\n` +
+              `[委派狀態：需要確認]\n` +
               `已完成：${finalDelegateStatus.summary}\n` +
               `尚未處理：${finalDelegateStatus.remaining ?? '未提供'}\n` +
-              `${nextChoice}\n本回合不得再呼叫 delegate_agent。`
+              `請詢問使用者要繼續目前代理人、改交下一位代理人或停止。\n本回合不得再呼叫 delegate_agent。`
             ),
             details: { delegationStatus: finalDelegateStatus, requiresMainDecision: true },
           };

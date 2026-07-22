@@ -2,26 +2,47 @@
 import { Type } from '@earendil-works/pi-ai';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 
-export type DelegateCompletion = 'completed' | 'partial' | 'blocked';
+export type DelegateStatus = 'success' | 'needs_confirmation';
 
 export interface DelegateStatusReport {
-  completion: DelegateCompletion;
+  status: DelegateStatus;
   summary: string;
   remaining?: string;
-  canProceedNext: boolean;
 }
 
-/** Enforce status invariants even when the delegated model submits contradictory fields. */
-export function normalizeDelegateStatusReport(report: DelegateStatusReport): DelegateStatusReport {
-  const remaining = report.remaining?.trim();
-  if (report.completion === 'completed' && (remaining || !report.canProceedNext)) {
-    return {
-      ...report,
-      completion: 'partial',
-      remaining: remaining || '仍有未完成事項，主代理人目前不能安全進入下一步。',
-    };
+interface LegacyDelegateStatusReport {
+  completion: 'completed' | 'partial' | 'blocked';
+  summary: string;
+  remaining?: string;
+  canProceedNext?: boolean;
+}
+
+/**
+ * Normalize current and legacy reports at the transport boundary.
+ * Legacy support allows rolling upgrades and replaying older sessions, while
+ * newly exposed tool schemas only advertise the two current states.
+ */
+export function normalizeDelegateStatusReport(
+  submitted: DelegateStatusReport | LegacyDelegateStatusReport,
+): DelegateStatusReport {
+  const report = submitted as DelegateStatusReport & Partial<LegacyDelegateStatusReport>;
+  const summary = typeof report.summary === 'string' ? report.summary.trim() : '';
+  const remaining = typeof report.remaining === 'string' ? report.remaining.trim() : '';
+
+  let status: DelegateStatus;
+  if (report.status === 'success' || report.status === 'needs_confirmation') {
+    status = report.status;
+  } else {
+    status = report.completion === 'completed' && report.canProceedNext !== false && !remaining
+      ? 'success'
+      : 'needs_confirmation';
   }
-  return remaining ? { ...report, remaining } : report;
+
+  return {
+    status,
+    summary,
+    ...(remaining ? { remaining } : {}),
+  };
 }
 
 export function makeDelegateStatusTool(): ToolDefinition {
@@ -29,36 +50,39 @@ export function makeDelegateStatusTool(): ToolDefinition {
     name: 'delegate_status',
     label: '回報委派狀態',
     description:
-      '回報委派工作的最終結構化狀態給主代理人。這必須是委派任務最後一次工具呼叫。' +
-      'completed 表示工作已全部完成且 canProceedNext=true；partial 表示已有成果但仍有未完成事項；' +
-      'blocked 表示受到明確阻礙。partial 或 blocked 必須填寫 remaining。',
+      '委派代理完成工作時只呼叫一次，回報 success（已完成）或 needs_confirmation（需要主代理或使用者確認）。' +
+      '有效回報會立即結束本次委派執行。needs_confirmation 必須說明 remaining。',
     parameters: Type.Object({
-      completion: Type.Union([
-        Type.Literal('completed'),
-        Type.Literal('partial'),
-        Type.Literal('blocked'),
-      ], { description: '委派工作的完成狀態。' }),
-      summary: Type.String({ description: '已完成內容與重要結果的簡潔摘要。' }),
-      remaining: Type.Optional(Type.String({ description: '尚未完成的事項或具體阻礙；completed 時省略。' })),
-      canProceedNext: Type.Boolean({ description: '主代理人是否能安全進入下一步；completed 時必須為 true。' }),
+      status: Type.Union([
+        Type.Literal('success'),
+        Type.Literal('needs_confirmation'),
+      ], { description: 'success 表示完成；needs_confirmation 表示需要確認後才能繼續。' }),
+      summary: Type.String({ description: '已完成內容或目前狀況的簡短摘要。' }),
+      remaining: Type.Optional(Type.String({ description: '需要確認的事項或尚未完成內容。' })),
     }),
     async execute(_toolCallId, params) {
-      const submitted = params as DelegateStatusReport;
-      const report = normalizeDelegateStatusReport(submitted);
-      if (report.completion !== 'completed' && !report.remaining?.trim()) {
+      const report = normalizeDelegateStatusReport(params as DelegateStatusReport);
+      if (!report.summary) {
         return {
-          content: [{ type: 'text' as const, text: '狀態無效：partial 或 blocked 必須提供 remaining。範例：{"completion":"blocked","summary":"已確認問題位置","remaining":"缺少資料庫權限","canProceedNext":false}' }],
+          content: [{ type: 'text' as const, text: 'summary 不可為空，請補充後重新回報一次。' }],
+          details: { isError: true },
+        };
+      }
+      if (report.status === 'needs_confirmation' && !report.remaining) {
+        return {
+          content: [{ type: 'text' as const, text: 'needs_confirmation 必須提供 remaining，請補充後重新回報一次。' }],
           details: { isError: true },
         };
       }
       return {
         content: [{
           type: 'text' as const,
-          text: submitted.completion === report.completion
-            ? `已向主代理人回報委派狀態：${report.completion}`
-            : `提交內容互相矛盾，平台已將狀態正規化為：${report.completion}`,
+          text: report.status === 'success'
+            ? '委派工作已成功完成。'
+            : '委派工作需要確認，已交回主代理處理。',
         }],
         details: { delegateStatus: report },
+        terminate: true,
       };
     },
   };

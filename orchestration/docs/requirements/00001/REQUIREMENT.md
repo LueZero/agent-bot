@@ -28,7 +28,7 @@
 - `A2ARouter._callLocal` 用 `fromSessionId` 在目標 runner 建立/接續 session
   - 目標 runner 若已有此 ID → 回傳 `existing`，直接續上歷史記錄
   - 委派完成後 A2ARouter 在 SessionStore 建立委派代理人獨立 SessionRecord，刪除時以 sessionId 找全部記錄一併清理
-- **跨主機委派**：agent.json 有 `endpoint`（遠端 runner URL）時，`A2ARouter` 會走 `_callLocal` 直打遠端 runner（不繞回遠端 Orchestrator），XXX runner 能 auto-restore session
+- **跨主機委派**：agent.json 有 `endpoint`（遠端 runner URL）時，`A2ARouter` 會走 `_callLocal` 直打遠端 runner（不繞回遠端 Orchestrator），遠端站點 runner 能 auto-restore session
 
 ### 委派後的 SESSION 顯示與路由
 
@@ -43,11 +43,12 @@ Runner 啟動時向 orchestrator 的 `/a2a/agents` 查詢可委派代理人列�
 
 ### 委派完成狀態與續派控制
 
-- 所有被 `delegate_agent` 委派的代理人完成工作時，必須回報 `completed`、`partial` 或 `blocked`，並提供摘要、剩餘事項及是否可進入下一個委派；工具由 Runner 自動注入。
+- 所有被 `delegate_agent` 委派的代理人完成工作時，只能回報 `success` 或 `needs_confirmation`，並提供摘要；後者必須提供剩餘或待確認事項。工具由 Runner 自動注入。
 - `delegate_agent` 在 A2A 任務訊息中附加本次交接協議，不依賴修改目標代理人的 system prompt、`AGENTS.md` 或 skill。
-- `completed` 代表本次委派已完整完成；`partial` 或 `blocked` 代表 Main 必須停止本回合後續委派，先將剩餘事項交由使用者決定。
-- `completed` 不得同時包含剩餘事項或回報不可安全續派；若欄位互相矛盾，路由必須正規化為 `partial`。
-- 若委派對象未成功呼叫 `delegate_status`、狀態工具執行失敗，或狀態後仍有其他工具呼叫，路由不得從一般回覆文字推測完成度，必須視為未完成交接並禁止本回合續派。
+- `success` 代表本次委派已完整完成；`needs_confirmation` 代表 Main 必須停止本回合後續委派，先將剩餘事項交由使用者決定。
+- 有效狀態回報必須立即終止該次委派，避免模型在工具結果後重複回報；無效回報可由代理人修正。
+- 若委派對象未成功呼叫 `delegate_status`、狀態工具執行失敗，或狀態後仍有其他工具呼叫，路由不得從一般回覆文字推測完成度，必須視為 `needs_confirmation` 並禁止本回合續派。目標 Runner 明確回傳政策型 `paused + continuation` 時，應保留可沿用同 Session 接續的資訊。
+- 路由可讀取舊版三狀態資料供滾動升級或舊 Session 重播，但新工具介面不得再公開舊狀態與 `canProceedNext`。
 - 使用者確認仍由 Main 的既有 session 對話處理；委派代理人的獨立 session 不直接銜接前端詢問流程。
 
 ### 狀態：✅ 符合（已更新實作）
@@ -56,22 +57,22 @@ Runner 啟動時向 orchestrator 的 `/a2a/agents` 查詢可委派代理人列�
 
 ## 需求 3：直接訪問跨主機代理人
 
-> 前台點擊 XXX 代理人直接訪問，SESSION 要在遠端協調者處理，但本機要能管控到去刪除或新增
+> 前台點擊 遠端站點 代理人直接訪問，SESSION 要在遠端協調者處理，但本機要能管控到去刪除或新增
 
 ### 設計
 
-- `POST /api/sessions { agentId: "xxx" }` → Pi 先生成 `sessionId`，帶給 XXX `POST /api/sessions { agentId, sessionId }`
-- Pi SessionRecord：`{ remoteOrchestrator: "http://xxx:9001" }`（無 agentEndpoint）
-- XXX SessionRecord：`{ agentEndpoint: "http://localhost:8011" }`（用傳入的 sessionId 建立）
-- 訊息/workspace/歷史都由 Pi proxy 到 XXX → XXX proxy 到 xxx-runner
+- `POST /api/sessions { agentId: "remote-agent" }` → Pi 先生成 `sessionId`，帶給 遠端站點 `POST /api/sessions { agentId, sessionId }`
+- Pi SessionRecord：`{ remoteOrchestrator: "http://remote-agent:9001" }`（無 agentEndpoint）
+- 遠端站點 SessionRecord：`{ agentEndpoint: "http://localhost:8011" }`（用傳入的 sessionId 建立）
+- 訊息/workspace/歷史都由 Pi proxy 到 遠端站點 → 遠端站點 proxy 到 remote-agent-runner
 
 ### 「各管各的」說明
 
-Pi 和 XXX 各有一筆 sessions.json 記錄，這是**路由必要的**（不是設計缺陷）：
-- Pi 需要知道「session 1234 → 轉到 XXX
-- XXX 需要知道「session 1234 → 打 xxx-runner:8011」
+Pi 和 遠端站點 各有一筆 sessions.json 記錄，這是**路由必要的**（不是設計缺陷）：
+- Pi 需要知道「session 1234 → 轉到 遠端站點」
+- 遠端站點 需要知道「session 1234 → 打 remote-agent-runner:8011」
 
-兩端**不會不同步**：刪除時 Pi 通知 XXX，XXX 清自己的記錄及 JSONL；兩端用同一個 sessionId。
+兩端**不會不同步**：刪除時 Pi 通知 遠端站點，遠端站點 清自己的記錄及 JSONL；兩端用同一個 sessionId。
 
 ### 狀態：✅ 符合
 
@@ -86,8 +87,8 @@ Pi 和 XXX 各有一筆 sessions.json 記錄，這是**路由必要的**（不�
 **本機委派（/shared 共用 mount）**：
 Pi 和本機 runner 挂載同一個 `/shared` 目錄，不需物理複製。直接計算 `containerPath = /shared/<storagePath>`，帶進 runner prompt 中。
 
-**跨主機委派（XXX runner 在遠端）**：
-讀取本機 FileService 檔案 → `POST XXX/api/files/upload` 上傳到遠端 → 取得遠端 `fileId` 和 `storagePath` → 計算遠端 `containerPath` 帶進 runner prompt。
+**跨主機委派（遠端站點 runner 在遠端）**：
+讀取本機 FileService 檔案 → `POST <remote-orchestrator>/api/files/upload` 上傳到遠端 → 取得遠端 `fileId` 和 `storagePath` → 計算遠端 `containerPath` 帶進 runner prompt。
 
 #### 狀態：✅ 符合
 
@@ -115,7 +116,7 @@ Pi 和本機 runner 挂載同一個 `/shared` 目錄，不需物理複製。直�
 - `POST /api/sessions/:id/files (multipart)` → Pi 查 SessionRecord
   - 若有 `remoteOrchestrator`：proxy 上傳到遠端 `/api/files/upload`，登記 `fileRegistry[fileId] = { location: 'remote', remoteFileId, originalName, mimeType, sizeBytes }`（快取 metadata）
   - 若無（本機）：存到 Pi FileService，登記 `{ location: 'local', originalName, mimeType, sizeBytes }`
-- 發訊息時（`/api/messages/send`）查 `fileRegistry`：若是 remote 則用 `remoteFileId` 打 XXX，XXX 本地有此檔案能讀取
+- 發訊息時（`/api/messages/send`）查 `fileRegistry`：若是 remote 則用 `remoteFileId` 打 遠端站點，遠端站點 本地有此檔案能讀取
 - **前台檔案面板**：`GET /api/sessions/:id/files?agentId=` 依 session 屯回對應檔案（跨主機自動 proxy 到遠端），前台切換 session 時檔案面板會自動更新
 - 前台**必須使用** `POST /api/sessions/:id/files?agentId=` 而不是 `POST /api/files/upload`，才能觸發跨主機路由
 - 所有 files 端點（POST/GET 列表/GET 下載/DELETE）均支援 `?agentId=`，使用 `sessionStore.getByAgent()` 精確定位正確的跨主機 SessionRecord（B14 修復）
