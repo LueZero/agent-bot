@@ -226,6 +226,11 @@ export default function ChatPage() {
   // Context window 追蹤（用於 token 進度條）
   const [contextWindowForAgent, setContextWindowForAgent] = useState<number | null>(null)
   const [lastInputTokens, setLastInputTokens] = useState<number | null>(null)
+  const [reservedContextTokens, setReservedContextTokens] = useState(0)
+  const [lastTaskBudget, setLastTaskBudget] = useState<{
+    turns: number; maxTurns: number; toolCalls: number; maxToolCalls: number
+    stopReason?: string
+  } | null>(null)
   // 記錄待補 tokensAfter 的壓縮事件 index（等下一個 done 事件填入）
   const pendingCompactionIdxRef = useRef<number | null>(null)
 
@@ -296,6 +301,8 @@ export default function ChatPage() {
     setPersistedFileCards(loadFileCardsFromStorage(activeSession.id))
     // 切換 session 時重設 token 顯示，等 stats 回來後再填入
     setLastInputTokens(null)
+    setReservedContextTokens(0)
+    setLastTaskBudget(null)
     api.piMessages(activeSession.id, activeSession.agentId ?? undefined)
       .then(setMessages)
       .catch(() => {})
@@ -409,6 +416,7 @@ export default function ChatPage() {
     const attachmentIds = pendingFiles.map(f => f.fileId)
     setPendingFiles([])
     setSending(true)
+    setLastTaskBudget(null)
     setStreamContent('')
     setStreamError(null)
 
@@ -614,8 +622,12 @@ export default function ChatPage() {
                 const ctxTokens = (evt as any).contextInputTokens as number | undefined
                 // contextWindow：雲端模型可能在 done 事件才知道（agents 清單未設定時補上）
                 const ctxWindowFromEvent = (evt as any).contextWindow as number | undefined
-                // truncated：本地模型 context 滿時 LLM 截斷回應（stopReason="length"）
+                // truncated：stopReason="length"；可能是輸出上限或可用 context 不足。
                 const wasTruncated = (evt as any).truncated === true
+                const contextBudget = (evt as any).contextBudget as { reservedTokens?: number } | undefined
+                const taskBudget = (evt as any).taskBudget as typeof lastTaskBudget
+                if (contextBudget?.reservedTokens !== undefined) setReservedContextTokens(contextBudget.reservedTokens)
+                if (taskBudget) setLastTaskBudget(taskBudget)
                 if (ctxWindowFromEvent) {
                   setContextWindowForAgent(prev => prev ?? ctxWindowFromEvent)
                 }
@@ -674,9 +686,9 @@ export default function ChatPage() {
                   })
                 }
                 liveFileCardsRef.current = []
-                // 偵測回應截斷（LM Studio context 滿）
+                // finish_reason=length 可能是輸出上限，也可能是可用 context 不足。
                 if (wasTruncated) {
-                  setStreamError('⚠️ 回應被截斷（模型 context 已滿）。對話已觸發自動壓縮，請重新傳送訊息以取得完整回覆。')
+                  setStreamError('⚠️ 回應達到模型輸出長度上限，或可用 Context 不足。若 Context 接近門檻，系統會在下一輪自動壓縮；你也可以要求接續回答。')
                 }
                 // AI 回應完畢：刷新工作區檔案 + 會話清單（更新 turnCount / tokenUsage）
                 api.piWorkspaceFiles(activeSession.id, activeSession.agentId).then(setWorkspaceFiles).catch(() => {})
@@ -1281,16 +1293,48 @@ export default function ChatPage() {
           {/* Context token 進度條 */}
           {contextWindowForAgent && lastInputTokens !== null && (() => {
             const pct = Math.min(100, (lastInputTokens / contextWindowForAgent) * 100)
+            const reservedPct = Math.min(100, (reservedContextTokens / contextWindowForAgent) * 100)
             const color = pct >= 90 ? 'bg-red-500' : pct >= 75 ? 'bg-orange-400' : pct >= 55 ? 'bg-yellow-400' : 'bg-emerald-400'
             const textColor = pct >= 90 ? 'text-red-500' : pct >= 75 ? 'text-orange-400' : pct >= 55 ? 'text-yellow-500' : 'text-emerald-500'
             return (
-              <div className="flex items-center gap-2 mb-2">
-                <div className="flex-1 h-1 rounded-full bg-th-border overflow-hidden">
-                  <div className={`h-full rounded-full transition-all duration-500 ${color}`} style={{ width: `${pct}%` }} />
+              <div className="mb-2 space-y-1">
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1 h-1.5 rounded-full bg-th-border overflow-hidden">
+                    <div className={`absolute inset-y-0 left-0 rounded-full transition-all duration-500 ${color}`} style={{ width: `${pct}%` }} />
+                    {reservedPct > 0 && (
+                      <div
+                        className="absolute inset-y-0 right-0 border-l border-th-surface bg-[repeating-linear-gradient(135deg,rgba(148,163,184,.45)_0,rgba(148,163,184,.45)_2px,transparent_2px,transparent_5px)]"
+                        style={{ width: `${reservedPct}%` }}
+                        title={`保留回應 ${(reservedContextTokens / 1000).toFixed(1)}k tokens`}
+                      />
+                    )}
+                  </div>
+                  <span className={`text-[10px] tabular-nums font-mono flex-shrink-0 ${textColor}`}>
+                    {(lastInputTokens / 1000).toFixed(1)}k / {(contextWindowForAgent / 1000).toFixed(0)}k ctx ({pct.toFixed(0)}%)
+                  </span>
                 </div>
-                <span className={`text-[10px] tabular-nums font-mono flex-shrink-0 ${textColor}`}>
-                  {(lastInputTokens / 1000).toFixed(1)}k / {(contextWindowForAgent / 1000).toFixed(0)}k ctx ({pct.toFixed(0)}%)
-                </span>
+                <div className="flex justify-between text-[10px] text-th-text-3 tabular-nums">
+                  <span>目前上下文</span>
+                  {reservedContextTokens > 0 && <span>斜線：保留回應 {(reservedContextTokens / 1000).toFixed(1)}k</span>}
+                </div>
+                {lastTaskBudget && (
+                  <div className="flex flex-wrap gap-x-3 text-[10px] text-th-text-3 tabular-nums">
+                    <span>工具 {lastTaskBudget.toolCalls} / {lastTaskBudget.maxToolCalls}</span>
+                    <span>回合 {lastTaskBudget.turns} / {lastTaskBudget.maxTurns}</span>
+                    {lastTaskBudget.stopReason && (
+                      <span className="text-orange-400">
+                        已停止：{lastTaskBudget.stopReason}
+                        <button
+                          type="button"
+                          className="ml-2 underline hover:text-orange-300"
+                          onClick={() => setInput('確認繼續目前任務，請依現有對話、工具結果與委派狀態，從尚未完成處接續。')}
+                        >
+                          確認繼續
+                        </button>
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
             )
           })()}
