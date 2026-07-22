@@ -19,6 +19,8 @@ export const RUNNER_LOG_FULL_PROVIDER_REQUESTS = /^(1|true|yes|on)$/i.test(
   process.env.RUNNER_LOG_FULL_PROVIDER_REQUESTS ?? '',
 );
 export const RUNNER_PROMPT_TIMEOUT_MS  = parseInt(process.env.RUNNER_PROMPT_TIMEOUT_MS  ?? '300000', 10);
+/** Compaction-only watchdog. Set to 0 to disable; independent of the prompt timeout. */
+export const RUNNER_COMPACTION_TIMEOUT_MS = parseInt(process.env.RUNNER_COMPACTION_TIMEOUT_MS ?? '300000', 10);
 /** 委派其他代理人的預設 timeout（ms）。應 ≤ RUNNER_PROMPT_TIMEOUT_MS，讓 runner 先逾時而非委派層先切斷 */
 export const DELEGATE_TIMEOUT_MS = parseInt(process.env.DELEGATE_TIMEOUT_MS ?? '270000', 10);
 

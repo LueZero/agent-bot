@@ -36,13 +36,12 @@ import { loadCustomTools } from './tools/loader.js';
 import { AGENT_ID, SESSIONS_DIR, WORKSPACE_BASE } from './config.js';
 import { agentLog, logFullProviderRequest } from './logger.js';
 import {
-  DEFAULT_TOOL_OUTPUT_LIMIT,
   LOOP_POLICY,
-  TOOL_OUTPUT_LIMITS,
   stableToolArgs,
-  truncateToolText,
   SAMPLING_BY_TASK_MODE,
   OUTPUT_TOKEN_LIMITS_BY_TASK_MODE,
+  calculateReservedContextTokens,
+  repeatedCallPattern,
   type PromptRunState,
 } from './runtime-policy.js';
 export { beginPromptRun, endPromptRun } from './runtime-policy.js';
@@ -64,13 +63,14 @@ export interface SessionEntry {
   userId: string;
   createdAt: number;
   lastUsedAt: number;
-  /** SettingsManager instance，用於動態調整 keepRecentTokens */
+  /** SettingsManager instance；壓縮參數在 Session 建立時設定。 */
   sm?: SettingsManager;
   /** agentConfig snapshot，供 applyOverheadToEntry 計算使用 */
   agentConfig?: { contextWindow?: number; maxTokens?: number };
   /**
    * 估算 tool definitions + system prompt 的 token overhead。
-   * 由每次正常 done 事件反推：toolsAndSysOverhead = lastAsst.usage.input - estimateTokens(msgsBeforeAsst)
+   * 由每次正常 done 事件反推：toolsAndSysOverhead =
+   * (usage.input + cacheRead + cacheWrite) - estimateTokens(msgsBeforeAsst)
    * 用於 estimatePostCompactionTokens 取代不精確的 sysPrompt.length/4。
    * 對中文對話尤其重要：chars/4 估算嚴重低估，此值從實際 LLM 用量反推更準確。
    */
@@ -135,7 +135,9 @@ function makePromptLoopGuardExtension(
       const topP = samplingOverrides.topP ?? defaults.topP;
       const taskOutputLimit = OUTPUT_TOKEN_LIMITS_BY_TASK_MODE[run.taskMode];
       const configuredLimit = samplingOverrides.maxTokens ?? taskOutputLimit;
-      const payloadLimit = typeof payload.max_tokens === 'number' ? payload.max_tokens : configuredLimit;
+      const tokenField = ['max_tokens', 'max_completion_tokens', 'max_output_tokens']
+        .find(field => typeof payload[field] === 'number');
+      const payloadLimit = tokenField ? payload[tokenField] as number : configuredLimit;
       const maxTokens = Math.min(taskOutputLimit, configuredLimit, payloadLimit);
       agentLog('INFO', sessionId, JSON.stringify({
         event: 'provider_request',
@@ -146,8 +148,16 @@ function makePromptLoopGuardExtension(
         temperature,
         topP,
         maxTokens,
+        tokenField: tokenField ?? 'provider-managed',
       }));
-      const finalPayload = { ...payload, temperature, top_p: topP, max_tokens: maxTokens };
+      // This hook sees the final provider-specific payload. Only rewrite fields
+      // that the provider adapter already emitted; injecting OpenAI field names
+      // into Anthropic/Google/Responses payloads can make cloud APIs reject them.
+      const finalPayload = { ...payload };
+      if (tokenField) finalPayload[tokenField] = maxTokens;
+      if (Object.prototype.hasOwnProperty.call(payload, 'temperature')) finalPayload.temperature = temperature;
+      if (Object.prototype.hasOwnProperty.call(payload, 'top_p')) finalPayload.top_p = topP;
+      if (Object.prototype.hasOwnProperty.call(payload, 'topP')) finalPayload.topP = topP;
       try {
         logFullProviderRequest(sessionId, run.turnCount + 1, finalPayload);
       } catch (err: any) {
@@ -159,7 +169,15 @@ function makePromptLoopGuardExtension(
         const run = getRun();
         if (!run) return;
 
+        if (run.abortReason) {
+          return {
+            block: true,
+            reason: `This prompt is paused by policy (${run.abortReason}). Report progress and wait for the user to confirm continuation in a new prompt.`,
+          };
+        }
+
         run.toolCallCount++;
+        const key = `${event.toolName}:${stableToolArgs(event.input ?? {})}`;
         agentLog('INFO', sessionId, JSON.stringify({
           event: 'tool_call', turn: run.turnCount + 1, index: run.toolCallCount,
           tool: event.toolName, arguments: stableToolArgs(event.input ?? {}).slice(0, 500),
@@ -174,39 +192,75 @@ function makePromptLoopGuardExtension(
           };
         }
 
-        const key = `${event.toolName}:${stableToolArgs(event.input ?? {})}`;
+        // Repetition is initially a recoverable intervention, not a terminal
+        // abort. A different tool/argument means the Agent reflected and may
+        // continue in this prompt. Repeating the blocked action eventually
+        // escalates to a policy pause.
+        if (run.loopRecoveryReason) {
+          if (run.loopRecoveryBlockedKeys.includes(key)) {
+            run.loopRecoveryViolations++;
+            if (run.loopRecoveryViolations >= LOOP_POLICY.maxRecoveryViolations) {
+              run.abortReason = run.loopRecoveryReason;
+              agentLog('ERROR', sessionId,
+                `loop_guard:pause_after_ignored_recovery reason=${run.abortReason} violations=${run.loopRecoveryViolations}`);
+              return {
+                block: true,
+                reason: `The previous loop-recovery instruction was ignored ${run.loopRecoveryViolations} times. Stop tool use, report progress, and wait for a new prompt.`,
+              };
+            }
+            return {
+              block: true,
+              reason: `This exact action is still blocked after ${run.loopRecoveryReason}. Reflect on the result and use a different tool or materially different arguments; this prompt may continue.`,
+            };
+          }
+          agentLog('INFO', sessionId,
+            `loop_guard:recovered previous=${run.loopRecoveryReason} nextTool=${event.toolName}`);
+          run.loopRecoveryReason = undefined;
+          run.loopRecoveryBlockedKeys = [];
+          run.loopRecoveryViolations = 0;
+          run.consecutiveErrorKey = '';
+          run.consecutiveErrorCount = 0;
+          run.repeatedCallCounts.clear();
+          run.recentCallKeys = [];
+        }
+
+        run.recentCallKeys.push(key);
+        const maxHistory = LOOP_POLICY.maxRepeatedPatternLength * LOOP_POLICY.maxPatternRepeats;
+        if (run.recentCallKeys.length > maxHistory)
+          run.recentCallKeys.splice(0, run.recentCallKeys.length - maxHistory);
+        const callPattern = repeatedCallPattern(run.recentCallKeys);
+        if (callPattern && callPattern.patternLength > 1) {
+          run.loopRecoveryReason = 'REPEATED_CALL_PATTERN';
+          run.loopRecoveryBlockedKeys = [
+            ...new Set(run.recentCallKeys.slice(-callPattern.patternLength)),
+          ];
+          run.loopRecoveryViolations = 0;
+          run.recentCallKeys = [];
+          run.repeatedCallCounts.clear();
+          agentLog('WARN', sessionId,
+            `loop_guard:intervene reason=${run.loopRecoveryReason} patternLength=${callPattern.patternLength} repeats=${callPattern.repeats}`);
+          return {
+            block: true,
+            reason: `Detected a repeated tool-call cycle (${callPattern.repeats} repetitions). This call was blocked, but the prompt may continue: reflect on why it is not progressing and use a different tool, materially different arguments, or finish from existing evidence.`,
+          };
+        }
+        const previousKey = run.recentCallKeys.at(-2);
+        if (previousKey !== key) run.repeatedCallCounts.clear();
         const repeated = (run.repeatedCallCounts.get(key) ?? 0) + 1;
         run.repeatedCallCounts.set(key, repeated);
         if (repeated >= LOOP_POLICY.maxIdenticalCalls) {
-          run.abortReason = 'REPEATED_IDENTICAL_CALL';
+          run.loopRecoveryReason = 'REPEATED_IDENTICAL_CALL';
+          run.loopRecoveryBlockedKeys = [key];
+          run.loopRecoveryViolations = 0;
+          run.recentCallKeys = [];
+          run.repeatedCallCounts.clear();
           agentLog('WARN', sessionId,
-            `loop_guard:block reason=${run.abortReason} tool=${event.toolName} repeated=${repeated}`);
+            `loop_guard:intervene reason=${run.loopRecoveryReason} tool=${event.toolName} repeated=${repeated}`);
           return {
             block: true,
-            reason: '完全相同的工具與參數已執行過，請使用先前結果或改變查詢範圍，不要再次重試相同呼叫。',
+            reason: '完全相同的工具與參數已連續執行過。本次呼叫已阻擋，但目前 prompt 可繼續：請反思結果、改用其他工具或實質不同的參數。',
           };
         }
-    });
-    pi.on('tool_result', async (event) => {
-      const maxChars = TOOL_OUTPUT_LIMITS[event.toolName] ?? DEFAULT_TOOL_OUTPUT_LIMIT;
-      let truncated = false;
-      let originalChars = 0;
-      const content = event.content.map((block) => {
-        if (block.type !== 'text' || block.text.length <= maxChars) return block;
-        truncated = true;
-        originalChars = Math.max(originalChars, block.text.length);
-        return { ...block, text: truncateToolText(block.text, maxChars) };
-      });
-      if (!truncated) return;
-      agentLog('WARN', sessionId,
-        `tool_output:truncated tool=${event.toolName} originalChars=${originalChars} maxChars=${maxChars}`);
-      return {
-        content,
-        details: {
-          ...(event.details && typeof event.details === 'object' ? event.details : {}),
-          outputBudget: { truncated: true, originalChars, maxChars },
-        },
-      };
     });
   };
 }
@@ -228,7 +282,7 @@ export function userWorkspaceDir(userId: string): string {
  * 不直接修改 SettingsManager 私有欄位；壓縮設定在建立 session 時一次決定。
  *
  * @param entry     SessionEntry（含 session 和 sm 參照）
- * @param overhead  tool_definitions + sysPrompt 的合計 token 數（從 usage.input 反推）
+ * @param overhead  tool_definitions + sysPrompt 的合計 token 數（從 provider prompt usage 反推）
  * @param sm        SettingsManager instance（由 createSession 建立，entry 不直接保存）
  * @param agentConfig 含 contextWindow / maxTokens
  * @param sessionId 僅用於 log
@@ -253,9 +307,10 @@ export function applyOverheadToEntry(
 /**
  * 從 session.messages 反推 toolsAndSysOverhead 並套用到 entry。
  *
- * 找壓縮邊界後最後一筆有效 assistant usage.input，計算：
- *   overhead = usage.input - estimateTokens(msgsBeforeAsst)
- * 再呼叫 applyOverheadToEntry 更新 entry 並重算 keepRecentTokens。
+ * 找壓縮邊界後最後一筆有效 assistant prompt usage，計算：
+ *   promptTokens = input + cacheRead + cacheWrite
+ *   overhead = promptTokens - estimateTokens(msgsBeforeAsst)
+ * 再呼叫 applyOverheadToEntry 更新 entry，供監控與壓縮後 token 估算使用。
  *
  * 統一在兩個路徑使用：
  *   1. session resume 時（isResume=true）
@@ -269,11 +324,12 @@ export function recalcOverheadFromSession(entry: SessionEntry, session: any, ses
   );
   for (let i = msgs.length - 1; i > compactionIdx; i--) {
     const m = msgs[i] as any;
-    if (m.role === 'assistant' && m.usage?.input && m.stopReason !== 'aborted' && m.stopReason !== 'error') {
+    if (m.role === 'assistant' && m.usage && m.stopReason !== 'aborted' && m.stopReason !== 'error') {
       const msgsBeforeAsst = msgs.slice(0, i);
       const preMsgEst = msgsBeforeAsst.reduce((acc: number, msg: any) => acc + estimateTokens(msg), 0);
-      const overhead = m.usage.input - preMsgEst;
-      agentLog('INFO', sessionId, `${logPrefix} ctxInput=${m.usage.input} msgEst=${preMsgEst} overhead=${overhead}`);
+      const promptTokens = (m.usage.input ?? 0) + (m.usage.cacheRead ?? 0) + (m.usage.cacheWrite ?? 0);
+      const overhead = promptTokens - preMsgEst;
+      agentLog('INFO', sessionId, `${logPrefix} promptTokens=${promptTokens} msgEst=${preMsgEst} overhead=${overhead}`);
       if (entry.sm && entry.agentConfig) {
         applyOverheadToEntry(entry, overhead, entry.sm, entry.agentConfig, sessionId);
       } else if (overhead > 0) {
@@ -319,6 +375,8 @@ export async function createSession(sessionId: string, userId: string): Promise<
   // Load the allowlist before composing operational hints. A model must never be
   // instructed to call a tool that this agent does not actually expose.
   const agentConfig = await loadAgentConfig();
+  const freshTools = await loadCustomTools();
+  const customTools = [..._deps.makeToolsForSession(sessionId, userId), ...freshTools];
   let entryRef: SessionEntry | undefined;
   const loopGuardExtension = makePromptLoopGuardExtension(
     sessionId,
@@ -353,24 +411,23 @@ export async function createSession(sessionId: string, userId: string): Promise<
   const authStorage   = buildAuthStorage(agentConfig);
   const modelRegistry = buildModelRegistry(authStorage);
   const model         = loadModel(agentConfig, modelRegistry);
-  const freshTools    = await loadCustomTools();
-  const customTools   = [..._deps.makeToolsForSession(sessionId, userId), ...freshTools];
 
   // ── SettingsManager ───────────────────────────────────────────────────────
   // 官方設計（docs/compaction.md）：
-  //   reserveTokens  = LLM 輸出空間（系統提示已含在 usage.input，無需重複預留）
+  //   reserveTokens  = LLM 輸出空間（系統提示已含在 provider prompt usage）
   //   keepRecentTokens = 從最新訊息往回累加到此 token 數為止（保留不壓縮的部分）
   //   threshold = contextWindow - reserveTokens
   //   壓縮後 context = systemPrompt + summary + keptRecent
   //                  必須 < threshold，否則下一輪立刻再觸發壓縮
   //
-  // 地端模型先以保守預設初始化，session 建立後讀取真實 systemPrompt 大小動態調整。
+  // 有明確 contextWindow 的模型以保守公式初始化；設定在 session 建立時一次決定。
   // 雲端模型（無 contextWindow）使用 library default（reserveTokens=16384, keepRecentTokens=20000）。
   const ctxWindowForSm = agentConfig.contextWindow;
   const smMaxTokens    = agentConfig.maxTokens ?? 8192;
   // reserveTokens：留足 LLM 輸出空間 + 多輪 tool-call 緩衝。
   //
-  // 問題一：pi 壓縮只在 session.prompt() 開頭觸發。
+  // 問題一：pi 壓縮在完整 agent run 結束後與下一次 prompt 開頭檢查，
+  //   不會介入同一 agent run 內部的 tool-call → tool-result → 下一 model turn。
   //   子代理人在獨立 child session 執行，不佔用 parent context，
   //   但 parent LLM 本身仍需兩輪：turn N（決定呼叫工具）→ turn N+1（處理結果回應）。
   //   這兩輪之間無壓縮機會，若 context 已接近 contextWindow 就會在 N+1 爆炸。
@@ -382,9 +439,7 @@ export async function createSession(sessionId: string, userId: string): Promise<
   // 解法：對 ≤ 32K 模型保留至少 contextWindow 的 30% 作為 buffer，
   //   使壓縮後的 context（estimated）足夠小，即使乘上中文修正係數也不超窗。
   const smReserveTokens = ctxWindowForSm
-    ? (ctxWindowForSm <= 32768
-        ? Math.max(Math.ceil(smMaxTokens * 1.85), Math.floor(ctxWindowForSm * 0.30))
-        : Math.ceil(smMaxTokens * 1.2))
+    ? calculateReservedContextTokens(ctxWindowForSm, smMaxTokens)
     : undefined;
   const sm = SettingsManager.inMemory(
     ctxWindowForSm && smReserveTokens
@@ -478,7 +533,8 @@ export async function createSession(sessionId: string, userId: string): Promise<
           session.abort().catch(() => {});
         }
       } else if (event.type === 'tool_execution_end') {
-        if (event.isError) {
+        const toolFailed = event.isError === true || event.result?.details?.isError === true;
+        if (toolFailed) {
           const rc  = event.result?.content;
           const txt = Array.isArray(rc)
             ? (rc.find((c: any) => c?.type === 'text')?.text ?? '')
@@ -486,11 +542,15 @@ export async function createSession(sessionId: string, userId: string): Promise<
           const key = `${event.toolName as string}:${txt.slice(0, 80)}`;
           if (key === run.consecutiveErrorKey) {
             run.consecutiveErrorCount++;
-            if (run.consecutiveErrorCount >= LOOP_POLICY.maxConsecutiveSameError && !run.abortReason) {
-              run.abortReason = 'REPEATED_ERROR';
-              agentLog('ERROR', sessionId,
-                `loop_guard:abort reason=${run.abortReason} tool=${event.toolName} consecutive=${run.consecutiveErrorCount}`);
-              session.abort().catch(() => {});
+            if (run.consecutiveErrorCount >= LOOP_POLICY.maxConsecutiveSameError &&
+                !run.abortReason && !run.loopRecoveryReason) {
+              run.loopRecoveryReason = 'REPEATED_ERROR';
+              run.loopRecoveryBlockedKeys = run.recentCallKeys.length > 0
+                ? [run.recentCallKeys.at(-1)!]
+                : [];
+              run.loopRecoveryViolations = 0;
+              agentLog('WARN', sessionId,
+                `loop_guard:intervene reason=${run.loopRecoveryReason} tool=${event.toolName} consecutive=${run.consecutiveErrorCount}`);
             }
           } else {
             run.consecutiveErrorKey = key;
@@ -505,7 +565,7 @@ export async function createSession(sessionId: string, userId: string): Promise<
   }
 
   // session resume 時，從磁碟載入的訊息反推 toolsAndSysOverhead，
-  // 並同步重算 keepRecentTokens，讓壓縮設定準確反映真實 overhead。
+  // 供監控與壓縮後 context 估算使用；不修改已建立 Session 的壓縮參數。
   // 詳見 recalcOverheadFromSession。
   if (isResume) {
     recalcOverheadFromSession(entry, session, sessionId, 'compaction:overhead:restored');

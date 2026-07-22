@@ -13,7 +13,7 @@
 | | `subagent` | `delegate_agent` |
 |---|---|---|
 | 通訊方式 | 容器內 spawn 子進程 | 跨容器 HTTP |
-| 適合 | 角色分工（規劃、偵察、審查）| 跨專業域|
+| 適合 | 角色分工（規劃、偵察、審查）| 跨專業域（委派 specialist-a、specialist-b）|
 | Session 可見度 | Orchestrator 不可見 | 可見 |
 
 ---

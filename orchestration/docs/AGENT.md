@@ -494,7 +494,7 @@ description: Analyse datasets using Python. Generates statistics, visualisations
   "endpoint": "http://localhost:1234",
   "provider": "vllm",
   "model": "nvidia/Gemma-4-26B-A4B-NVFP4",
-  "baseUrl": "http://192.168.71.24:1234/v1",
+  "baseUrl": "http://localhost:1234/v1",
   "apiKey": "none",
   "contextWindow": 32768,
   "maxTokens": 8192,
@@ -566,6 +566,26 @@ GET /api/agents/:id/prompts
 
 ---
 
+## Agent 執行政策與接續
+
+Runner 對每一則使用者 prompt 建立獨立的執行安全狀態；不設定整個任務的累積 GEN TOKENS 硬上限。Runner 不對 Pi 內建工具結果做第二次截斷，也不對平台／專案自訂工具施加通用截斷或另存完整輸出。
+
+| 項目 | 現行值 |
+|------|-------:|
+| 單次 provider 輸出 | execution/design 8,192；analysis 4,096 tokens |
+| 收斂提醒 | 12 turns |
+| 最大模型回合 | 24 turns |
+| 最大工具呼叫 | 100 次 |
+| 連續相同呼叫 | 3 次 |
+| 長度 2–4 的短循環 | 連續 3 組 |
+| 相同連續工具錯誤 | 3 次 |
+
+上表三種重複條件首次觸發時只會阻擋當下呼叫，要求 Agent 反思後改用其他工具或實質不同參數，同一 prompt 可繼續。若 Agent 連續 2 次忽略介入、再送出已被阻擋的呼叫，才升級為政策暫停。
+
+政策型停止以 `done.paused=true` 回傳，並附 `continuation`。Session 歷史、工具結果與工作區修改不會清除；使用者確認後以同一 Session 接續，並取得新的回合／工具安全額度。委派 Agent 政策暫停時會形成 `partial` 交接，下一輪可再次委派同一 Agent 沿用歷史。完整事件契約見 [ARCHITECTURE.md](./ARCHITECTURE.md#暫停與接續契約)。
+
+---
+
 ## Compaction — 對話壓縮
 
 pi SDK 在 context 超過閾值時自動壓縮舊訊息，以結構化摘要取代，保留近期內容繼續對話。
@@ -581,26 +601,25 @@ contextTokens > contextWindow - reserveTokens（預設 16384）
 | 事件 | 欄位 | 說明 |
 |------|------|------|
 | `compaction_start` | `reason`: `"threshold"` / `"overflow"` / `"manual"` | 壓縮開始 |
-| `compaction_end` | `summary`: 摘要文字, `tokensBefore`: 壓縮前 token 數 | 壓縮完成 |
+| `compaction_end` | `summary`, `tokensBefore`, `tokensAfter?`, `errorMessage?`, `aborted?`, `willRetry?` | 壓縮完成、失敗或取消 |
 
 ### 前端建議行為
 
 - `compaction_start`：TraceCard 顯示 `🗜 正在壓縮對話...`（spinner）
 - `compaction_end`：顯示 `已壓縮（節省 N tokens）`，可折疊顯示 summary；同時呼叫訊息刷新（壓縮後歷史已更新）
 
-### 設定（容器內 `~/.pi/agent/settings.json`）
+### Runner 中的設定來源
 
 ```json
-{
-  "compaction": {
-    "enabled": true,
-    "reserveTokens": 16384,
-    "keepRecentTokens": 20000
-  }
-}
+// agent.json 未設定 contextWindow：使用 Pi library default
+// agent.json 有設定 contextWindow：Runner 建立 Session 時套用
+reserveTokens = contextWindow <= 32768
+  ? max(ceil(maxTokens * 1.85), floor(contextWindow * 0.30))
+  : ceil(maxTokens * 1.20)
+keepRecentTokens = max(4096, floor(contextWindow * 0.10))
 ```
 
-> 地端模型 context 較小（如 32768），`reserveTokens` 可調低為 4096，`keepRecentTokens` 調低為 8192。
+設定在 Session 建立時一次決定；後續 overhead 反推只用於監控與 `tokensAfter` 估算，不會動態改寫 SettingsManager。修改 `agent.json` 後需建立新 Session 才會採用新壓縮參數。
 
 ---
 
@@ -615,7 +634,7 @@ contextTokens > contextWindow - reserveTokens（預設 16384）
 {
   "id": "my-agent",
   "name": "我的代理人",
-  "description": "代理人功能描述",
+  "description": "代理人功c能描述",
   "endpoint": "http://localhost:1234",
   "tools": ["read", "write", "edit", "bash", "grep", "find", "ls"],
   "provider": "github-copilot",
@@ -658,7 +677,7 @@ agent-my-agent:
     - pi-net
 ```
 
-> **Docker 模式 endpoint 自動改寫**：容器內偵測到 `/.dockerenv` 時，`localhost:xxx` 自動改寫為 `http://nanoclaw-agent-my-agent:9999`（Bridge 網路內部名稱）。
+> **Docker 模式 endpoint 自動改寫**：容器內偵測到 `/.dockerenv` 時，`localhost:8003` 自動改寫為 `http://nanoclaw-agent-my-agent:9999`（Bridge 網路內部名稱）。
 
 ---
 
@@ -668,12 +687,12 @@ agent-my-agent:
 `agent.json` 可同時包含 `remoteOrchestrator` 和 `endpoint`，兩個專案共用同一份檔案。
 
 ```json
-// agents/xxx/agent.json（兩個專案共用同一份上版控）
+// agents/remote-agent/agent.json（兩個專案共用同一份上版控）
 {
-  "id": "xxx",
-  "name": "xxx 代理人",
+  "id": "remote-agent",
+  "name": "遠端範例代理人",
   "remoteOrchestrator": "http://localhost:xxx",  // 遠端 Orchestrator URL
-  "remoteAgentId": "xxx",
+  "remoteAgentId": "remote-agent",
   "endpoint": "http://localhost:xxx",            // Agent Runner URL
   "tools": ["read", "write", "edit", "bash", "grep", "find", "ls"],
   "provider": "github-copilot",
@@ -698,14 +717,14 @@ Orchestrator 收到請求建立 SESSION
 
 | 專案 | PORT | remoteOrchestrator | 判斷結果 |
 |---|---|---|---|
-| Pi | 9000 | localhost:9001 | 9001 ≠ 9000 → 轉發到 XXX |
-| XXX | 9001 | localhost:9001 | 9001 = 9001 → isSelf 跨過，用 endpoint |
+| Pi | 9000 | localhost:9001 | 9001 ≠ 9000 → 轉發到 遠端站點 |
+| 遠端站點 | 9001 | localhost:9001 | 9001 = 9001 → isSelf 跨過，用 endpoint |
 
 **必要步驟：**
 
-1. 建立 `agents/xxx/agent.json`（含兩個欄位，共用一份上版控）
-2. 建立 `agents/xxx/AGENTS.md`（系統提示）
-3. 建立 `agents/xxx/Dockerfile`
+1. 建立 `agents/remote-agent/agent.json`（含兩個欄位，共用一份上版控）
+2. 建立 `agents/remote-agent/AGENTS.md`（系統提示）
+3. 建立 `agents/remote-agent/Dockerfile`
 4. `docker-compose.yml` 要已定義對應服務
 5. 遠端機器需獨立部署完整 Orchestrator + Agent Runner
 6. ⚠️ 兩端 `A2A_SHARED_SECRET` **必須相同**

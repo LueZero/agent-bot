@@ -7,28 +7,3 @@ dist/
 .env
 container/runner/node_modules/
 container/runner/dist/
-
-# 分隔線
-
-# Large media files
-groups/fcs/app/*.mp4
-groups/fcs/app/*.MP4
-groups/fcs/app/*.mov
-groups/fcs/app/*.MOV
-# FCS credentials & test data
-groups/fcs/.dji-credentials.json
-groups/fcs/app/.dji-credentials.json
-groups/fcs/測試/
-groups/fcs/connection.json
-# EMS worker runtime cache
-groups/ams/app/python_ems_worker/data/cache.json
-
-# common
-**/__pycache__/
-**/*.pyc
-**/*.pyo
-**/*.log
-.venv*/
-.venv_pg/
-.sisyphus/*
-.playwright-mcp/

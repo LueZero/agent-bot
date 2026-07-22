@@ -3,64 +3,47 @@
 本文件說明 Runner 對 pi-coding-agent 壓縮（Compaction）功能的整合策略、各模型適配方式，以及前台互動行為。
 
 官方文件：[earendil-works/pi compaction.md](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/compaction.md)  
-四層壓縮參考：[s08_context_compact](https://github.com/shareAI-lab/learn-claude-code/tree/main/s08_context_compact)
-
 ---
 
-## 四層漸進式壓縮管線（Runner 實作）
+## 分層 Context 保護管線（目前實作）
 
-設計原則：**便宜的先跑，貴的後跑**（0 API 呼叫優先，LLM 摘要最後）。
+設計原則：Pi 內建工具使用 SDK 原生輸出保護；自訂工具原樣回傳；對話累積再由 LLM 摘要壓縮。
 
 ```
 工具執行完成
      ↓
-[L3] tool_result_budget   → 截斷超大 tool result（0 API，sync，in-place）
+[Pi 工具層] read/bash 截斷 → 2,000 行或 50KB（0 API）
      ↓
-[L2] micro_compact        → 舊 tool result 替換佔位符（0 API，sync，in-place）
+[Pi compaction] 閾值檢查  → LLM 生成摘要（1 API，由 pi library 觸發）
      ↓
-[L4] 壓縮閾值檢查          → LLM 生成摘要（1 API，由 pi library 觸發）
+[Pi 錯誤事件] compaction_end(errorMessage) → 壓縮失敗可回報
      ↓
-[應急] model:final_error  → 即使壓縮也失敗（context 已超出壓縮摘要所需空間）
+[Watchdog] compaction watchdog → compaction_start 後逾時無結束才 abort
 ```
 
-### L3：tool_result_budget（`session-manager.ts`）
+### Watchdog：compaction（`prompt.routes.ts`）
 
-**觸發**：每次 `tool_execution_end` 事件（成功工具呼叫後）  
-**條件**：最近一筆 tool result 超過 `L3_MAX_CHARS`  
-**操作**：直接截斷訊息物件（in-place），原 context 立刻生效  
-
-```
-L3_MAX_CHARS = contextWindow × 3 × 0.25  （25% of context budget）
-XXX 範例：70,399 × 3 × 0.25 ≈ 52,800 chars
-雲端預設：16,000 chars
-```
-
-**背景**：讀取 351KB Config.json（≈ 88,000 tokens），單一 tool result
-超過整個 context window（70,399 tokens），壓縮無法救援（連摘要請求也 overflow）。
-L3 在工具執行後立即截斷，防止此類「單一大檔案殺死 session」的場景。
+**觸發**：收到 `compaction_start`  
+**解除**：收到 `compaction_end` 或 request 結束  
+**機制**：自動與手動壓縮都有獨立 watchdog，不取代主 prompt timeout。`RUNNER_COMPACTION_TIMEOUT_MS` 程式預設 300,000ms（5 分鐘），設為 `0` 可停用  
+**目的**：Pi 正常錯誤會 emit 含 `errorMessage` 的 `compaction_end`；watchdog 只處理 provider 掛起、事件未結束等真正無回應情境，不影響普通 follow-up 或工具執行。
 
 **log 範例**：
 ```
-[WARN] l3:budget tool=read total=351600 limit=52800 truncated
+[WARN] watchdog:compaction — no compaction_end after 300000ms, aborting compaction
 ```
 
-### L2：micro_compact（`session-manager.ts`）
+此 watchdog 是壓縮流程的最後安全網：如果摘要請求沒有正常結束，逾時後取消壓縮並解除 SSE 卡死。
 
-**觸發**：每次 `tool_execution_end` 事件（成功工具呼叫後）  
-**條件**：session 中存在超過 `L2_KEEP_RECENT = 3` 筆 tool result  
-**操作**：舊 tool result 內容替換為佔位符（in-place），不刪除訊息結構  
+### 工具輸出保護
 
-**作用**：防止多次讀取大量工具輸出導致 context 緩慢填滿。
+Pi 內建 `read` 會保留開頭並提示下一個 `offset`；`bash` 保留結尾，完整輸出另存暫存檔。Runner 不再對 Pi 內建工具進行第二次 tool-result 截斷，避免丟失 Pi 提供的接續資訊。
 
-**log 範例**：
-```
-[INFO] l2:micro_compact compacted=7 total=10 keepRecent=3
-```
+Runner 目前不對平台／專案自訂工具施加通用截斷，也不另存完整工具輸出；結果原樣進入 Pi 對話。這可避免在尚未有實測數據前，因通用頭尾截斷而遺失工具特有的重要資訊。Pi 內建 `read` / `bash` 仍使用 SDK 本身的輸出管理。詳細行為見 [ARCHITECTURE.md](./ARCHITECTURE.md#工具輸出處理)。
 
-### L4：LLM 摘要壓縮（pi library 內建）
+### LLM 摘要壓縮（pi library 內建）
 
-詳見下方「Library 壓縮機制（官方設計）」章節。  
-L3 + L2 有效降低 context 增長速度，讓 L4 的摘要請求有足夠空間執行。
+詳見下方「Library 壓縮機制（官方設計）」章節。Pi 內建工具的原生限制可降低單一 `read` / `bash` 結果風險；自訂工具目前不截斷，摘要壓縮負責處理已進入對話的累積歷史。
 
 ---
 
@@ -89,8 +72,8 @@ contextTokens > contextWindow - reserveTokens
 | **Threshold**（Case 2）| 達到 `reserveTokens` 緩衝邊界 | 壓縮後不自動 retry，等使用者下一輪觸發 |
 
 判斷點呼叫時機：
-1. **每輪 assistant 訊息結束後**（`_checkCompaction`）
-2. **下一次 `prompt()` 開始前**（library 本身主動檢查 lastAssistant）
+1. **每次 agent run 完成後**（`_handlePostAgentRun` → `_checkCompaction`）
+2. **下一次 `prompt()` 開始前**（library 主動檢查 lastAssistant，包含先前 aborted 回應）
 
 ### 壓縮後 LLM 實際接收的 context
 
@@ -120,13 +103,11 @@ Runner 的處理也一致——兩條路徑都呼叫同一個 `estimatePostCompa
 設計給 200k+ token 的雲端模型（OpenAI、Anthropic、GitHub Copilot 等）。  
 這些模型的 `agent.json` **不設定 `contextWindow`**，Runner 直接使用 library default。
 
-### 地端小視窗模型（`agent.json` 有設定 `contextWindow`）
+### 明確設定 Context Window 的模型
 
-`reserveTokens` 的官方語意：**LLM 輸出空間**，不含系統提示（sysPrompt 已含在 `usage.input`）。
+`reserveTokens` 的官方語意：**LLM 輸出空間**，不含系統提示（sysPrompt 已在 provider prompt usage 內）。
 
-Runner 在 `session-manager.ts` 分兩步設定：
-
-**Step 1 — `createAgentSession` 之前（保守初始值）**
+Runner 在 `createAgentSession` 前一次設定：
 
 ```typescript
 // ≤32K 模型：保留至少 contextWindow 30% + 1.85× maxTokens 取較大值
@@ -136,46 +117,25 @@ Runner 在 `session-manager.ts` 分兩步設定：
 const smReserveTokens = ctxWindow <= 32768
   ? Math.max(Math.ceil(smMaxTokens * 1.85), Math.floor(ctxWindow * 0.30))
   : Math.ceil(smMaxTokens * 1.2);
-SettingsManager.inMemory({ compaction: { reserveTokens: smReserveTokens, keepRecentTokens: 4096 } });
+const keepRecentTokens = Math.max(4096, Math.floor(contextWindow * 0.10));
+SettingsManager.inMemory({ compaction: { reserveTokens: smReserveTokens, keepRecentTokens } });
 ```
 
-**Step 2 — `createAgentSession` 之後，以實際 overhead 動態調整**
+`reserveTokens` 與 `keepRecentTokens` 在 Session 建立時固定，不會在每一輪動態修改 SettingsManager。Runner 會從 `usage.input + cacheRead + cacheWrite` 反推 system prompt + tool definitions overhead，用途只有監控與壓縮後 `tokensAfter` 估算。
 
-```typescript
-// overhead = sysPrompt + tool_definitions（從第一次真實 usage.input 反推）
-keepRecentTokens = max(2048, targetFill - overhead - summaryOverhead)
-// 透過 applyOverheadToEntry() 更新 SettingsManager in-memory 物件
-```
+壓縮 reserve 使用 session 級 `agent.json.maxTokens`，不使用 execution/design/analysis 的單次任務輸出上限；因為 SettingsManager 在 Session 建立時只設定一次。這會比當下 4K／8K 回應上限更保守，但不會導致溢出。
 
-**Step 2 何時執行**：
-- Session resume 時（`recalcOverheadFromSession`，log: `compaction:overhead:restored`）
-- 每次正常輪次 done 事件後（`recalcOverheadFromSession`，log: `compaction:overhead`）
-- 兩條路徑共用同一個函式，邏輯完全一致
-
-**設計目標**：壓縮後 context ≈ threshold × 60%，剩餘 40% headroom 確保數輪後才再次壓縮。
-
-以 `contextWindow=24576, maxTokens=4096, overhead≈8,270 tokens` 為例（overhead = sysPrompt + tool definitions）：
+目前各主要 Agent 設定為 `contextWindow=131072, maxTokens=18192`，因此：
 
 ```
-reserveTokens    = max(ceil(4096×1.85), floor(24576×0.30))
-                 = max(7578, 7372) = 7,578   ← ≤32K 公式
-threshold        = 24576 - 7578     = 16,998
-targetFill       = floor(16998×0.6) = 10,198
-keepRecentTokens = max(2048, 10198 - 8270 - 500) = max(2048, 1428) = 2,048  ← 觸碰下限
-
-壓縮後 context  = 8270 + 500 + 2048 = 10,818（≈ 64% threshold）
-headroom        = 16998 - 10818     = 6,180 tokens（可繼續 ~5-8 輪）
+reserveTokens    = ceil(18192 × 1.2) = 21,831
+threshold        = 131072 - 21831   = 109,241
+keepRecentTokens = floor(131072 × 0.10) = 13,107
 ```
 
-> **初始暫態**：session 初始化時 overhead 用 `sysPrompt.length/4`（≈2,141），
-> `keepRecentTokens` 暫為 7,557（偏高）。首次反推出真實 overhead 後立即修正，
-> log 標記 `compaction:keepRecent:updated`。
-
-啟動時 runner log 示例：
+overhead 監控 log 示例：
 ```
-compaction:tuned             ctxWindow=24576 sysPrompt=2141tok threshold=16998 keepRecent=7557
-compaction:overhead:restored ctxInput=12323 msgEst=4053 overhead=8270
-compaction:keepRecent:updated overhead=8270 keepRecent=2048 targetFill=10198
+compaction:overhead:restored promptTokens=12323 msgEst=4053 overhead=8270
 ```
 
 ### 模型類型對應表
@@ -183,7 +143,7 @@ compaction:keepRecent:updated overhead=8270 keepRecent=2048 targetFill=10198
 | 模型類型 | 代表 | `contextWindow` | 壓縮設定來源 |
 |---------|------|----------------|-------------|
 | 雲端大視窗 | OpenAI GPT-4o、Claude Opus、GitHub Copilot | 未設定 | Library default |
-| 地端小視窗 | Ollama、vLLM、任意 OpenAI-compat | 明確設定 | Runner 動態縮放 |
+| 明確視窗模型 | 目前各 Agent、Ollama、vLLM、OpenAI-compat | 明確設定 | Runner 建立 Session 時依公式縮放 |
 
 ---
 
@@ -202,7 +162,7 @@ compaction:keepRecent:updated overhead=8270 keepRecent=2048 targetFill=10198
 
 ### 為什麼前景大輸出危險
 
-pi 壓縮只在 `session.prompt()` **開頭**觸發（檢查上一輪結束後的 context fill）。  
+Pi 不會在同一次 agent run 的「工具結果注入」與「下一個模型 turn」之間插入壓縮；它在 agent run 結束後或下一次 `prompt()` 開始前檢查。  
 在同一次 `prompt()` 呼叫內：
 
 ```
@@ -212,8 +172,7 @@ turn N:   parent LLM 決定呼叫 subagent 工具
 turn N+1: parent LLM 處理大 tool_result → 若超過 contextWindow → 爆炸
 ```
 
-headroom 只有 6,180 tokens（估算值，中文內容因 tokenizer 低估實際更小）。  
-前景 subagent 的大輸出可能單次超過此上限。
+目前 131K 設定會在約 109,241 tokens 觸發 threshold，並保留 21,831 tokens 的回應／工具回合緩衝。壓縮後實際 headroom 取決於 system/tool overhead、摘要大小與保留的 13,107 recent tokens，不能沿用舊 24K 範例的固定 6,180 數字。前景 subagent 的大輸出仍可能在單一 agent run 內快速消耗緩衝。
 
 ### 緩解方式
 
@@ -233,13 +192,13 @@ subagent({ agent: "scout", task: "分析整個 /workspace", async: true })
 
 ## 截斷偵測（`truncated` 事件）
 
-地端模型 context 耗盡時，LLM 以 `finish_reason: "length"` 截斷輸出——這不是 API 錯誤，library 不拋例外。Runner 在 `done` 事件附加 `truncated: true` 旗標：
+模型以 `finish_reason: "length"` 結束時，可能是單次輸出達到 `max_tokens`，也可能是可用 Context 不足；僅靠此欄位不能區分。Runner 在 `done` 事件附加 `truncated: true` 旗標：
 
 ```
 lastAssistant.stopReason === "length"
   → done { ..., truncated: true }
-  → 前台顯示警告
-  → 下一輪 prompt() → library 在 _checkCompaction 偵測到 threshold 觸發壓縮後重試
+  → 前台顯示「輸出長度上限或 Context 不足」警告
+  → 下一輪 prompt() 時 library 重新檢查；只有實際超過 compaction threshold 才會壓縮
 ```
 
 ---
@@ -251,8 +210,8 @@ lastAssistant.stopReason === "length"
 ```
 → POST /sessions/:id/prompt/stream
   ← data: { type: "compaction_start", reason: "threshold" }
-  ← data: { type: "compaction_end", summary: "...", tokensBefore: 22000, tokensAfter: 9800 }
-  ← data: { type: "done", contextInputTokens: 9800, contextWindow: 24576 }
+  ← data: { type: "compaction_end", summary: "...", tokensBefore: 110000, tokensAfter: 25000, willRetry: false }
+  ← data: { type: "done", contextInputTokens: 25000, contextWindow: 131072 }
 ```
 
 > `contextInputTokens` 在本輪有自動壓縮時使用 `tokensAfter`（估算值），
@@ -263,8 +222,8 @@ lastAssistant.stopReason === "length"
 ```
 → POST /sessions/:id/compact/stream
   ← data: { type: "compaction_start" }
-  ← data: { type: "compaction_end", summary: "...", tokensBefore: 21000, tokensAfter: 9800 }
-  ← data: { type: "done", contextInputTokens: 9800, contextWindow: 24576 }
+  ← data: { type: "compaction_end", summary: "...", tokensBefore: 108000, tokensAfter: 24000, willRetry: false }
+  ← data: { type: "done", contextInputTokens: 24000, contextWindow: 131072 }
 ```
 
 兩種壓縮的 `tokensAfter` 計算完全相同，都呼叫 `estimatePostCompactionTokens(entry.session, entry)`。
@@ -282,7 +241,8 @@ lastAssistant.stopReason === "length"
 ### LLM 接收的 token 組成
 
 ```
-usage.input = sysPrompt_tokens + tool_definitions_tokens + messages_tokens
+promptTokens = usage.input + usage.cacheRead + usage.cacheWrite
+             = sysPrompt_tokens + tool_definitions_tokens + messages_tokens
 ```
 
 `tool_definitions_tokens` 不在 `session.messages`，也不在 `session.systemPrompt`，
@@ -294,13 +254,12 @@ usage.input = sysPrompt_tokens + tool_definitions_tokens + messages_tokens
 session-manager.ts
 ├── recalcOverheadFromSession(entry, session, sessionId, logPrefix?)
 │     找壓縮邊界後最後一筆有效 assistant，計算：
-│       overhead = usage.input - estimateTokens(msgsBeforeAsst)
+│       overhead = promptTokens - estimateTokens(msgsBeforeAsst)
 │     再呼叫 applyOverheadToEntry
 │
 ├── applyOverheadToEntry(entry, overhead, sm, agentConfig, sessionId)
 │     更新 entry.toolsAndSysOverhead
-│     重算 keepRecentTokens = targetFill - overhead - 500
-│     套用到 SettingsManager
+│     不修改 SettingsManager；供監控與 tokensAfter 估算
 │
 prompt.routes.ts
 └── estimatePostCompactionTokens(session, entry?)
@@ -323,17 +282,17 @@ prompt.routes.ts
 
 | 情境 | 判斷方式 | 取值來源 | 精確度 |
 |------|---------|----------|--------|
-| **未壓縮** | `msgs[0].role !== 'compactionSummary'` | `lastAsst.usage.input` | 精確 |
-| **已壓縮、尚無新回應** | 無 `timestamp > compactionTs` 的 assistant | `estimatePostCompactionTokens`（含 overhead 校準）| ~95% |
-| **已壓縮、已繼續對話** | 找到 `timestamp > compactionTs` 的 assistant | `postCompactionAsst.usage.input` | 精確 |
+| **未壓縮** | `msgs[0].role !== 'compactionSummary'` | Pi `calculateContextTokens(lastAsst.usage)` | Provider 回傳值 |
+| **已壓縮、尚無新回應** | 無 `timestamp > compactionTs` 的 assistant | `estimatePostCompactionTokens`（含 overhead 校準）| 估算；中文、圖片與工具 schema 可能使偏差變大 |
+| **已壓縮、已繼續對話** | 找到 `timestamp > compactionTs` 的 assistant | Pi `calculateContextTokens(postCompactionAsst.usage)` | Provider 回傳值 |
 
 ### done 事件 contextInputTokens
 
 | 本輪是否有壓縮 | `contextInputTokens` 來源 |
 |--------------|--------------------------|
-| 無壓縮 | `lastAsst.usage.input`（精確）|
+| 無壓縮 | Pi `calculateContextTokens(lastAsst.usage)`（與 SDK 壓縮門檻同口徑）|
 | 有壓縮（threshold）| `estimatePostCompactionTokens()`（估算，LLM 不重新呼叫）|
-| 有壓縮（overflow+retry）| `estimatePostCompactionTokens()`（估算，統一邏輯）|
+| 有壓縮（overflow+retry）| retry 後 Pi `calculateContextTokens(lastAsst.usage)` |
 
 ---
 
@@ -345,8 +304,8 @@ prompt.routes.ts
 | 手動壓縮成功 | 進度條立即更新；刷新訊息列表；TraceCard 3 秒後清除 |
 | 手動壓縮 `errorMessage` 含 "Already compacted" | 顯示提示：「對話已是壓縮後狀態，無需再次壓縮」|
 | 其他壓縮失敗 | 顯示錯誤：`壓縮失敗：<errorMessage>` |
-| 模型連線失敗（`compaction_end` 未到達）| SSE `error` 事件，顯示連線錯誤 |
-| `truncated: true` | 顯示警告：「⚠️ 回應被截斷（模型 context 已滿）。請重新傳送訊息。」|
+| Provider 掛起、`compaction_end` 未到達 | 壓縮 watchdog（預設 5 分鐘）取消壓縮並解除 SSE；正常 provider 錯誤由 `compaction_end.errorMessage` 回報 |
+| `truncated: true` | 顯示「輸出長度上限或 Context 不足」；只有實際超過 threshold 時才會自動壓縮 |
 
 ---
 

@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS scheduled_task (
   -- 任務擁有者的 userId string（對應 JWT payload.userId / sub，方便查詢）
   owner_user_key  TEXT NOT NULL,
 
-  -- 目標代理人（對應 agents/ 目錄名稱，例如 'main', 'ams'）
+  -- 目標代理人（對應 agents/ 目錄名稱，例如 'main'）
   agent_id        TEXT NOT NULL,
   -- agent group_folder（對應 member_group_agent_perm.group_folder，用來做存取控制）
   agent_folder    TEXT NOT NULL,

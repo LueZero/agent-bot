@@ -11,9 +11,9 @@
 import express from 'express';
 import { cleanupSessionResources } from '@earendil-works/pi-ai';
 import type { AgentSessionEvent } from '@earendil-works/pi-coding-agent';
-import { estimateTokens } from '@earendil-works/pi-coding-agent';
+import { calculateContextTokens, estimateTokens } from '@earendil-works/pi-coding-agent';
 
-import { AGENT_ID, RUNNER_PROMPT_TIMEOUT_MS } from '../config.js';
+import { AGENT_ID, RUNNER_COMPACTION_TIMEOUT_MS, RUNNER_PROMPT_TIMEOUT_MS } from '../config.js';
 import { agentLog } from '../logger.js';
 import type { AgentConfig } from '../agent-config.js';
 import {
@@ -28,6 +28,10 @@ import { promptProcessingLock, promptAborters } from '../services/prompt-lock.se
 import { handleEvent } from '../controllers/prompt.controller.js';
 import { sumUsage, appendAttachmentHint } from '../utils/content.js';
 import { beginDelegationTurn } from '../tools/delegate.js';
+import {
+  calculateReservedContextTokens,
+  LOOP_POLICY,
+} from '../runtime-policy.js';
 
 // ── Router factory ────────────────────────────────────────────────────────────
 
@@ -35,12 +39,12 @@ import { beginDelegationTurn } from '../tools/delegate.js';
  * 估算壓縮後的 context token 數。
  *
  * 壓縮後 session.messages 是重建後的精簡版（摘要 + 保留的近期訊息）。
- * 歷史 assistant 的 usage.input 記錄的是「生成當下」的 context fill，
+ * 歷史 assistant 的 usage 記錄的是「生成當下」的 context fill，
  * 不代表壓縮後縮小的 context，因此不能直接用。
  * 改用 library 的 estimateTokens（對各 role 做 chars/4 估算），
  * 和 library 自身在找不到 usage 時的 fallback 一致。
  *
- * overhead 優先用 entry.toolsAndSysOverhead（從實際 usage.input 反推的 tool + sysPrompt 總量），
+ * overhead 優先用 entry.toolsAndSysOverhead（從實際 provider prompt usage 反推），
  * 首次（尚無 overhead 紀錄）才 fallback 到 sysPrompt.length / 4。
  * tool definitions 本身不在 session.messages 中，但每次 LLM call 都會送入，
  * 不計入會讓估算比實際低 5000+ tokens。
@@ -50,7 +54,7 @@ function estimatePostCompactionTokens(session: any, entry?: SessionEntry): numbe
     const msgs: any[] = session.messages ?? [];
     if (msgs.length === 0) return undefined;
     const msgTokens = msgs.reduce((acc: number, m: any) => acc + estimateTokens(m), 0);
-    // 優先用已儲存的 toolsAndSysOverhead（從實際 usage.input 反推，較準確）
+    // 優先用已儲存的 toolsAndSysOverhead（從實際 prompt usage 反推）
     // fallback: sysPrompt.length / 4（首次估算，偏低但比沒有好）
     const sysPrompt: string = (session as any).systemPrompt ?? '';
     const overhead = entry?.toolsAndSysOverhead ?? Math.ceil(sysPrompt.length / 4);
@@ -92,19 +96,53 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
     // 追蹤本輪是否發生過壓縮，壓縮後的估算 context 大小
     // 用於 done 事件的 contextInputTokens（threshold 壓縮後 lastAsst.usage 是壓縮前的舊值）
     const compactionTokensAfterRef = { v: undefined as number | undefined };
+    let finished = false;
+    let timeout: NodeJS.Timeout | undefined;
+    let compactionWatchdog: NodeJS.Timeout | undefined;
+    const abortPrompt = async (reason = 'manual') => {
+      if (finished) return;
+      agentLog('WARN', sessionId, `prompt:abort reason=${reason}`);
+      // AgentSession.abort() only stops the agent loop. Compaction owns a
+      // separate AbortController and must be cancelled explicitly.
+      try { (entry.session as any).abortCompaction?.(); } catch { /* best effort */ }
+      try { await entry.session.abort(); } catch (err: any) {
+        agentLog('ERROR', sessionId, `prompt:abort:error ${err.message}`);
+      }
+    };
 
     send({ type: 'session_start', sessionId, agentId: AGENT_ID, model: `${ctx.agentConfig.provider}/${ctx.agentConfig.model}` });
 
     const unsubscribe = entry.session.subscribe((event: AgentSessionEvent) => {
+      if (event.type === 'compaction_start') {
+        if (compactionWatchdog) clearTimeout(compactionWatchdog);
+        if (RUNNER_COMPACTION_TIMEOUT_MS > 0) {
+          compactionWatchdog = setTimeout(() => {
+            if (!finished) {
+              agentLog('WARN', sessionId,
+                `watchdog:compaction — no compaction_end after ${RUNNER_COMPACTION_TIMEOUT_MS}ms, aborting compaction`);
+              abortPrompt('compaction_watchdog').catch(() => {});
+            }
+          }, RUNNER_COMPACTION_TIMEOUT_MS);
+        }
+      }
+
       // compaction_end：controller 只 log，route 這裡計算 tokensAfter 並 send 完整事件
       if (event.type === 'compaction_end') {
+        if (compactionWatchdog) {
+          clearTimeout(compactionWatchdog);
+          compactionWatchdog = undefined;
+        }
         const result   = (event as any).result;
         const errorMsg = (event as any).errorMessage as string | undefined;
         const aborted  = (event as any).aborted as boolean | undefined;
+        const willRetry = (event as any).willRetry === true;
         let tokensAfter: number | undefined;
         if (!errorMsg && !aborted) {
           tokensAfter = estimatePostCompactionTokens(entry.session, entry);
-          compactionTokensAfterRef.v = tokensAfter;
+          // Overflow compaction retries immediately, so its final assistant usage
+          // is more accurate than this interim estimate. Threshold/manual compaction
+          // has no post-compaction model usage yet and must retain the estimate.
+          if (!willRetry) compactionTokensAfterRef.v = tokensAfter;
         }
         send({
           type: 'compaction_end',
@@ -113,48 +151,17 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
           tokensAfter,
           errorMessage: errorMsg,
           aborted: aborted ?? false,
+          willRetry,
           sessionId,
           agentId: AGENT_ID,
         });
         return;
       }
 
-      // ── Watchdog：防止 compaction 掛住導致 session.prompt() 永遠不 resolve ──────
-      //
-      // 問題：agent:end willRetry=false 之後，pi library 可能觸發 threshold compaction。
-      // 若 compaction 的 LLM 呼叫本身也 overflow（context 已超出摘要請求所需空間），
-      // pi library 會記錄 model:final_error 但 **不 emit compaction_end**，
-      // 導致 session.prompt() 永遠不 resolve/reject。
-      // 結果：runner SSE stream 永久 open，前台 sending=true 卡死，無法下一輪對話。
-      //
-      // 修正：偵測到 agent:end willRetry=false 後，用短時 watchdog 替換主逾時。
-      // 若 session.prompt() 在 POST_AGENT_END_WATCHDOG_MS 內未 resolve（正常壓縮完成），
-      // 強制 abort session → catch 區塊送出 error 事件 → SSE 關閉 → 前台解除卡死。
-      if (event.type === 'agent_end' && !(event as any).willRetry) {
-        const POST_AGENT_END_WATCHDOG_MS = 90_000; // 90s：正常壓縮 < 30s，此為安全上限
-        if (timeout) clearTimeout(timeout);
-        timeout = setTimeout(() => {
-          if (!finished) {
-            agentLog('WARN', sessionId,
-              `watchdog:post_agent_end — session.prompt() still blocking ${POST_AGENT_END_WATCHDOG_MS}ms after agent:end (compaction may have hung), aborting to unblock SSE stream`);
-            abortPrompt('post_agent_end_watchdog').catch(() => {});
-          }
-        }, POST_AGENT_END_WATCHDOG_MS);
-      }
-
       handleEvent(event, sessionId, turnIdx, toolNames, usageRef, errorRef, send);
     });
 
     setSessionAttachments(sessionId, attachments);
-    let finished = false;
-    let timeout: NodeJS.Timeout | undefined;
-    const abortPrompt = async (reason = 'manual') => {
-      if (finished) return;
-      agentLog('WARN', sessionId, `prompt:abort reason=${reason}`);
-      try { await entry.session.abort(); } catch (err: any) {
-        agentLog('ERROR', sessionId, `prompt:abort:error ${err.message}`);
-      }
-    };
     promptAborters.set(sessionId, abortPrompt);
     if (RUNNER_PROMPT_TIMEOUT_MS > 0) {
       timeout = setTimeout(() => {
@@ -166,7 +173,25 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
     });
     try {
       await entry.session.prompt(appendAttachmentHint(message, attachments));
-      if (errorRef.v) {
+      if (errorRef.v && entry.promptRun?.abortReason) {
+        const run = entry.promptRun;
+        send({
+          type: 'done', sessionId, agentId: AGENT_ID, usage: usageRef.v, paused: true,
+          taskBudget: {
+            mode: run.taskMode,
+            turns: run.turnCount,
+            maxTurns: LOOP_POLICY.maxTurnsPerPrompt,
+            toolCalls: run.toolCallCount,
+            maxToolCalls: LOOP_POLICY.maxToolCallsPerPrompt,
+            stopReason: run.abortReason,
+          },
+          continuation: {
+            canContinue: true,
+            reason: run.abortReason,
+            instruction: 'Send a new message confirming continuation. The same session history and delegated handoff remain available.',
+          },
+        });
+      } else if (errorRef.v) {
         const errMsg = errorRef.v.errorMessage ?? (errorRef.v.stopReason === 'aborted' ? 'Request was aborted' : 'Unknown model error');
         agentLog(errorRef.v.stopReason === 'aborted' ? 'WARN' : 'ERROR', sessionId, `model:final_error ${errMsg}`);
         send({ type: 'error', code: errorRef.v.stopReason === 'aborted' ? 'ABORTED' : 'MODEL_ERROR', message: errMsg, sessionId, agentId: AGENT_ID });
@@ -181,24 +206,51 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
           undefined;
         // contextInputTokens 優先順序：
         //   1. compactionTokensAfterRef（本輪發生過壓縮，用估算的壓縮後 context 大小）
-        //   2. lastAsst.usage.input（正常輪次，反映這輪實際送進 LLM 的 context fill）
-        // 不能無條件用 lastAsst.usage.input：threshold 壓縮後 lastAsst 還是保留的舊訊息，
+        //   2. Pi calculateContextTokens(lastAsst.usage)（與 SDK 壓縮門檻同口徑）
+        // 不能無條件用 lastAsst usage：threshold 壓縮後 lastAsst 還是保留的舊訊息，
         // 其 usage 是壓縮前的大值，會讓進度條顯示壓縮前的高占比。
         const contextInputTokens: number | undefined =
-          compactionTokensAfterRef.v ?? _lastAsst?.usage?.input ?? undefined;
+          compactionTokensAfterRef.v ??
+          (_lastAsst?.usage ? calculateContextTokens(_lastAsst.usage) : undefined);
 
-        // 更新 toolsAndSysOverhead 並同步重算 keepRecentTokens。
+        // 更新 toolsAndSysOverhead，供監控與壓縮後 context 估算使用。
         // 僅在「正常輪次」（無壓縮）時更新，壓縮輪次的 lastAsst 是壓縮前舊值。
         if (!compactionTokensAfterRef.v) {
           recalcOverheadFromSession(entry, _sess, sessionId);
         }
 
         const wasTruncated = _lastAsst?.stopReason === 'length';
+        const run = entry.promptRun;
+        const reservedTokens = contextWindow
+          ? calculateReservedContextTokens(contextWindow, ctx.agentConfig.maxTokens ?? 8192)
+          : undefined;
+        const budgetInfo = run ? {
+          taskBudget: {
+            mode: run.taskMode,
+            turns: run.turnCount,
+            maxTurns: LOOP_POLICY.maxTurnsPerPrompt,
+            toolCalls: run.toolCallCount,
+            maxToolCalls: LOOP_POLICY.maxToolCallsPerPrompt,
+            stopReason: run.abortReason,
+          },
+          contextBudget: contextWindow ? {
+            contextWindow,
+            usedTokens: contextInputTokens ?? 0,
+            reservedTokens: reservedTokens ?? 0,
+            usableTokens: Math.max(0, contextWindow - (reservedTokens ?? 0)),
+          } : undefined,
+          paused: Boolean(run.abortReason),
+          continuation: run.abortReason ? {
+            canContinue: true,
+            reason: run.abortReason,
+            instruction: 'Send a new message confirming continuation. The same session history and delegated handoff remain available.',
+          } : undefined,
+        } : {};
         if (wasTruncated) {
-          agentLog('WARN', sessionId, `response:truncated contextFill=${contextInputTokens ?? '?'}/${contextWindow ?? '?'} — context was full, auto-compaction will run on next prompt`);
-          send({ type: 'done', sessionId, agentId: AGENT_ID, usage: usageRef.v, contextInputTokens, contextWindow, truncated: true });
+          agentLog('WARN', sessionId, `response:truncated contextFill=${contextInputTokens ?? '?'}/${contextWindow ?? '?'} — output limit or context headroom may have been reached`);
+          send({ type: 'done', sessionId, agentId: AGENT_ID, usage: usageRef.v, contextInputTokens, contextWindow, truncated: true, ...budgetInfo });
         } else {
-          send({ type: 'done', sessionId, agentId: AGENT_ID, usage: usageRef.v, contextInputTokens, contextWindow });
+          send({ type: 'done', sessionId, agentId: AGENT_ID, usage: usageRef.v, contextInputTokens, contextWindow, ...budgetInfo });
         }
       }
     } catch (err: any) {
@@ -209,6 +261,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
     } finally {
       finished = true;
       if (timeout) clearTimeout(timeout);
+      if (compactionWatchdog) clearTimeout(compactionWatchdog);
       promptAborters.delete(sessionId);
       promptProcessingLock.delete(sessionId);
       endPromptRun(entry);
@@ -302,6 +355,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
     // compact() 失敗時會先 emit compaction_end（含 errorMessage）再 throw。
     // 用此旗標避免：訂閱者已送出 done、catch 又重複送 error 造成「傳送失敗」。
     let compactionEndReceived = false;
+    let compactionWatchdog: NodeJS.Timeout | undefined;
 
     const unsubscribe = entry.session.subscribe((event: AgentSessionEvent) => {
       if (event.type === 'compaction_start') {
@@ -310,10 +364,15 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
         send({ type: 'compaction_start', reason, sessionId, agentId: AGENT_ID });
       }
       if (event.type === 'compaction_end') {
+        if (compactionWatchdog) {
+          clearTimeout(compactionWatchdog);
+          compactionWatchdog = undefined;
+        }
         compactionEndReceived = true;
         const result      = (event as any).result;
         const errorMsg    = (event as any).errorMessage as string | undefined;
         const aborted     = (event as any).aborted as boolean | undefined;
+        const willRetry   = (event as any).willRetry === true;
 
         // 壓縮後計算新的 context fill：以重建後 messages 的內容長度估算
         // 不使用 lastAssistant.usage（是壓縮前歷史訊息的舊值，不反映壓縮後縮小的 context）
@@ -331,6 +390,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
           tokensAfter,              // 壓縮後 context 大小，前台直接更新進度條
           errorMessage: errorMsg,
           aborted: aborted ?? false,
+          willRetry,
           sessionId,
           agentId: AGENT_ID,
         });
@@ -343,6 +403,13 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
     });
 
     try {
+      if (RUNNER_COMPACTION_TIMEOUT_MS > 0) {
+        compactionWatchdog = setTimeout(() => {
+          agentLog('WARN', sessionId,
+            `watchdog:manual_compaction — no compaction_end after ${RUNNER_COMPACTION_TIMEOUT_MS}ms, aborting compaction`);
+          try { (entry.session as any).abortCompaction?.(); } catch { /* best effort */ }
+        }, RUNNER_COMPACTION_TIMEOUT_MS);
+      }
       await (entry.session as any).compact(customInstructions ?? undefined);
     } catch (err: any) {
       if (!compactionEndReceived) {
@@ -354,6 +421,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
         agentLog('WARN', sessionId, `compact:error (already reported via compaction_end) ${err.message}`);
       }
     } finally {
+      if (compactionWatchdog) clearTimeout(compactionWatchdog);
       unsubscribe();
       res.end();
     }
@@ -375,14 +443,14 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
         0;
 
       // context fill 取值策略：
-      //   A. 未壓縮 → 最後一筆 assistant.usage.input（API 回傳的精確值）
+      //   A. 未壓縮 → Pi calculateContextTokens(lastAssistant.usage)
       //   B. 已壓縮 + 壓縮後有新 assistant 回應
-      //      → 壓縮後新產生的 assistant.usage.input（post-compaction 真實值）
+      //      → Pi calculateContextTokens(post-compaction assistant.usage)
       //      → 判斷：assistant.timestamp > compactionSummary.timestamp
       //   C. 已壓縮 + 尚未有新回應（剛壓縮完）
       //      → estimatePostCompactionTokens（sysPrompt + messages 估算）
       //
-      // B 的情境就是「重整後、已繼續對話」，這時 usage.input 已是正確的 post-compaction 值，
+      // B 的情境就是「重整後、已繼續對話」，這時 provider usage 已是 post-compaction 值，
       // 不應再用估算（否則會顯示比真實值低很多）。
       const msgs: any[] = session.messages ?? [];
       const isCompacted = msgs[0]?.role === 'compactionSummary';
@@ -393,16 +461,16 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
         const postCompactionAsst = msgs
           .filter((m: any) => m.role === 'assistant' && (m.timestamp ?? 0) > compactionTs)
           .at(-1);
-        if (postCompactionAsst?.usage?.input) {
+        if (postCompactionAsst?.usage) {
           // 已有壓縮後的真實 usage → 直接用
-          inputTokens = postCompactionAsst.usage.input;
+          inputTokens = calculateContextTokens(postCompactionAsst.usage);
         } else {
           // 剛壓縮完，尚無新 assistant → 用估算（含 tool + system prompt overhead）
           inputTokens = estimatePostCompactionTokens(session, entry) ?? null;
         }
       } else {
         const lastAsst = msgs.filter((m: any) => m.role === 'assistant').at(-1);
-        inputTokens = lastAsst?.usage?.input ?? null;
+        inputTokens = lastAsst?.usage ? calculateContextTokens(lastAsst.usage) : null;
       }
 
       const contextUsage = contextWindow > 0

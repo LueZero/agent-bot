@@ -201,13 +201,31 @@ export type AgentStreamEvent =
   | { type: 'tool_start'; toolName: string; sessionId: string }
   | { type: 'tool_end'; toolName: string; isError: boolean; sessionId: string }
   | { type: 'compaction_start'; reason: 'threshold' | 'overflow' | 'manual'; sessionId: string }
-  | { type: 'compaction_end'; summary: string; tokensBefore: number; sessionId: string }
+  | {
+      type: 'compaction_end'; summary: string; tokensBefore: number; tokensAfter?: number;
+      errorMessage?: string; aborted?: boolean; willRetry?: boolean; sessionId: string;
+    }
   /**
-   * 每輪 AI 回應完成後注入（由 orchestrator 根據 inputTokens / agent contextWindow 計算）。
+   * 每輪 AI 回應完成後注入；tokens 來自 Runner 的 contextInputTokens，不是累積 usage。
    * 前端可用此事件顯示 context 用量進度條，在溢出前提醒使用者。
    */
   | { type: 'context_usage'; tokens: number; contextWindow: number; percent: number; sessionId: string }
-  | { type: 'done'; sessionId: string; usage: TokenUsage }
+  | {
+      type: 'done'; sessionId: string; usage: TokenUsage;
+      contextInputTokens?: number;
+      contextWindow?: number;
+      contextBudget?: {
+        contextWindow: number; usedTokens: number; reservedTokens: number; usableTokens: number;
+      };
+      taskBudget?: {
+        mode: 'execution' | 'analysis' | 'design';
+        turns: number; maxTurns: number;
+        toolCalls: number; maxToolCalls: number;
+        stopReason?: string;
+      };
+      paused?: boolean;
+      continuation?: { canContinue: boolean; reason: string; instruction: string };
+    }
   | { type: 'error'; message: string; sessionId: string };
 
 // ── File Service ───────────────────────────────────────────────────────────

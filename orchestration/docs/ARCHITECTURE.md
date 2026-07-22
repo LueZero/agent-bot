@@ -19,14 +19,14 @@
 ## 整體架構
 
 ```
-pi/web  (${VITE_PORT:-5174})
+pi/web  (${WEB_PORT:-15174} Vite dev / Docker: 80)
         │
-        ├─ /api/*                  → pi/api  (${API_PORT:-8000})    [會員/JWT]
+        ├─ /api/*                  → pi/api  (${API_PORT:-18000})    [會員/JWT]
         └─ /api/orchestration/*    → Orchestrator                   [代理人/會話]
-               Vite proxy: strip /api/orchestration prefix
+               Vite proxy / nginx proxy: strip /api/orchestration prefix
                         │
                         ▼
-         Orchestrator  (本機: ${PORT:-9000} / Docker container: 9999)
+         Orchestrator  (本機: ${PORT:-9000} / Docker host: ${PORT:-19000} / container: 9999)
           ├── AgentRegistry     ← 掃描 agents/ 目錄，載入 agent.json
           ├── SessionStore      ← data/sessions/sessions.json（metadata only）
           ├── FileService       ← data/workspace/uploads/<userId>/
@@ -35,9 +35,8 @@ pi/web  (${VITE_PORT:-5174})
                         │  HTTP proxy（依 SessionRecord.agentEndpoint）
                         ▼
                    agent-main
-           endpoint: ${AGENT_MAIN_ENDPOINT}
-           （預設 http://localhost:8001）
-           （容器內 port: 9999）
+           endpoint: agents/main/agent.json
+           （本機 dev port: 9999 / Docker host: 10001 / container: 9999）
               └─ pi SDK AgentSession（多 session 共存）
 ```
 
@@ -48,16 +47,19 @@ pi/web  (${VITE_PORT:-5174})
 
 ## PORT 對照
 
-| 服務 | 本機開發 | Docker host port | 容器內 port |
-|------|---------|-----------------|------------|
-| web | `${VITE_PORT:-5174}` | — | — |
-| api | `${API_PORT:-8000}` | — | — |
-| orchestrator | `${PORT:-9000}` | `${PORT:-8000}` | `9999` |
-| agent-main | `agent.json → endpoint`（預設 `8001`）| `8001` | `9999` |
+| 服務 | 本機開發 port | Docker host port | 容器內 port |
+|------|-------------|-----------------|------------|
+| web | `${WEB_PORT:-15174}`（Vite dev server）| `${WEB_PORT:-15174}:80`（nginx）| `80` |
+| api | `${API_PORT:-18000}` | `${API_PORT:-18000}` | 同左 |
+| orchestrator | `${PORT:-9000}` | `${PORT:-19000}` | `9999` |
+| agent-main | `agent.json → endpoint` | `10001` | `9999` |
+| agent-example-a | `agent.json → endpoint` | `10002` | `9999` |
+| agent-example-b | `agent.json → endpoint` | `10003` | `9999` |
+| agent-remote | `agent.json → endpoint` | 依遠端部署決定 | `9999` |
 
 > **本機開發**：Orchestrator 讀取 `PORT` env，預設 `9000`。  
-> **Docker 部署**：orchestrator host port 由 `${PORT:-8000}` 決定，容器內固定 `9999`。  
-> **Agent endpoint**：從 `agents/<id>/agent.json` 的 `endpoint` 欄位讀取，本機開發可自訂，Docker 模式下自動改寫。
+> **Docker 部署**：orchestrator host port 由 `${PORT:-19000}` 決定，容器內固定 `9999`。  
+> **Agent endpoint**：從 `agents/<id>/agent.json` 的 `endpoint` 欄位讀取，本機開發可自訂，Docker 模式下自動改寫為 `http://nanoclaw-agent-{id}:9999`。
 
 ---
 
@@ -68,7 +70,7 @@ pi/web  (${VITE_PORT:-5174})
 | 模式 | 入口 | Session / userId 控制 | 適用情境 |
 |------|------|----------------------|----------|
 | 前端受控呼叫 | `pi/web → Orchestrator /api/* → Agent Runner` | Orchestrator 驗證 JWT，使用 `SessionStore.userId` 控制 session、檔案與 workspace | 一般多使用者 UI |
-| 本機直接呼叫代理人 | `client → Agent Runner :8001~8011` | 呼叫方需自行帶入/管理 `sessionId` 與 `userId`；不經 Orchestrator 的會員 JWT 檢查 | 本機工具、維運腳本、開發測試 |
+| 本機直接呼叫代理人 | `client → Agent Runner :10001~10008` | 呼叫方需自行帶入/管理 `sessionId` 與 `userId`；不經 Orchestrator 的會員 JWT 檢查 | 本機工具、維運腳本、開發測試 |
 | 代理人委派 / 跨主機 | `Agent Runner → Orchestrator /a2a/* → local/remote Agent` | 使用 `A2A_SHARED_SECRET` 識別節點，並透過 `X-Forwarded-User` 傳遞原始 userId | agent-to-agent delegation |
 | 子代理人（Subagent）| `Agent Runner 內部 → spawn child pi CLI`（同容器）| 子進程綁定父 session 的一次 tool call；父 session userId/workspace 隔離不受影響；子 session 不受 Orchestrator 管理 | 任務內角色分工（規劃師、偵察員）|
 
@@ -109,8 +111,8 @@ Orchestrator 管理的 session 仍以 `SessionStore` 為準；前端、檔案、
 ### A2A 委派超時階層
 
 ```
-RUNNER_PROMPT_TIMEOUT_MS（30 min，每次 AI turn 總預算）
-  └─ DELEGATE_TIMEOUT_MS（29 min，delegate tool 單次委派上限）
+RUNNER_PROMPT_TIMEOUT_MS（Docker 預設 30 min，每次 prompt 總預算）
+  └─ DELEGATE_TIMEOUT_MS（Docker 預設 29 min，delegate tool 單次委派上限）
        └─ A2A streamTimeoutMs（= req.timeoutMs，fallback 270s）
             └─ individual fetch timeout（120s，每次 HTTP 呼叫）
 ```
@@ -161,7 +163,7 @@ A2A 目前是節點級信任：只要 `X-A2A-Secret` 正確，Orchestrator 會�
 | 會話管理 | ✅ | ✅ | 建立/刪除/列表；JSONL auto-restore；跨主機別除通知所有 participants |
 | 即時串流回應 | ✅ | ✅ | SSE pipe；TraceCard 顯示思考/工具/委派過程 |
 | 提示模板 | ✅ | ⏳ | Runner `/agent/prompts`；Orchestrator proxy；前端 `/` autocomplete 待實作 |
-| 壓縮 | ✅ | ✅ | **四層漸進式壓縮**：L3 tool_result_budget（截斷超大 tool result，防單一大檔案爆 context）→ L2 micro_compact（舊 tool result 替換佔位符，保留最近 3 筆）→ L4 LLM 摘要（pi library 內建）。Runner SSE `compaction_start/end`；自動壓縮設定依 `contextWindow` 縮放；截斷偵測 `truncated`；前台 TraceCard + 截斷警告 banner；詳見 [COMPACTION.md](./COMPACTION.md) |
+| 壓縮 | ✅ | ✅ | **Context 保護**：Pi 內建工具使用 SDK 原生輸出限制／分頁；Runner 不通用截斷平台與專案自訂工具；對話歷史最後由 Pi library LLM 摘要壓縮。SSE 提供 `compaction_start/end`；壓縮設定與回應保留區依 `contextWindow` / `maxTokens` 縮放；詳見 [COMPACTION.md](./COMPACTION.md) |
 | 檔案上傳與下載 | ✅ | ✅ | session-bound 上傳（`/api/sessions/:id/files`）；跨主機先上傳遠端 FileService，再傳遠端有效 `/shared/...` 路徑；workspace 依 `?agentId=` 路由；`OperationalResourceLoader` 注入 Skill、共享檔案與 Workspace 工具規範，`SecureResourceLoader` 僅注入安全邊界 |
 
 ---
@@ -225,13 +227,29 @@ Runner 透過 `container/runner/src/runtime-policy.ts` 與 `session-manager.ts` 
 
 | 限制 | 預設值 | 行為 |
 |------|-------:|------|
-| Soft turn 提醒 | 8 | 要求停止擴張搜尋並以現有證據收斂 |
-| 最大模型 turn | 12 | 到達上限後中止本次 prompt，下一個 turn 開始時再次檢查 |
-| 最大工具呼叫 | 18 | 阻擋超額工具呼叫 |
-| 相同工具與參數 | 3 次 | 阻擋重複呼叫並要求改用現有結果或其他方法 |
-| 相同連續錯誤 | 3 次 | 中止本次 prompt，避免本地模型持續重試 |
+| Soft turn 提醒 | 12 | 要求停止擴張搜尋並以現有證據收斂 |
+| 最大模型 turn | 24 | 到達上限後中止本次 prompt；下一則使用者訊息建立新預算 |
+| 最大工具呼叫 | 100 | 最終安全硬上限；正常循環應先由模式偵測攔截 |
+| 連續相同工具與參數 | 3 次 | 阻擋當下重複呼叫，要求 Agent 反思並改用其他工具或參數；不立即停止 prompt |
+| 短工具循環 | 長度 2–4 的模式連續 3 次 | 阻擋觸發循環的當下呼叫，允許 Agent 換方式繼續 |
+| 相同連續錯誤 | 3 次 | 進入可恢復狀態；下一次需改用其他工具或實質不同參數 |
+| 忽略恢復指示 | 2 次 | 連續再送出被阻擋的相同呼叫才暫停本次 prompt |
 
-工具輸出依工具類型限制字元數；超限時保留開頭與結尾，並標記截斷資訊。Runner 不直接改寫 Pi SDK 的 session message array。
+重複偵測先進入「可恢復介入」：只阻擋當下問題呼叫，Agent 改用其他工具或實質不同參數後立即解除，同一 prompt 繼續執行。只有忽略指示持續送出同一呼叫，或碰到 turn／tool 硬上限，才設定 `abortReason` 並暫停。Web UI 會提供「確認繼續」；下一則 prompt 建立全新狀態，不會永久鎖住 session。
+
+#### 工具輸出處理
+
+Pi 內建工具輸出由 SDK 原生工具層保護，避免單次讀檔或命令輸出填滿 context：
+
+| 層級 | `read` | `bash` | 行為 |
+|------|--------|--------|------|
+| Pi 內建工具 | 最多 2,000 行或 50KB，保留開頭 | 最多 2,000 行或 50KB，保留結尾；完整輸出另存暫存檔 | 回傳可接續資訊；`read` 可用 `offset` / `limit` 分頁 |
+
+Runner 不對 Pi 已處理的內建工具結果做第二次截斷。`read` 使用 `offset` / `limit` 接續；`bash` 可依結果中的完整輸出暫存路徑再讀取。
+
+Runner 也不再對平台工具（例如 `delegate_agent`、`read_shared_file`）或 `agents/<id>/tools/*` 載入的專案自訂工具施加通用截斷，也不另存 `.iotclaw/tool-results`。工具結果原樣交給 Pi；若未來實測需要限制，應依各工具的輸出型態分別設計。
+
+Context 壓縮門檻、回應保留區與 `keepRecentTokens` 會在 Session 建立時依模型 `contextWindow` / `maxTokens` 計算；之後不逐輪改寫。
 
 #### 專案查證補救
 
@@ -239,7 +257,21 @@ Runner 透過 `container/runner/src/runtime-policy.ts` 與 `session-manager.ts` 
 
 #### Sampling
 
-Runner 在 Pi SDK 的 `before_provider_request` hook 顯式加入 sampling：execution 使用 temperature `0.1`、analysis 使用 `0.2`、design 使用 `0.3`，`top_p` 均為 `1`。單次輸出上限為 execution `8192`、analysis/design `4096` tokens，且不會高於 `agent.json.maxTokens` 或 provider payload 原值。`agent.json` 的 `temperature`、`topP` 可覆寫 sampling，但不改變 Skill 或代理人職責。
+Runner 在 Pi SDK 的 `before_provider_request` hook 顯式加入 sampling：execution 使用 temperature `0.1`、analysis 使用 `0.2`、design 使用 `0.3`，`top_p` 均為 `1`。單次輸出上限為 execution/design `8192`、analysis `4096` tokens，且不會高於 `agent.json.maxTokens` 或 provider payload 原值。`agent.json` 的 `temperature`、`topP` 可覆寫 sampling，但不改變 Skill 或代理人職責。
+
+Provider hook 只改寫 adapter 原本已產生的欄位：輸出上限支援 `max_tokens`、`max_completion_tokens`、`max_output_tokens`；sampling 只在 payload 已有 `temperature`、`top_p` 或 `topP` 時調整。Runner 不把 OpenAI 欄位硬塞進 Anthropic、Google、Responses 或 Copilot payload；未出現的欄位交由 Pi provider adapter 管理。
+
+單次輸出限制只約束一個 provider request，不代表整個任務只能輸出 4K／8K。工具型任務可跨多個 turn 繼續；平台不另設任務累積 GEN TOKENS 硬上限。Design 使用 8K，避免完整架構／規格在單次最終回覆中過早截斷。
+
+#### 暫停與接續契約
+
+若重複循環／錯誤在可恢復介入後仍連續忽略指示，或達最大 turn／工具硬上限，Runner 才將本次 prompt 標記為 `paused`，在 `done` 事件回傳 `continuation.canContinue=true`、停止原因與接續指示。Session 訊息、工具結果及工作區變更都保留；使用者確認後以同一 session 開始下一個 prompt，取得新的回合／工具安全額度。
+
+委派沿用主 session ID。若被委派 Agent 因執行政策暫停且來不及提交 `delegate_status`，`delegate_agent` 會合成 `partial` 狀態，記錄停止原因及剩餘工作，禁止主 Agent 在同一回合跳到下一位代理人；下一則使用者確認後可再次委派同一 Agent，從其既有 session 歷史接續。
+
+#### Context 使用量
+
+Runner 的 `done` 事件分開回傳 `contextBudget` 與 `taskBudget`。`contextBudget.usedTokens` 是最後一次模型請求的實際 context fill，不是歷史 input token 累計；`reservedTokens` 與壓縮策略使用同一公式。Web 進度條以完整 context window 為分母，斜線區域表示預留回應空間；任務區只顯示模型回合、工具呼叫與暫停原因。
 
 #### 結構化觀測事件
 
@@ -263,6 +295,8 @@ RUNNER_LOGS_DIR/<agentId>-provider-requests-YYYY-MM-DD.jsonl
 
 常見 Authorization、API key、token、password、secret 與 cookie 欄位會遞迴替換為 `[REDACTED]`。除遮蔽敏感欄位外，payload 文字不截斷；寫檔失敗只記錄 `provider_request_log:failed`，不阻擋模型請求。
 
+開關接受 `1/true/yes/on` 與 `0/false/no/off`（不分大小寫）。無效值會在 Runner 啟動時寫入明確警告並採用 `false`；啟動訊息也會顯示功能是 `enabled` 或 `disabled` 及實際目錄。修改 Compose `.env` 後必須重新建立 Runner container 才會套用。
+
 這是高資料量除錯功能，預設及生產環境必須保持 `false`。完成觀察後應關閉開關並重新建立 Runner container。
 
 ---
@@ -272,8 +306,13 @@ RUNNER_LOGS_DIR/<agentId>-provider-requests-YYYY-MM-DD.jsonl
 | 服務 | 容器名稱 | Host Port | 容器 Port | 薄註 |
 |------|---------|-----------|---------|------|
 | `agent-base` | —（build only）| — | — | |
-| `agent-main` | `nanoclaw-agent-main` | `8001` | `9999` | |
-|  | 動態新增 |  |  | |
+| `agent-main` | `nanoclaw-agent-main` | `10001` | `9999` | |
+| `agent-example-a` | `nanoclaw-agent-example-a` | `10002` | `9999` | 範例專業代理人 |
+| `agent-example-b` | `nanoclaw-agent-example-b` | `10003` | `9999` | 範例專業代理人 |
+| `agent-remote` | 依遠端部署命名 | 依環境決定 | `9999` | 跨主機選用 |
+| `orchestrator` | `nanoclaw-orchestrator` | `${PORT:-19000}` | `9999` | |
+| `api` | `nanoclaw-api` | `${API_PORT:-18000}` | `${API_PORT:-18000}` | 独立 compose |
+| `web` | `nanoclaw-web` | `${WEB_PORT:-15174}` | `80` | 独立 compose |
 
 ### Volume Bind-Mount
 
@@ -392,8 +431,9 @@ Orchestrator：
 | `A2A_SHARED_SECRET` | `dev-a2a-secret` | A2A 鑑權密鑰（需與 Orchestrator 一致）|
 | `RUNNER_LOGS_DIR` | `/logs/agents/<agentId>` | Agent 事件日誌目錄；Docker Compose 會為每個 agent 指定獨立子資料夾 |
 | `RUNNER_LOG_FULL_PROVIDER_REQUESTS` | `false` | 除錯開關；開啟後將送往模型前的完整 payload 寫入獨立 JSONL。包含完整 system prompt、messages、tools 與 sampling；常見密鑰欄位會遮蔽。生產環境應保持關閉 |
-| `RUNNER_PROMPT_TIMEOUT_MS` | `300000` | 單次 prompt 最長執行時間；逾時會呼叫 pi AgentSession `abort()`，設為 `0` 可停用 |
-| `DELEGATE_TIMEOUT_MS` | `270000` | `delegate_agent` 工具委派其他代理人的 HTTP 連線 timeout；應設為略小於 `RUNNER_PROMPT_TIMEOUT_MS`，確保目標代理人先逾時回傳錯誤而非委派層先斷線；Docker Compose 預設 `1740000`（29 分鐘）|
+| `RUNNER_PROMPT_TIMEOUT_MS` | 程式 `300000`；Docker `1800000` | 單次 prompt 最長執行時間（5／30 分鐘）；逾時會取消 compaction 並呼叫 AgentSession `abort()`，設為 `0` 可停用 |
+| `RUNNER_COMPACTION_TIMEOUT_MS` | `300000` | 自動／手動壓縮獨立 watchdog（5 分鐘）；只在 `compaction_start` 後計時，設為 `0` 可停用 |
+| `DELEGATE_TIMEOUT_MS` | 程式 `270000`；Docker `1740000` | `delegate_agent` HTTP timeout（4.5／29 分鐘）；略小於 Runner prompt timeout，避免委派層長時間占住上游 |
 
 > **模型 / Provider 設定**：所有模型相關設定（provider, model, apiKey, baseUrl, compat...)全部放入 `agents/<id>/agent.json`，Runner **不讀取任何模型 env**。  
 > API Key 若要從 env 引用，在 `agent.json` 使用 `"apiKey": "env:VAR_NAME"` 語法。

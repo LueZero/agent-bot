@@ -101,8 +101,11 @@ async function pipeSSE(
             // 注入 context_usage 事件（讓前端顯示 context 用量進度條）
             // 從 AgentRegistry 取得該代理人的 contextWindow 設定
             const agentReg = (req.app as any)._agentRegistry as { get(id: string): { contextWindow?: number } | undefined } | undefined;
-            const ctxWindow = agentId ? (agentReg?.get(agentId)?.contextWindow ?? 0) : 0;
-            const ctxTokens = usage.inputTokens ?? 0;
+            const ctxWindow = (evt as any).contextWindow
+              ?? (agentId ? (agentReg?.get(agentId)?.contextWindow ?? 0) : 0);
+            // Current context fill is not cumulative request usage. The runner sends
+            // the authoritative value after compaction/overhead reconciliation.
+            const ctxTokens = (evt as any).contextInputTokens ?? 0;
             if (ctxWindow > 0 && ctxTokens > 0) {
               const ctxPercent = Math.min(100, Math.round((ctxTokens / ctxWindow) * 100));
               safeSend(`data: ${JSON.stringify({ type: 'context_usage', tokens: ctxTokens, contextWindow: ctxWindow, percent: ctxPercent, sessionId })}\n\n`);

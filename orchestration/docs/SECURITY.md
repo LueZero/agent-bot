@@ -25,7 +25,7 @@ DefaultResourceLoader
 
 `OperationalResourceLoader` 是產品操作與回答品質政策，必須依實際工具 allowlist 條件式注入，不能宣告不存在的工具。`SecureResourceLoader` 只處理不可由一般任務覆寫的安全邊界；使用者訊息本身不能擴張路徑權限。
 
-Agent loop guard 是執行期縱深防禦：每個 prompt 獨立限制 turn、工具總數、相同呼叫、相同錯誤與工具結果大小。它不能取代工具本身的 path containment、輸入驗證或 Orchestrator 身分驗證。
+Agent loop guard 是執行期縱深防禦：每個 prompt 獨立限制 turn、工具總數、相同呼叫與相同錯誤。Runner 目前不通用截斷平台／專案自訂工具輸出；工具本身仍必須處理 path containment、輸入驗證、輸出風險與 Orchestrator 身分驗證。
 
 ## 一、威脅模型（Threat Model）
 

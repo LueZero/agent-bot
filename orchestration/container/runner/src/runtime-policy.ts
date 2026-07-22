@@ -10,7 +10,11 @@ export interface PromptRunState {
   consecutiveErrorKey: string;
   consecutiveErrorCount: number;
   repeatedCallCounts: Map<string, number>;
-  abortReason?: 'MAX_TURNS' | 'MAX_TOOL_CALLS' | 'REPEATED_ERROR' | 'REPEATED_IDENTICAL_CALL';
+  recentCallKeys: string[];
+  loopRecoveryReason?: 'REPEATED_ERROR' | 'REPEATED_IDENTICAL_CALL' | 'REPEATED_CALL_PATTERN';
+  loopRecoveryBlockedKeys: string[];
+  loopRecoveryViolations: number;
+  abortReason?: 'MAX_TURNS' | 'MAX_TOOL_CALLS' | 'REPEATED_ERROR' | 'REPEATED_IDENTICAL_CALL' | 'REPEATED_CALL_PATTERN';
 }
 
 export interface PromptRunHolder { promptRun?: PromptRunState }
@@ -24,7 +28,7 @@ export const SAMPLING_BY_TASK_MODE = {
 export const OUTPUT_TOKEN_LIMITS_BY_TASK_MODE = {
   execution: 8_192,
   analysis: 4_096,
-  design: 4_096,
+  design: 8_192,
 } as const;
 
 export function classifyTaskMode(prompt: string): PromptRunState['taskMode'] {
@@ -40,19 +44,45 @@ export function expectsProjectVerification(prompt: string): boolean {
 }
 
 export const LOOP_POLICY = {
-  softTurnReminder: 8,
-  maxTurnsPerPrompt: 12,
-  maxToolCallsPerPrompt: 18,
+  softTurnReminder: 12,
+  maxTurnsPerPrompt: 24,
+  // This is a last-resort safety ceiling. Repetition guards should stop loops first.
+  maxToolCallsPerPrompt: 100,
   maxConsecutiveSameError: 3,
+  maxConsecutiveIdenticalCalls: 3,
+  // Backward-compatible name used by the tool hook.
   maxIdenticalCalls: 3,
+  maxRepeatedPatternLength: 4,
+  maxPatternRepeats: 3,
+  // A repetition detector first asks the Agent to change approach. Only
+  // repeatedly ignoring that intervention pauses the prompt.
+  maxRecoveryViolations: 2,
 } as const;
 
-export const TOOL_OUTPUT_LIMITS: Record<string, number> = {
-  grep: 8_000, find: 8_000, ls: 8_000,
-  bash: 16_000, read: 24_000, read_shared_file: 24_000,
-  delegate_agent: 32_000,
-};
-export const DEFAULT_TOOL_OUTPUT_LIMIT = 16_000;
+export function outputLimitForTaskMode(mode: PromptRunState['taskMode']): number {
+  return OUTPUT_TOKEN_LIMITS_BY_TASK_MODE[mode];
+}
+
+/** Matches the compaction reserve so UI and runtime use the same denominator. */
+export function calculateReservedContextTokens(contextWindow: number, maxOutputTokens: number): number {
+  if (contextWindow <= 0) return 0;
+  return contextWindow <= 32_768
+    ? Math.max(Math.ceil(maxOutputTokens * 1.85), Math.floor(contextWindow * 0.30))
+    : Math.ceil(maxOutputTokens * 1.20);
+}
+
+export function repeatedCallPattern(keys: string[]): { patternLength: number; repeats: number } | null {
+  const maxPatternLength = Math.min(LOOP_POLICY.maxRepeatedPatternLength, Math.floor(keys.length / LOOP_POLICY.maxPatternRepeats));
+  for (let size = 1; size <= maxPatternLength; size++) {
+    const needed = size * LOOP_POLICY.maxPatternRepeats;
+    const tail = keys.slice(-needed);
+    const pattern = tail.slice(0, size);
+    if (tail.every((key, index) => key === pattern[index % size])) {
+      return { patternLength: size, repeats: LOOP_POLICY.maxPatternRepeats };
+    }
+  }
+  return null;
+}
 
 export function beginPromptRun(entry: PromptRunHolder, prompt = ''): void {
   entry.promptRun = {
@@ -67,6 +97,9 @@ export function beginPromptRun(entry: PromptRunHolder, prompt = ''): void {
     consecutiveErrorKey: '',
     consecutiveErrorCount: 0,
     repeatedCallCounts: new Map(),
+    recentCallKeys: [],
+    loopRecoveryBlockedKeys: [],
+    loopRecoveryViolations: 0,
   };
 }
 
@@ -81,13 +114,4 @@ export function stableToolArgs(value: unknown): string {
   if (typeof value === 'string' && value.length > 512)
     return JSON.stringify(`${value.slice(0, 256)}...[len=${value.length}]`);
   return JSON.stringify(value);
-}
-
-export function truncateToolText(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  const tailChars = Math.min(4_000, Math.floor(maxChars / 4));
-  const headChars = maxChars - tailChars;
-  return `${text.slice(0, headChars)}\n\n` +
-    `[tool-output:truncated originalChars=${text.length} maxChars=${maxChars}]\n\n` +
-    text.slice(-tailChars);
 }

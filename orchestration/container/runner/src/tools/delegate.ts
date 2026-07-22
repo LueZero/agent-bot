@@ -156,6 +156,7 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
         // ── 解析 SSE 串流，把子代理人事件轉為 onUpdate 進度 ───────────────────
         const textParts: string[] = [];
         let usageData: any;
+        let delegationPaused: { reason: string; instruction?: string } | null = null;
         let delegationError: string | null = null; // 記錄 delegation_error/agent_error/error 訊息
         let delegateStatus: DelegateStatusReport | null = null;
         let delegateStatusCallId: string | null = null;
@@ -191,7 +192,15 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
                   if (report) delegateStatus = report;
                 }
                 _handleDelegateEvent(evt, p.toAgentId, textParts, onUpdate);
-                if (evt.type === 'done') usageData = (evt as any).usage;
+                if (evt.type === 'done') {
+                  usageData = (evt as any).usage;
+                  if ((evt as any).paused === true) {
+                    delegationPaused = {
+                      reason: String((evt as any).continuation?.reason ?? (evt as any).taskBudget?.stopReason ?? 'policy_pause'),
+                      instruction: (evt as any).continuation?.instruction,
+                    };
+                  }
+                }
                 if (evt.type === 'delegation_error' || evt.type === 'agent_error' || evt.type === 'error') {
                   delegationError = String(evt.message ?? evt.errorMessage ?? '錯誤');
                 }
@@ -210,17 +219,23 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
           const partialNote = result.trim() ? `\n\n部分結果：${result}` : '';
           return { content: text(`委派失敗：${delegationError}${partialNote}`), details: { isError: true } };
         }
-        if (!result.trim()) {
+        if (!result.trim() && !delegationPaused) {
           agentLog('WARN', fromSessionId, `delegate:empty to=${p.toAgentId}`);
           return { content: text('（代理人無回覆內容）'), details: { isError: false } };
         }
         // delegateStatus 在 SSE data callback 中賦值；建立明確快照供 TS 控制流分析。
-        const submittedDelegateStatus = (delegateStatus ?? {
+        const pausedSnapshot = delegationPaused as { reason: string; instruction?: string } | null;
+        const submittedDelegateStatus = (delegateStatus ?? (pausedSnapshot ? {
+          completion: 'partial',
+          summary: `${p.toAgentId} 已保存目前進度，因執行政策暫停。`,
+          remaining: `以相同 session 接續原委派工作（原因：${pausedSnapshot.reason}）。`,
+          canProceedNext: false,
+        } : {
           completion: 'blocked',
           summary: `${p.toAgentId} 已回覆工作結果，但未成功提交委派狀態。`,
           remaining: '必須由原委派代理人以 delegate_status 補交有效的結構化狀態。',
           canProceedNext: false,
-        }) as DelegateStatusReport;
+        })) as DelegateStatusReport;
         const finalDelegateStatus = submittedDelegateStatus
           ? normalizeDelegateStatusReport(submittedDelegateStatus)
           : null;
