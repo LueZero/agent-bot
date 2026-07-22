@@ -4,6 +4,7 @@ export interface PromptRunState {
   taskMode: 'execution' | 'analysis' | 'design';
   verificationExpected: boolean;
   verificationRetryQueued: boolean;
+  budgetReminderQueued: boolean;
   turnCount: number;
   toolCallCount: number;
   consecutiveErrorKey: string;
@@ -12,14 +13,18 @@ export interface PromptRunState {
   abortReason?: 'MAX_TURNS' | 'MAX_TOOL_CALLS' | 'REPEATED_ERROR' | 'REPEATED_IDENTICAL_CALL';
 }
 
-export interface PromptRunHolder {
-  promptRun?: PromptRunState;
-}
+export interface PromptRunHolder { promptRun?: PromptRunState }
 
 export const SAMPLING_BY_TASK_MODE = {
   execution: { temperature: 0.1, topP: 1 },
   analysis: { temperature: 0.2, topP: 1 },
   design: { temperature: 0.3, topP: 1 },
+} as const;
+
+export const OUTPUT_TOKEN_LIMITS_BY_TASK_MODE = {
+  execution: 8_192,
+  analysis: 4_096,
+  design: 4_096,
 } as const;
 
 export function classifyTaskMode(prompt: string): PromptRunState['taskMode'] {
@@ -35,19 +40,16 @@ export function expectsProjectVerification(prompt: string): boolean {
 }
 
 export const LOOP_POLICY = {
-  maxTurnsPerPrompt: 24,
-  maxToolCallsPerPrompt: 40,
+  softTurnReminder: 8,
+  maxTurnsPerPrompt: 12,
+  maxToolCallsPerPrompt: 18,
   maxConsecutiveSameError: 3,
   maxIdenticalCalls: 3,
 } as const;
 
 export const TOOL_OUTPUT_LIMITS: Record<string, number> = {
-  grep: 8_000,
-  find: 8_000,
-  ls: 8_000,
-  bash: 16_000,
-  read: 24_000,
-  read_shared_file: 24_000,
+  grep: 8_000, find: 8_000, ls: 8_000,
+  bash: 16_000, read: 24_000, read_shared_file: 24_000,
   delegate_agent: 32_000,
 };
 export const DEFAULT_TOOL_OUTPUT_LIMIT = 16_000;
@@ -59,6 +61,7 @@ export function beginPromptRun(entry: PromptRunHolder, prompt = ''): void {
     taskMode: classifyTaskMode(prompt),
     verificationExpected: expectsProjectVerification(prompt),
     verificationRetryQueued: false,
+    budgetReminderQueued: false,
     turnCount: 0,
     toolCallCount: 0,
     consecutiveErrorKey: '',
@@ -67,9 +70,7 @@ export function beginPromptRun(entry: PromptRunHolder, prompt = ''): void {
   };
 }
 
-export function endPromptRun(entry: PromptRunHolder): void {
-  entry.promptRun = undefined;
-}
+export function endPromptRun(entry: PromptRunHolder): void { entry.promptRun = undefined }
 
 export function stableToolArgs(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableToolArgs).join(',')}]`;

@@ -225,8 +225,9 @@ Runner 透過 `container/runner/src/runtime-policy.ts` 與 `session-manager.ts` 
 
 | 限制 | 預設值 | 行為 |
 |------|-------:|------|
-| 最大模型 turn | 24 | 到達上限後中止本次 prompt |
-| 最大工具呼叫 | 40 | 阻擋超額工具呼叫 |
+| Soft turn 提醒 | 8 | 要求停止擴張搜尋並以現有證據收斂 |
+| 最大模型 turn | 12 | 到達上限後中止本次 prompt，下一個 turn 開始時再次檢查 |
+| 最大工具呼叫 | 18 | 阻擋超額工具呼叫 |
 | 相同工具與參數 | 3 次 | 阻擋重複呼叫並要求改用現有結果或其他方法 |
 | 相同連續錯誤 | 3 次 | 中止本次 prompt，避免本地模型持續重試 |
 
@@ -238,7 +239,7 @@ Runner 透過 `container/runner/src/runtime-policy.ts` 與 `session-manager.ts` 
 
 #### Sampling
 
-Runner 在 Pi SDK 的 `before_provider_request` hook 顯式加入 sampling：execution 使用 temperature `0.1`、analysis 使用 `0.2`、design 使用 `0.3`，`top_p` 均為 `1`。`agent.json` 的 `temperature`、`topP` 可覆寫分類預設值，但不改變 Skill 或代理人職責。
+Runner 在 Pi SDK 的 `before_provider_request` hook 顯式加入 sampling：execution 使用 temperature `0.1`、analysis 使用 `0.2`、design 使用 `0.3`，`top_p` 均為 `1`。單次輸出上限為 execution `8192`、analysis/design `4096` tokens，且不會高於 `agent.json.maxTokens` 或 provider payload 原值。`agent.json` 的 `temperature`、`topP` 可覆寫 sampling，但不改變 Skill 或代理人職責。
 
 #### 結構化觀測事件
 

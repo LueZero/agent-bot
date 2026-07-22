@@ -42,6 +42,7 @@ import {
   stableToolArgs,
   truncateToolText,
   SAMPLING_BY_TASK_MODE,
+  OUTPUT_TOKEN_LIMITS_BY_TASK_MODE,
   type PromptRunState,
 } from './runtime-policy.js';
 export { beginPromptRun, endPromptRun } from './runtime-policy.js';
@@ -109,7 +110,7 @@ export function sessionCount(): number                                 { return 
 function makePromptLoopGuardExtension(
   sessionId: string,
   getRun: () => PromptRunState | undefined,
-  samplingOverrides: { temperature?: number; topP?: number },
+  samplingOverrides: { temperature?: number; topP?: number; maxTokens?: number },
 ): ExtensionFactory {
   return (pi) => {
     pi.on('before_agent_start', async (event) => {
@@ -132,6 +133,10 @@ function makePromptLoopGuardExtension(
       const defaults = SAMPLING_BY_TASK_MODE[run.taskMode];
       const temperature = samplingOverrides.temperature ?? defaults.temperature;
       const topP = samplingOverrides.topP ?? defaults.topP;
+      const taskOutputLimit = OUTPUT_TOKEN_LIMITS_BY_TASK_MODE[run.taskMode];
+      const configuredLimit = samplingOverrides.maxTokens ?? taskOutputLimit;
+      const payloadLimit = typeof payload.max_tokens === 'number' ? payload.max_tokens : configuredLimit;
+      const maxTokens = Math.min(taskOutputLimit, configuredLimit, payloadLimit);
       agentLog('INFO', sessionId, JSON.stringify({
         event: 'provider_request',
         turn: run.turnCount + 1,
@@ -140,8 +145,9 @@ function makePromptLoopGuardExtension(
         taskMode: run.taskMode,
         temperature,
         topP,
+        maxTokens,
       }));
-      const finalPayload = { ...payload, temperature, top_p: topP };
+      const finalPayload = { ...payload, temperature, top_p: topP, max_tokens: maxTokens };
       try {
         logFullProviderRequest(sessionId, run.turnCount + 1, finalPayload);
       } catch (err: any) {
@@ -317,7 +323,7 @@ export async function createSession(sessionId: string, userId: string): Promise<
   const loopGuardExtension = makePromptLoopGuardExtension(
     sessionId,
     () => entryRef?.promptRun,
-    { temperature: agentConfig.temperature, topP: agentConfig.topP },
+    { temperature: agentConfig.temperature, topP: agentConfig.topP, maxTokens: agentConfig.maxTokens },
   );
   const loader = new SecureResourceLoader(new OperationalResourceLoader(new DefaultResourceLoader({
     cwd: workspaceDir,
@@ -436,7 +442,12 @@ export async function createSession(sessionId: string, userId: string): Promise<
       const run = entry.promptRun;
       if (!run) return;
 
-      if (event.type === 'turn_end') {
+      if (event.type === 'turn_start' && run.turnCount >= LOOP_POLICY.maxTurnsPerPrompt) {
+        if (!run.abortReason) run.abortReason = 'MAX_TURNS';
+        agentLog('ERROR', sessionId,
+          `loop_guard:abort_before_turn reason=${run.abortReason} completedTurns=${run.turnCount}`);
+        session.abort().catch(() => {});
+      } else if (event.type === 'turn_end') {
         run.turnCount++;
         agentLog('INFO', sessionId, JSON.stringify({
           event: 'turn_end', turn: run.turnCount, toolCalls: run.toolCallCount,
@@ -448,6 +459,18 @@ export async function createSession(sessionId: string, userId: string): Promise<
           session.followUp(
             '[平台查證提醒] 這個問題明確涉及目前專案內容，但首輪尚未取得專案證據。請先判斷是否需要使用可用工具查證；若現有可信內容確實充分，請說明依據後再完成回答。',
           ).catch((err: any) => agentLog('WARN', sessionId, `verification_retry:queue_failed ${err.message}`));
+        }
+        if (run.turnCount >= LOOP_POLICY.softTurnReminder &&
+            run.turnCount < LOOP_POLICY.maxTurnsPerPrompt &&
+            !run.budgetReminderQueued && !run.abortReason) {
+          run.budgetReminderQueued = true;
+          agentLog('WARN', sessionId, JSON.stringify({
+            event: 'loop_budget_reminder', turn: run.turnCount,
+            hardLimit: LOOP_POLICY.maxTurnsPerPrompt,
+          }));
+          session.followUp(
+            '[平台執行預算提醒] 已接近本次工具迴圈上限。請停止擴張搜尋範圍，使用目前證據完成回答；若必要資訊仍不足，請明確回報 partial 或 blocked。',
+          ).catch((err: any) => agentLog('WARN', sessionId, `loop_budget_reminder:queue_failed ${err.message}`));
         }
         if (run.turnCount >= LOOP_POLICY.maxTurnsPerPrompt && !run.abortReason) {
           run.abortReason = 'MAX_TURNS';
