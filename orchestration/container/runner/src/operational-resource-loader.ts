@@ -25,18 +25,25 @@ When a skill is explicitly required or clearly relevant to project verification,
 `.trimStart();
 
 const LINK_WORKSPACE_FILE_HINT = `
-## [SYSTEM] Workspace 產出連結規範
+## [SYSTEM] 既有檔案連結顯示規範 / Existing File Link Display
 
-需要產出檔案時，依任務指定的 skill、AGENTS.md 或專案規範，使用可用的檔案工具寫入其指定產出區；平台不代替 skill 決定寫入位置。檔案完成後，以 link_workspace_file 傳入相對於 workspace 的路徑，並將其回傳的 file-card 原樣嵌入回覆。不得使用絕對路徑或 ../。
+link_workspace_file 只把 workspace 中已存在的檔案顯示為預覽／下載連結，不負責建立、修改、搬移檔案，也不決定成果是否需要寫入或寫入位置。只有使用者需要取得既有檔案，或任務明確要求提供可下載成果時才呼叫；不得為了使用此工具額外建立檔案。呼叫時傳入相對於 workspace 的既有路徑，並將回傳的 file-card 原樣嵌入回覆；不得使用絕對路徑或 ../。
+
+link_workspace_file only turns a file that already exists in the workspace into a preview/download link. It does not create, modify, or move files, and must not influence whether an artifact is written or where it is stored. Call it only when the user needs an existing file or the task explicitly requires a downloadable artifact. Never create an extra file merely to use this tool. Pass an existing path relative to the workspace, reproduce the returned file-card unchanged, and never use an absolute path or ../.
 `.trimStart();
 
 const SHARED_FILE_TOOLS_HINT = `
-## [SYSTEM] 共享檔案工具使用規範
+## [SYSTEM] 共享檔案工具使用規範 / Shared File Tool Usage
 
 1. 訊息已有附件清單與 /shared/ 路徑時，直接以 read_shared_file 讀取指定路徑。
 2. 使用者提到附件但訊息沒有附件清單時，先呼叫 list_shared_files。
 3. 不可使用 ls、bash、find 或 grep 在 /workspace 尋找上傳檔案。
 4. 上傳檔案路徑以 /shared/ 開頭，與 workspace 檔案分開處理。
+
+1. When the message already contains an attachment list and /shared/ paths, read the specified path directly with read_shared_file.
+2. When the user mentions an attachment but the message contains no attachment list, call list_shared_files first.
+3. Do not use ls, bash, find, or grep to search /workspace for uploaded files.
+4. Uploaded-file paths start with /shared/ and must be handled separately from workspace files.
 `.trimStart();
 
 /** Product/tool usage guidance, deliberately separate from the immutable security boundary. */

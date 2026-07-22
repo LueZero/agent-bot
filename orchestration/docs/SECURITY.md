@@ -17,13 +17,13 @@ DefaultResourceLoader
   -> OperationalResourceLoader
        - PLATFORM_RESPONSIBILITY_HINT（所有代理人）
        - SKILL_ACTIVATION_HINT（僅具有 read 工具）
-       - LINK_WORKSPACE_FILE_HINT（僅有 link_workspace_file 時）
+       - LINK_WORKSPACE_FILE_HINT（僅 allowlist 開放 link_workspace_file 時）
        - SHARED_FILE_TOOLS_HINT（依工具 allowlist）
   -> SecureResourceLoader
        - SECURITY_BOUNDARY
 ```
 
-`OperationalResourceLoader` 是產品操作與回答品質政策，必須依實際有效工具集合（`agent.json` 工具加上 Runner 已註冊的自訂工具）條件式注入，不能宣告不存在的工具。`SecureResourceLoader` 只處理不可由一般任務覆寫的安全邊界；使用者訊息本身不能擴張路徑權限。
+`OperationalResourceLoader` 是產品操作與回答品質政策，必須依 `agent.json.tools` 的 Provider 工具 allowlist 條件式注入，不能宣告模型實際不可呼叫的工具。`SecureResourceLoader` 只處理不可由一般任務覆寫的安全邊界；使用者訊息本身不能擴張路徑權限。
 
 Agent loop guard 是執行期縱深防禦：每個 prompt 獨立限制 turn、工具總數、相同呼叫與相同錯誤。Runner 目前不通用截斷平台／專案自訂工具輸出；工具本身仍必須處理 path containment、輸入驗證、輸出風險與 Orchestrator 身分驗證。
 

@@ -55,7 +55,7 @@ if (!absPath.startsWith(path.resolve(userWsDir) + path.sep) && absPath !== path.
 
 每位使用者的 workspace 和上傳檔案**完全隔離**，不同使用者無法互相存取。
 
-Runner 不註冊通用 workspace 寫入工具，也不注入固定產出目錄。代理人依目前任務的 skill、`AGENTS.md` 或專案規範，以其被允許的檔案工具寫入指定產出區；`OperationalResourceLoader` 以 `agent.json` 工具與 Runner 自訂工具合併後的實際有效集合為準，僅在 `link_workspace_file` 可用時注入 `LINK_WORKSPACE_FILE_HINT`。成果完成後呼叫該工具產生持久化於訊息歷史的 `file-card`，前端不再依賴額外的檔案建立 SSE 事件或 localStorage 檔案卡副本。
+Runner 不註冊通用 workspace 寫入工具，也不注入固定產出目錄。代理人依目前任務的 skill、`AGENTS.md` 或專案規範，以其被允許的檔案工具寫入指定產出區；`OperationalResourceLoader` 僅在 `agent.json.tools` 的 Provider allowlist 開放 `link_workspace_file` 時注入 `LINK_WORKSPACE_FILE_HINT`。該提示只說明如何把既有檔案顯示為 `file-card`，不得影響是否產檔或產出位置，也不得要求為了連結而額外建立檔案。前端直接從訊息歷史還原檔案卡，不依賴額外的檔案建立 SSE 事件或 localStorage 副本。
 
 #### 後續訊息路由
 
