@@ -523,9 +523,11 @@ export async function createSession(sessionId: string, userId: string): Promise<
             event: 'loop_budget_reminder', turn: run.turnCount,
             hardLimit: LOOP_POLICY.maxTurnsPerPrompt,
           }));
-          session.followUp(
-            '[平台執行預算提醒] 已接近本次工具迴圈上限。請停止擴張搜尋範圍，使用目前證據完成回答；若必要資訊仍不足，請明確回報 partial 或 blocked。',
-          ).catch((err: any) => agentLog('WARN', sessionId, `loop_budget_reminder:queue_failed ${err.message}`));
+          // A budget reminder must affect the active tool loop. followUp waits
+          // until the loop finishes, so it cannot help the model converge.
+          session.steer(
+            '[平台執行預算提醒] 已接近本次工具迴圈上限。請停止擴張搜尋範圍，使用目前證據完成回答；若必要資訊仍不足，請清楚說明已完成內容、剩餘事項與需要確認的決定。',
+          ).catch((err: any) => agentLog('WARN', sessionId, `loop_budget_reminder:steer_failed ${err.message}`));
         }
         if (run.turnCount >= LOOP_POLICY.maxTurnsPerPrompt && !run.abortReason) {
           run.abortReason = 'MAX_TURNS';

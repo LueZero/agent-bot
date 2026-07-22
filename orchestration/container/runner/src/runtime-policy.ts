@@ -44,8 +44,8 @@ export function expectsProjectVerification(prompt: string): boolean {
 }
 
 export const LOOP_POLICY = {
-  softTurnReminder: 20,
-  maxTurnsPerPrompt: 32,
+  softTurnReminder: 80,
+  maxTurnsPerPrompt: 100,
   // This is a last-resort safety ceiling. Repetition guards should stop loops first.
   maxToolCallsPerPrompt: 140,
   maxConsecutiveSameError: 3,
