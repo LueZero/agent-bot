@@ -175,6 +175,12 @@ export function handleEvent(
       const willRetry = (event as any).willRetry === true;
       agentLog('INFO', sessionId,
         `agent:end turns=${turnIdx.v} in=${usageRef.v.inputTokens} out=${usageRef.v.outputTokens} cost=${usageRef.v.totalCostUsd.toFixed(6)} willRetry=${willRetry}`);
+      agentLog('INFO', sessionId, JSON.stringify({
+        event: 'agent_end', turns: turnIdx.v,
+        inputTokens: usageRef.v.inputTokens, outputTokens: usageRef.v.outputTokens,
+        costUsd: usageRef.v.totalCostUsd, willRetry,
+        stopReason: assistant?.stopReason,
+      }));
       if (willRetry) break;
 
       if (!errorAssistant && (usageRef.v.inputTokens === 0 && usageRef.v.outputTokens === 0) && !hasAssistantText(assistant)) {

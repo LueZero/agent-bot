@@ -20,7 +20,13 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import { cleanupSessionResources } from '@earendil-works/pi-ai';
 import type { Model } from '@earendil-works/pi-ai';
-import type { AgentSession, ToolDefinition, AuthStorage, ModelRegistry } from '@earendil-works/pi-coding-agent';
+import type {
+  AgentSession,
+  ToolDefinition,
+  AuthStorage,
+  ModelRegistry,
+  ExtensionFactory,
+} from '@earendil-works/pi-coding-agent';
 import { loadAgentConfig } from './agent-config.js';
 import type { AgentConfig } from './agent-config.js';
 import { SecureResourceLoader } from './secure-resource-loader.js';
@@ -28,7 +34,17 @@ import { OperationalResourceLoader } from './operational-resource-loader.js';
 import { buildAuthStorage, buildModelRegistry, loadModel } from './model-loader.js';
 import { loadCustomTools } from './tools/loader.js';
 import { AGENT_ID, SESSIONS_DIR, WORKSPACE_BASE } from './config.js';
-import { agentLog } from './logger.js';
+import { agentLog, logFullProviderRequest } from './logger.js';
+import {
+  DEFAULT_TOOL_OUTPUT_LIMIT,
+  LOOP_POLICY,
+  TOOL_OUTPUT_LIMITS,
+  stableToolArgs,
+  truncateToolText,
+  SAMPLING_BY_TASK_MODE,
+  type PromptRunState,
+} from './runtime-policy.js';
+export { beginPromptRun, endPromptRun } from './runtime-policy.js';
 
 // ── pi-subagents extension path（自動偵測：安裝即生效）─────────────────────────────
 const _req = createRequire(import.meta.url);
@@ -58,7 +74,10 @@ export interface SessionEntry {
    * 對中文對話尤其重要：chars/4 估算嚴重低估，此值從實際 LLM 用量反推更準確。
    */
   toolsAndSysOverhead?: number;
+  /** Only exists while one prompt is actively running. Never persists across prompts. */
+  promptRun?: PromptRunState;
 }
+
 
 interface SessionDeps {
   agentConfig: AgentConfig;
@@ -87,6 +106,105 @@ export function hasSession(id: string): boolean                        { return 
 export function deleteSession(id: string): void                        { _sessions.delete(id); }
 export function sessionCount(): number                                 { return _sessions.size; }
 
+function makePromptLoopGuardExtension(
+  sessionId: string,
+  getRun: () => PromptRunState | undefined,
+  samplingOverrides: { temperature?: number; topP?: number },
+): ExtensionFactory {
+  return (pi) => {
+    pi.on('before_agent_start', async (event) => {
+      const run = getRun();
+      if (!run) return;
+      const options = event.systemPromptOptions as unknown as Record<string, unknown>;
+      agentLog('INFO', sessionId, JSON.stringify({
+        event: 'prompt_start',
+        promptChars: run.promptChars,
+        systemPromptChars: event.systemPrompt.length,
+        systemPromptSections: Object.keys(options).filter(key => options[key] !== undefined).sort(),
+        taskMode: run.taskMode,
+        verificationExpected: run.verificationExpected,
+      }));
+    });
+    pi.on('before_provider_request', async (event) => {
+      const run = getRun();
+      const payload = event.payload as Record<string, unknown> | undefined;
+      if (!run || !payload || typeof payload !== 'object') return;
+      const defaults = SAMPLING_BY_TASK_MODE[run.taskMode];
+      const temperature = samplingOverrides.temperature ?? defaults.temperature;
+      const topP = samplingOverrides.topP ?? defaults.topP;
+      agentLog('INFO', sessionId, JSON.stringify({
+        event: 'provider_request',
+        turn: run.turnCount + 1,
+        messageCount: Array.isArray(payload.messages) ? payload.messages.length : undefined,
+        toolCount: Array.isArray(payload.tools) ? payload.tools.length : 0,
+        taskMode: run.taskMode,
+        temperature,
+        topP,
+      }));
+      const finalPayload = { ...payload, temperature, top_p: topP };
+      try {
+        logFullProviderRequest(sessionId, run.turnCount + 1, finalPayload);
+      } catch (err: any) {
+        agentLog('ERROR', sessionId, `provider_request_log:failed ${err.message}`);
+      }
+      return finalPayload;
+    });
+    pi.on('tool_call', async (event) => {
+        const run = getRun();
+        if (!run) return;
+
+        run.toolCallCount++;
+        agentLog('INFO', sessionId, JSON.stringify({
+          event: 'tool_call', turn: run.turnCount + 1, index: run.toolCallCount,
+          tool: event.toolName, arguments: stableToolArgs(event.input ?? {}).slice(0, 500),
+        }));
+        if (run.toolCallCount > LOOP_POLICY.maxToolCallsPerPrompt) {
+          run.abortReason = 'MAX_TOOL_CALLS';
+          agentLog('ERROR', sessionId,
+            `loop_guard:block reason=${run.abortReason} calls=${run.toolCallCount}`);
+          return {
+            block: true,
+            reason: `本次任務已達工具呼叫上限 ${LOOP_POLICY.maxToolCallsPerPrompt}，請停止呼叫工具並回報目前結果。`,
+          };
+        }
+
+        const key = `${event.toolName}:${stableToolArgs(event.input ?? {})}`;
+        const repeated = (run.repeatedCallCounts.get(key) ?? 0) + 1;
+        run.repeatedCallCounts.set(key, repeated);
+        if (repeated >= LOOP_POLICY.maxIdenticalCalls) {
+          run.abortReason = 'REPEATED_IDENTICAL_CALL';
+          agentLog('WARN', sessionId,
+            `loop_guard:block reason=${run.abortReason} tool=${event.toolName} repeated=${repeated}`);
+          return {
+            block: true,
+            reason: '完全相同的工具與參數已執行過，請使用先前結果或改變查詢範圍，不要再次重試相同呼叫。',
+          };
+        }
+    });
+    pi.on('tool_result', async (event) => {
+      const maxChars = TOOL_OUTPUT_LIMITS[event.toolName] ?? DEFAULT_TOOL_OUTPUT_LIMIT;
+      let truncated = false;
+      let originalChars = 0;
+      const content = event.content.map((block) => {
+        if (block.type !== 'text' || block.text.length <= maxChars) return block;
+        truncated = true;
+        originalChars = Math.max(originalChars, block.text.length);
+        return { ...block, text: truncateToolText(block.text, maxChars) };
+      });
+      if (!truncated) return;
+      agentLog('WARN', sessionId,
+        `tool_output:truncated tool=${event.toolName} originalChars=${originalChars} maxChars=${maxChars}`);
+      return {
+        content,
+        details: {
+          ...(event.details && typeof event.details === 'object' ? event.details : {}),
+          outputBudget: { truncated: true, originalChars, maxChars },
+        },
+      };
+    });
+  };
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
 export function userWorkspaceDir(userId: string): string {
@@ -95,14 +213,13 @@ export function userWorkspaceDir(userId: string): string {
 }
 
 /**
- * 更新 entry.toolsAndSysOverhead，並同步重算 compaction keepRecentTokens。
+ * 更新 entry.toolsAndSysOverhead，供監控與壓縮後 context 估算使用。
  *
  * 問題背景：session 初始化時 keepRecentTokens 以 sysPrompt.length/4 計算，
  * 但 tool definitions（約 6,000 tokens）不在 systemPrompt 中，導致 overhead
  * 被低估，keepRecentTokens 被高估 → 壓縮後 context 仍接近 threshold → 壓縮效果差。
  *
- * 此函式在每次正常輪次取得真實 usage.input 後呼叫，以實際數字修正設定。
- * isResume 路徑和 done 事件路徑共用此函式，確保邏輯一致。
+ * 不直接修改 SettingsManager 私有欄位；壓縮設定在建立 session 時一次決定。
  *
  * @param entry     SessionEntry（含 session 和 sm 參照）
  * @param overhead  tool_definitions + sysPrompt 的合計 token 數（從 usage.input 反推）
@@ -113,7 +230,7 @@ export function userWorkspaceDir(userId: string): string {
 export function applyOverheadToEntry(
   entry: SessionEntry,
   overhead: number,
-  sm: SettingsManager,
+  _sm: SettingsManager,
   agentConfig: { contextWindow?: number; maxTokens?: number },
   sessionId: string,
 ): void {
@@ -121,27 +238,9 @@ export function applyOverheadToEntry(
   const prevOverhead = entry.toolsAndSysOverhead;
   entry.toolsAndSysOverhead = overhead;
 
-  const ctxWindow = agentConfig.contextWindow;
-  const maxTokens = agentConfig.maxTokens ?? 8192;
-  if (!ctxWindow) return; // 雲端大視窗模型不需調整
-
-  // 與 createSession 保持一致的公式，確保 keepRecentTokens 以正確的 threshold 計算
-  const smReserveTokens = ctxWindow <= 32768
-    ? Math.max(Math.ceil(maxTokens * 1.85), Math.floor(ctxWindow * 0.30))
-    : Math.ceil(maxTokens * 1.2);
-  const threshold        = ctxWindow - smReserveTokens;
-  const summaryOverhead  = 500;
-  const targetFill       = Math.floor(threshold * 0.60);
-  const keepRecentTokens = Math.max(2048, targetFill - overhead - summaryOverhead);
-
-  const smAny = sm as any;
-  if (!smAny.globalSettings?.compaction) return; // 未設定壓縮，跳過
-  smAny.globalSettings.compaction.keepRecentTokens = keepRecentTokens;
-  if (smAny.settings?.compaction) smAny.settings.compaction.keepRecentTokens = keepRecentTokens;
-
   if (prevOverhead !== overhead) {
     agentLog('INFO', sessionId,
-      `compaction:keepRecent:updated overhead=${overhead} keepRecent=${keepRecentTokens} targetFill=${targetFill}`);
+      `context:overhead:updated overhead=${overhead} ctxWindow=${agentConfig.contextWindow ?? '-'} maxTokens=${agentConfig.maxTokens ?? '-'}`);
   }
 }
 
@@ -214,9 +313,16 @@ export async function createSession(sessionId: string, userId: string): Promise<
   // Load the allowlist before composing operational hints. A model must never be
   // instructed to call a tool that this agent does not actually expose.
   const agentConfig = await loadAgentConfig();
+  let entryRef: SessionEntry | undefined;
+  const loopGuardExtension = makePromptLoopGuardExtension(
+    sessionId,
+    () => entryRef?.promptRun,
+    { temperature: agentConfig.temperature, topP: agentConfig.topP },
+  );
   const loader = new SecureResourceLoader(new OperationalResourceLoader(new DefaultResourceLoader({
     cwd: workspaceDir,
     agentDir: _deps.agentDir,
+    extensionFactories: [loopGuardExtension],
     // 若 pi-subagents 已安裝（/app/node_modules/pi-subagents），自動載入 subagent 工具
     ...(piSubagentsDir ? { additionalExtensionPaths: [piSubagentsDir] } : {}),
   }), agentConfig.tools));
@@ -276,7 +382,12 @@ export async function createSession(sessionId: string, userId: string): Promise<
     : undefined;
   const sm = SettingsManager.inMemory(
     ctxWindowForSm && smReserveTokens
-      ? { compaction: { reserveTokens: smReserveTokens, keepRecentTokens: 4096 } } // keepRecentTokens 暫設保守值，session 建立後更新
+      ? {
+          compaction: {
+            reserveTokens: smReserveTokens,
+            keepRecentTokens: Math.max(4096, Math.floor(ctxWindowForSm * 0.10)),
+          },
+        }
       : {}
   );
   sm.setTransport('sse');
@@ -298,36 +409,15 @@ export async function createSession(sessionId: string, userId: string): Promise<
     ...(customTools.length         ? { customTools }                      : {}),
   });
 
-  // 地端模型：session 建立後系統提示已載入，依實際大小動態調整 keepRecentTokens。
-  //
-  // 問題：系統提示（AGENTS.md + 工具定義）可能佔 contextWindow 的 30-40%。
-  // 若 keepRecentTokens 不考慮系統提示大小 → 壓縮後 context 仍接近 threshold
-  // → 下一輪立刻再觸發壓縮。
-  //
-  // 目標：壓縮後 context（sysPrompt + summary + keptRecent）≤ threshold × 60%
-  // 剩餘 40% headroom 確保至少可多輪對話才觸發下次壓縮。
-  if (ctxWindowForSm && smReserveTokens) {
-    const threshold        = ctxWindowForSm - smReserveTokens;
-    const sysPromptTokens  = Math.ceil(((session as any).systemPrompt?.length ?? 0) / 4);
-    const summaryOverhead  = 500; // compaction summary 估算 ~500 tokens
-    const targetFill       = Math.floor(threshold * 0.60);
-    const keepRecentTokens = Math.max(2048, targetFill - sysPromptTokens - summaryOverhead);
-
-    // SettingsManager 無 public setter for reserveTokens/keepRecentTokens。
-    // 直接更新 in-memory 物件（globalSettings = source，settings = merged cache）。
-    // 安全：InMemorySettingsStorage 不寫檔，不影響磁碟狀態。
-    const smAny = sm as any;
-    if (!smAny.globalSettings.compaction) smAny.globalSettings.compaction = {};
-    smAny.globalSettings.compaction.reserveTokens    = smReserveTokens;
-    smAny.globalSettings.compaction.keepRecentTokens = keepRecentTokens;
-    if (!smAny.settings.compaction) smAny.settings.compaction = {};
-    smAny.settings.compaction.reserveTokens          = smReserveTokens;
-    smAny.settings.compaction.keepRecentTokens       = keepRecentTokens;
-
-    agentLog('INFO', sessionId,
-      `compaction:tuned ctxWindow=${ctxWindowForSm} sysPrompt=${sysPromptTokens}tok ` +
-      `threshold=${threshold} keepRecent=${keepRecentTokens} targetFill=${targetFill}`);
-  }
+  const entry: SessionEntry = {
+    session,
+    userId,
+    createdAt: Date.now(),
+    lastUsedAt: Date.now(),
+    sm,
+    agentConfig: { contextWindow: agentConfig.contextWindow, maxTokens: agentConfig.maxTokens },
+  };
+  entryRef = entry;
 
   // ── Loop guard（透過 session.subscribe 實作）──────────────────────────────
   //
@@ -339,21 +429,31 @@ export async function createSession(sessionId: string, userId: string): Promise<
   // pi 不會覆蓋外部訂閱者，guard 可正確觸發。
   //
   // 觸發條件：
-  //   1. 連續 LOOP_THRESHOLD 次相同工具 + 相同錯誤訊息 → abort session
-  //   2. 累計 MAX_AGENT_TURNS 輪次（跨 prompt）→ abort session（防無限委派）
+  // All budgets are scoped to one prompt. Long-lived healthy sessions must not
+  // eventually abort merely because their historical turn count is high.
   {
-    const LOOP_THRESHOLD  = 5;   // 連續相同工具錯誤 5 次 → abort
-    const MAX_AGENT_TURNS = 120; // 單 session 累計 turns 上限（防異常長跑）
-    let _errCount    = 0;
-    let _lastErrKey  = '';
-    let _totalTurns  = 0;
-    let _promptTurns = 0; // 本次 prompt 內的 turns，agent_end 時累加到 _totalTurns
-
     session.subscribe((event: any) => {
-      if (event.type === 'agent_start') {
-        _promptTurns = 0;
-      } else if (event.type === 'turn_end') {
-        _promptTurns++;
+      const run = entry.promptRun;
+      if (!run) return;
+
+      if (event.type === 'turn_end') {
+        run.turnCount++;
+        agentLog('INFO', sessionId, JSON.stringify({
+          event: 'turn_end', turn: run.turnCount, toolCalls: run.toolCallCount,
+          elapsedMs: Date.now() - run.startedAt,
+        }));
+        if (run.turnCount === 1 && run.verificationExpected && run.toolCallCount === 0 && !run.verificationRetryQueued) {
+          run.verificationRetryQueued = true;
+          agentLog('WARN', sessionId, JSON.stringify({ event: 'verification_retry', reason: 'project_evidence_expected_but_no_tool_call' }));
+          session.followUp(
+            '[平台查證提醒] 這個問題明確涉及目前專案內容，但首輪尚未取得專案證據。請先判斷是否需要使用可用工具查證；若現有可信內容確實充分，請說明依據後再完成回答。',
+          ).catch((err: any) => agentLog('WARN', sessionId, `verification_retry:queue_failed ${err.message}`));
+        }
+        if (run.turnCount >= LOOP_POLICY.maxTurnsPerPrompt && !run.abortReason) {
+          run.abortReason = 'MAX_TURNS';
+          agentLog('ERROR', sessionId, `loop_guard:abort reason=${run.abortReason} turns=${run.turnCount}`);
+          session.abort().catch(() => {});
+        }
       } else if (event.type === 'tool_execution_end') {
         if (event.isError) {
           const rc  = event.result?.content;
@@ -361,136 +461,25 @@ export async function createSession(sessionId: string, userId: string): Promise<
             ? (rc.find((c: any) => c?.type === 'text')?.text ?? '')
             : (typeof event.result === 'string' ? event.result : '');
           const key = `${event.toolName as string}:${txt.slice(0, 80)}`;
-          if (key === _lastErrKey) {
-            _errCount++;
-            if (_errCount >= LOOP_THRESHOLD) {
+          if (key === run.consecutiveErrorKey) {
+            run.consecutiveErrorCount++;
+            if (run.consecutiveErrorCount >= LOOP_POLICY.maxConsecutiveSameError && !run.abortReason) {
+              run.abortReason = 'REPEATED_ERROR';
               agentLog('ERROR', sessionId,
-                `loop_guard:abort tool=${event.toolName} consecutive=${_errCount} — aborting session`);
-              _errCount = 0;
+                `loop_guard:abort reason=${run.abortReason} tool=${event.toolName} consecutive=${run.consecutiveErrorCount}`);
               session.abort().catch(() => {});
             }
           } else {
-            _lastErrKey = key;
-            _errCount   = 1;
+            run.consecutiveErrorKey = key;
+            run.consecutiveErrorCount = 1;
           }
         } else {
-          // 成功工具呼叫重置計數
-          _errCount   = 0;
-          _lastErrKey = '';
-
-          // ── L3: tool_result_budget ─────────────────────────────────────────
-          // 單一 tool result 超出 context budget 上限時立即截斷，防止大檔案（如數百KB
-          // 的 Config.json）一次性注入導致 context 溢出、壓縮也救不了的連鎖崩潰。
-          // ── L2: micro_compact ──────────────────────────────────────────────
-          // 保留最近 L2_KEEP_RECENT 筆完整 tool result，舊的替換為佔位符，
-          // 減少 context 累積速度，讓壓縮有更多 headroom 可用。
-          //
-          // 設計原則（同 s08 context_compact）：便宜操作先跑（0 API 呼叫），
-          // 貴的 LLM 摘要壓縮作為最後一道防線。
-          {
-            const msgs: any[] = (session as any).messages ?? [];
-            const ctxWin = ctxWindowForSm ?? 0;
-            // L3 上限：context window 的 25% × 3 char/token（對中文保守估算）
-            // 例如 ctxWindow=70399 → L3_MAX = 70399 × 3 × 0.25 ≈ 52,800 chars
-            // 預設 16,000 chars（雲端大視窗模型也受保護，避免 A2A 傳回大量內容）
-            const L3_MAX_CHARS = ctxWin > 0 ? Math.floor(ctxWin * 3 * 0.25) : 16_000;
-            const L2_KEEP_RECENT = 3; // 保留最近 3 筆 tool result 完整內容
-
-            // 收集所有有意義大小的 tool result 訊息索引
-            const toolResultIdxs: number[] = [];
-            for (let i = 0; i < msgs.length; i++) {
-              const msg = msgs[i];
-              if (!msg) continue;
-              // Format A: pi / Anthropic 格式 { role:'user', content:[{type:'tool_result',...}] }
-              if (msg.role === 'user' && Array.isArray(msg.content)) {
-                if (msg.content.some((b: any) => b?.type === 'tool_result' && typeof b.content === 'string' && b.content.length > 200))
-                  toolResultIdxs.push(i);
-              }
-              // Format B: OpenAI 格式 { role:'tool', content: string }
-              else if (msg.role === 'tool' && typeof msg.content === 'string' && msg.content.length > 200) {
-                toolResultIdxs.push(i);
-              }
-            }
-
-            // L3: 截斷最近一筆超大 tool result
-            if (toolResultIdxs.length > 0) {
-              const lastIdx = toolResultIdxs[toolResultIdxs.length - 1];
-              const msg = msgs[lastIdx];
-              if (msg.role === 'user' && Array.isArray(msg.content)) {
-                for (const block of msg.content) {
-                  if (block?.type === 'tool_result' && typeof block.content === 'string' && block.content.length > L3_MAX_CHARS) {
-                    const total = block.content.length;
-                    block.content = block.content.slice(0, L3_MAX_CHARS) +
-                      `\n\n[L3:truncated] 內容截斷（共 ${total} chars，上限 ${L3_MAX_CHARS} chars）。` +
-                      `請用 bash/Python 只讀取所需片段，避免讀整個大檔案。`;
-                    agentLog('WARN', sessionId,
-                      `l3:budget tool=${event.toolName as string} total=${total} limit=${L3_MAX_CHARS} truncated`);
-                  }
-                }
-              } else if (msg.role === 'tool' && typeof msg.content === 'string' && msg.content.length > L3_MAX_CHARS) {
-                const total = msg.content.length;
-                msgs[lastIdx] = {
-                  ...msg,
-                  content: msg.content.slice(0, L3_MAX_CHARS) +
-                    `\n\n[L3:truncated] 內容截斷（共 ${total} chars，上限 ${L3_MAX_CHARS} chars）。` +
-                    `請用 bash/Python 只讀取所需片段，避免讀整個大檔案。`,
-                };
-                agentLog('WARN', sessionId,
-                  `l3:budget tool=${event.toolName as string} total=${total} limit=${L3_MAX_CHARS} truncated`);
-              }
-            }
-
-            // L2: 壓縮舊 tool result（保留最近 L2_KEEP_RECENT 筆完整）
-            if (toolResultIdxs.length > L2_KEEP_RECENT) {
-              const toCompact = toolResultIdxs.slice(0, toolResultIdxs.length - L2_KEEP_RECENT);
-              let compacted = 0;
-              for (const idx of toCompact) {
-                const msg = msgs[idx];
-                if (msg.role === 'user' && Array.isArray(msg.content)) {
-                  let changed = false;
-                  const newContent = msg.content.map((b: any) => {
-                    if (b?.type === 'tool_result' && typeof b.content === 'string' && b.content.length > 200) {
-                      changed = true; compacted++;
-                      return { ...b, content: '[L2:compacted] 舊 tool result 已清除以節省 context 空間，需要時請重新呼叫工具。' };
-                    }
-                    return b;
-                  });
-                  if (changed) msgs[idx] = { ...msg, content: newContent };
-                } else if (msg.role === 'tool' && typeof msg.content === 'string' && msg.content.length > 200) {
-                  msgs[idx] = { ...msg, content: '[L2:compacted] 舊 tool result 已清除以節省 context 空間，需要時請重新呼叫工具。' };
-                  compacted++;
-                }
-              }
-              if (compacted > 0)
-                agentLog('INFO', sessionId,
-                  `l2:micro_compact compacted=${compacted} total=${toolResultIdxs.length} keepRecent=${L2_KEEP_RECENT}`);
-            }
-          }
-        }
-      } else if (event.type === 'agent_end') {
-        // 每次 agent_end（一次 prompt 完成）重置錯誤連續計數，累加總 turns
-        // 注意：pi 的 agent_end 事件沒有 turns 欄位，必須由 turn_end 事件自行計數。
-        _errCount   = 0;
-        _lastErrKey = '';
-        _totalTurns += _promptTurns;
-        _promptTurns = 0;
-        if (_totalTurns >= MAX_AGENT_TURNS) {
-          agentLog('ERROR', sessionId,
-            `loop_guard:max_turns totalTurns=${_totalTurns} >= ${MAX_AGENT_TURNS} — aborting session`);
-          session.abort().catch(() => {});
+          run.consecutiveErrorCount = 0;
+          run.consecutiveErrorKey = '';
         }
       }
     });
   }
-
-  const entry: SessionEntry = {
-    session,
-    userId,
-    createdAt: Date.now(),
-    lastUsedAt: Date.now(),
-    sm,
-    agentConfig: { contextWindow: agentConfig.contextWindow, maxTokens: agentConfig.maxTokens },
-  };
 
   // session resume 時，從磁碟載入的訊息反推 toolsAndSysOverhead，
   // 並同步重算 keepRecentTokens，讓壓縮設定準確反映真實 overhead。

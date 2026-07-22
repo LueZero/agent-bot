@@ -4,6 +4,29 @@
 
 ---
 
+## 平台政策與代理人文件的分界（現行設計）
+
+`AGENTS.md` 只描述該代理人的領域職責、允許範圍、專案知識與交付規格。安全邊界、平台回答職責、Skill 啟用、工具提示、agent loop 限制、sampling 與觀測日誌都由 Runner 統一提供，不應複製到各代理人的 `AGENTS.md`。
+
+Runner 建立 session 時依序使用：Pi `DefaultResourceLoader` 載入代理人資源；`OperationalResourceLoader` 對所有代理人加入 `PLATFORM_RESPONSIBILITY_HINT`，並只在具有 `read` 時加入 `SKILL_ACTIVATION_HINT`；Workspace／共享檔案提示也只在對應工具實際註冊時加入；最後由 `SecureResourceLoader` 加入安全邊界。
+
+Skill 仍由開發該代理人的團隊維護，平台不修改 Skill。新增代理人時應專注填寫職責與工具 allowlist，避免把平台規則重複寫入代理人描述。
+
+### agent.json Sampling 選項
+
+`temperature` 與 `topP` 是選填覆寫值：
+
+```json
+{
+  "temperature": 0.2,
+  "topP": 1
+}
+```
+
+未設定時，平台依任務分類採用 execution `0.1`、analysis `0.2`、design `0.3`，`topP` 均為 `1`。通常保留平台預設；只有經過相同案例重複測試後才建議對單一代理人覆寫。
+
+---
+
 ## 新增代理人（快速流程）
 
 1. 建立 `agents/<id>/`，加入 `agent.json`（`endpoint` 填實際 Agent Runner URL）

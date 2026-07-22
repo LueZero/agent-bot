@@ -217,6 +217,53 @@ A2A 目前是節點級信任：只要 `X-A2A-Secret` 正確，Orchestrator 會�
 | POST | `/sessions/:id/steer` | Steering |
 | POST | `/sessions/:id/follow-up` | Follow-up |
 
+### Runner Agent Loop 執行政策
+
+Runner 透過 `container/runner/src/runtime-policy.ts` 與 `session-manager.ts` 集中控制每次 prompt 的 agent loop。政策屬於平台執行層，不寫入各代理人的 `AGENTS.md` 或 Skill。
+
+每次 prompt 都建立全新的 `PromptRunState`，不累計到後續對話：
+
+| 限制 | 預設值 | 行為 |
+|------|-------:|------|
+| 最大模型 turn | 24 | 到達上限後中止本次 prompt |
+| 最大工具呼叫 | 40 | 阻擋超額工具呼叫 |
+| 相同工具與參數 | 3 次 | 阻擋重複呼叫並要求改用現有結果或其他方法 |
+| 相同連續錯誤 | 3 次 | 中止本次 prompt，避免本地模型持續重試 |
+
+工具輸出依工具類型限制字元數；超限時保留開頭與結尾，並標記截斷資訊。Runner 不直接改寫 Pi SDK 的 session message array。
+
+#### 專案查證補救
+
+`expectsProjectVerification()` 只辨識明確要求確認目前專案、設定、流程、程式碼或路徑的問題。若第一個 turn 完全沒有工具呼叫，Runner 只排入一次 follow-up 查證提醒。一般知識、寫作及不需要專案證據的問題不觸發；這不是全域 `tool_choice: required`。
+
+#### Sampling
+
+Runner 在 Pi SDK 的 `before_provider_request` hook 顯式加入 sampling：execution 使用 temperature `0.1`、analysis 使用 `0.2`、design 使用 `0.3`，`top_p` 均為 `1`。`agent.json` 的 `temperature`、`topP` 可覆寫分類預設值，但不改變 Skill 或代理人職責。
+
+#### 結構化觀測事件
+
+Runner agent log 額外輸出單行 JSON：`prompt_start`、`provider_request`、`tool_call`、`turn_end`、`verification_retry`、`agent_end`。事件用於分析證據取得與工具迴圈；不得記錄 API key 或完整 system prompt。
+
+#### 完整 Provider Request 除錯日誌
+
+需要確認 Pi SDK 實際送出的 system prompt、歷史訊息、工具 Schema 與 sampling 時，可暫時設定：
+
+```env
+RUNNER_LOG_FULL_PROVIDER_REQUESTS=true
+```
+
+Runner 會在 `before_provider_request` hook 完成 sampling 注入後，將最終 payload 寫入獨立的每日 JSONL：
+
+```text
+RUNNER_LOGS_DIR/<agentId>-provider-requests-YYYY-MM-DD.jsonl
+```
+
+每筆紀錄包含 `timestamp`、`agentId`、`sessionId`、`turn` 與完整 `payload`。此檔案不使用 LM Studio 的顯示截斷，因此可直接搜尋 `PLATFORM_RESPONSIBILITY_HINT`、`SKILL_ACTIVATION_HINT`、`SECURITY_BOUNDARY` 或實際 workspace 路徑。
+
+常見 Authorization、API key、token、password、secret 與 cookie 欄位會遞迴替換為 `[REDACTED]`。除遮蔽敏感欄位外，payload 文字不截斷；寫檔失敗只記錄 `provider_request_log:failed`，不阻擋模型請求。
+
+這是高資料量除錯功能，預設及生產環境必須保持 `false`。完成觀察後應關閉開關並重新建立 Runner container。
+
 ---
 
 ## Docker Compose 服務
@@ -343,10 +390,12 @@ Orchestrator：
 | `ORCHESTRATOR_URL` | `http://nanoclaw-pi-orchestrator:9999`（Docker）/ `http://localhost:9000`（本機）| A2A 回呼 Orchestrator URL；容器內偵測到 `localhost` 且在 Docker 中時自動改寫為 `host.docker.internal` |
 | `A2A_SHARED_SECRET` | `dev-a2a-secret` | A2A 鑑權密鑰（需與 Orchestrator 一致）|
 | `RUNNER_LOGS_DIR` | `/logs/agents/<agentId>` | Agent 事件日誌目錄；Docker Compose 會為每個 agent 指定獨立子資料夾 |
+| `RUNNER_LOG_FULL_PROVIDER_REQUESTS` | `false` | 除錯開關；開啟後將送往模型前的完整 payload 寫入獨立 JSONL。包含完整 system prompt、messages、tools 與 sampling；常見密鑰欄位會遮蔽。生產環境應保持關閉 |
 | `RUNNER_PROMPT_TIMEOUT_MS` | `300000` | 單次 prompt 最長執行時間；逾時會呼叫 pi AgentSession `abort()`，設為 `0` 可停用 |
 | `DELEGATE_TIMEOUT_MS` | `270000` | `delegate_agent` 工具委派其他代理人的 HTTP 連線 timeout；應設為略小於 `RUNNER_PROMPT_TIMEOUT_MS`，確保目標代理人先逾時回傳錯誤而非委派層先斷線；Docker Compose 預設 `1740000`（29 分鐘）|
 
 > **模型 / Provider 設定**：所有模型相關設定（provider, model, apiKey, baseUrl, compat...)全部放入 `agents/<id>/agent.json`，Runner **不讀取任何模型 env**。  
 > API Key 若要從 env 引用，在 `agent.json` 使用 `"apiKey": "env:VAR_NAME"` 語法。
+> Sampling 可選填 `temperature` 與 `topP`；省略時由 Runner 依 execution / analysis / design 任務分類套用平台預設值。
 
 > **Runner 建置說明**：`container/runner` 的依賴與型別以容器建置流程為準；本機若未在 runner 目錄獨立 `npm install`，直接執行 runner build 可能會因 package declaration 不完整而失敗。Orchestrator 的本機 typecheck 仍以專案根目錄 `npm run typecheck` 為準。

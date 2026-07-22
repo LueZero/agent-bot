@@ -74,6 +74,9 @@ export interface AgentConfig {
     maxTokensField?: 'max_completion_tokens' | 'max_tokens';
   };
   thinkingLevel?: string;
+  /** Optional explicit sampling overrides. Defaults are selected by task mode. */
+  temperature?: number;
+  topP?: number;
   tools?: string[];
   excludeTools?: string[];
   noTools?: 'all' | 'builtin';

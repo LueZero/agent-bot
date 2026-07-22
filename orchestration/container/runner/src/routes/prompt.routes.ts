@@ -16,7 +16,14 @@ import { estimateTokens } from '@earendil-works/pi-coding-agent';
 import { AGENT_ID, RUNNER_PROMPT_TIMEOUT_MS } from '../config.js';
 import { agentLog } from '../logger.js';
 import type { AgentConfig } from '../agent-config.js';
-import { getOrRestoreSession, setSessionAttachments, recalcOverheadFromSession, type SessionEntry } from '../session-manager.js';
+import {
+  beginPromptRun,
+  endPromptRun,
+  getOrRestoreSession,
+  setSessionAttachments,
+  recalcOverheadFromSession,
+  type SessionEntry,
+} from '../session-manager.js';
 import { promptProcessingLock, promptAborters } from '../services/prompt-lock.service.js';
 import { handleEvent } from '../controllers/prompt.controller.js';
 import { sumUsage, appendAttachmentHint } from '../utils/content.js';
@@ -69,6 +76,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
     }
     promptProcessingLock.add(sessionId);
     beginDelegationTurn(sessionId);
+    beginPromptRun(entry, message);
 
     entry.lastUsedAt = Date.now();
     res.setHeader('Content-Type', 'text/event-stream');
@@ -203,6 +211,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
       if (timeout) clearTimeout(timeout);
       promptAborters.delete(sessionId);
       promptProcessingLock.delete(sessionId);
+      endPromptRun(entry);
       unsubscribe();
       res.end();
     }
@@ -223,6 +232,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
     }
     promptProcessingLock.add(sessionId);
     beginDelegationTurn(sessionId);
+    beginPromptRun(entry, message);
 
     const textParts = [] as string[];
     const toolNames = new Map<string, string>();
@@ -269,6 +279,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
       if (timeout) clearTimeout(timeout);
       promptAborters.delete(sessionId);
       promptProcessingLock.delete(sessionId);
+      endPromptRun(entry);
       unsubscribe();
     }
   });

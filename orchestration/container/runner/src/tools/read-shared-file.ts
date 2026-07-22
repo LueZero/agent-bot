@@ -1,16 +1,11 @@
-/**
- * 自訂工具：read_shared_file
- *
- * 讓 AI 讀取使用者上傳的共享檔案（/shared/<userId>/...）。
- * makeReadSharedFileTool(userId) 為每個 session 建立帶 userId 限制的工具實例。
- */
+/** Read a user-uploaded file within that user's shared directory. */
 import fs from 'fs/promises';
 import path from 'path';
 import { Type } from '@earendil-works/pi-ai';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { SHARED_DIR } from '../config.js';
 
-const MAX_READ_BYTES = 200 * 1024; // 200 KB
+const MAX_READ_BYTES = 200 * 1024;
 
 function fmtSize(bytes: number): string {
   return bytes < 1024 * 1024
@@ -24,20 +19,27 @@ export function makeReadSharedFileTool(userId: string): ToolDefinition {
 
   return {
     name: 'read_shared_file',
-    label: '讀取上傳檔案',
-    description: '讀取使用者附加的檔案內容。path 填訊息中的完整路徑，或先用 list_shared_files 取得路徑後再讀。文字格式可完整讀取，超過 200KB 只回傳前段。',
+    label: '讀取共享檔案',
+    description:
+      '讀取使用者上傳的檔案。path 使用訊息附件清單中的完整路徑；若不知道路徑，先呼叫 list_shared_files。' +
+      '文字檔超過 200KB 時只回傳前 200KB。',
     parameters: Type.Object({
-      path: Type.String({ description: '檔案完整路徑，例如訊息中列出的路徑' }),
+      path: Type.String({ description: '共享檔案的完整路徑。範例：/shared/user-id/report.txt' }),
     }),
-    async execute(_id, params, _signal, _onUpdate) {
+    async execute(_id, params) {
       const p = params as { path: string };
+      if (!p.path?.trim()) {
+        return {
+          content: [{ type: 'text' as const, text: '參數無效：缺少 path。範例：{"path":"/shared/user-id/report.txt"}' }],
+          details: { isError: true },
+        };
+      }
       const absPath = path.isAbsolute(p.path)
         ? path.resolve(p.path)
         : path.resolve(userSharedDir, p.path);
 
-      // 路徑沙盒：只允許存取 /shared/<userId>/ 下的檔案
       if (!absPath.startsWith(userSharedDir + path.sep) && absPath !== userSharedDir) {
-        return { content: [{ type: 'text' as const, text: '無存取權限：路徑超出允許範圍。' }], details: { isError: true } };
+        return { content: [{ type: 'text' as const, text: '拒絕存取：path 必須位於目前使用者的共享目錄內。' }], details: { isError: true } };
       }
 
       try {
@@ -45,10 +47,9 @@ export function makeReadSharedFileTool(userId: string): ToolDefinition {
         if (stat.size > MAX_READ_BYTES) {
           const fh = await fs.open(absPath, 'r');
           const buf = Buffer.alloc(MAX_READ_BYTES);
-          await fh.read(buf, 0, MAX_READ_BYTES, 0);
-          await fh.close();
+          try { await fh.read(buf, 0, MAX_READ_BYTES, 0); } finally { await fh.close(); }
           return {
-            content: [{ type: 'text' as const, text: `[檔案過大（${fmtSize(stat.size)}），只回傳前 200KB]\n${buf.toString('utf-8')}` }],
+            content: [{ type: 'text' as const, text: `[檔案大小 ${fmtSize(stat.size)}，僅回傳前 200KB]\n${buf.toString('utf-8')}` }],
             details: {},
           };
         }

@@ -1,9 +1,4 @@
-/**
- * 自訂工具：delegate_status
- *
- * 供被委派代理人向 Main 回報結構化完成程度。這個工具不直接詢問前端；
- * delegate_agent 會從 A2A SSE 的 tool_start args 取得狀態，再交由 Main 回覆使用者。
- */
+/** Structured completion handoff for delegated agents. */
 import { Type } from '@earendil-works/pi-ai';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 
@@ -23,7 +18,7 @@ export function normalizeDelegateStatusReport(report: DelegateStatusReport): Del
     return {
       ...report,
       completion: 'partial',
-      remaining: remaining || '代理人回報目前不可安全進入下一個委派。',
+      remaining: remaining || '仍有未完成事項，主代理人目前不能安全進入下一步。',
     };
   }
   return remaining ? { ...report, remaining } : report;
@@ -32,27 +27,27 @@ export function normalizeDelegateStatusReport(report: DelegateStatusReport): Del
 export function makeDelegateStatusTool(): ToolDefinition {
   return {
     name: 'delegate_status',
-    label: '回報委派完成程度',
+    label: '回報委派狀態',
     description:
-      '被委派任務結束前必須呼叫一次，向 Main 回報完成程度。' +
-      'completed 表示沒有任何 remaining 且可直接進入下一個委派；只要仍有等待使用者確認或其他 remaining 就必須使用 partial；' +
-      'blocked 表示目前無法完成。此工具只回報狀態，不直接詢問前端。',
+      '回報委派工作的最終結構化狀態給主代理人。這必須是委派任務最後一次工具呼叫。' +
+      'completed 表示工作已全部完成且 canProceedNext=true；partial 表示已有成果但仍有未完成事項；' +
+      'blocked 表示受到明確阻礙。partial 或 blocked 必須填寫 remaining。',
     parameters: Type.Object({
       completion: Type.Union([
         Type.Literal('completed'),
         Type.Literal('partial'),
         Type.Literal('blocked'),
-      ], { description: '目前委派工作的完成程度' }),
-      summary: Type.String({ description: '已完成內容的精簡摘要' }),
-      remaining: Type.Optional(Type.String({ description: '尚未處理、等待決定或阻塞的事項；completed 時不得提供' })),
-      canProceedNext: Type.Boolean({ description: '目前是否可以安全交給下一位代理人；completed 時必須為 true' }),
+      ], { description: '委派工作的完成狀態。' }),
+      summary: Type.String({ description: '已完成內容與重要結果的簡潔摘要。' }),
+      remaining: Type.Optional(Type.String({ description: '尚未完成的事項或具體阻礙；completed 時省略。' })),
+      canProceedNext: Type.Boolean({ description: '主代理人是否能安全進入下一步；completed 時必須為 true。' }),
     }),
     async execute(_toolCallId, params) {
       const submitted = params as DelegateStatusReport;
       const report = normalizeDelegateStatusReport(submitted);
       if (report.completion !== 'completed' && !report.remaining?.trim()) {
         return {
-          content: [{ type: 'text' as const, text: '狀態回報失敗：partial / blocked 必須提供 remaining' }],
+          content: [{ type: 'text' as const, text: '狀態無效：partial 或 blocked 必須提供 remaining。範例：{"completion":"blocked","summary":"已確認問題位置","remaining":"缺少資料庫權限","canProceedNext":false}' }],
           details: { isError: true },
         };
       }
@@ -60,8 +55,8 @@ export function makeDelegateStatusTool(): ToolDefinition {
         content: [{
           type: 'text' as const,
           text: submitted.completion === report.completion
-            ? `已向 Main 回報委派狀態：${report.completion}`
-            : `狀態欄位互相矛盾，已正規化為：${report.completion}`,
+            ? `已向主代理人回報委派狀態：${report.completion}`
+            : `提交內容互相矛盾，平台已將狀態正規化為：${report.completion}`,
         }],
         details: { delegateStatus: report },
       };
