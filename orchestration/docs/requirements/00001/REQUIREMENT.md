@@ -101,7 +101,7 @@ Pi 和本機 runner 挂載同一個 `/shared` 目錄，不需物理複製。直�
   - **跨主機目標**：讀取檔案內容，上傳到遠端 `POST /api/files/upload`，取得遠端 `fileId` 和 `storagePath`，計算 `containerPath = /shared/<remoteStoragePath>`
 - `/a2a/call` 與 `/a2a/call/stream` 共用附件解析；兩種情況都填入 `resolvedAttachments`，並在解析完成後把真實路徑以 `[委派附件]` 附加到委派提示詞
 - A2ARouter 將同一份 `message` 與 `resolvedAttachments` 帶進 Runner；Runner 偵測到 `[委派附件]` 時不重複附加，非委派入口則由 `appendAttachmentHint()` 補上附件提示
-- AI 也可主動呼叫 `list_shared_files`；相關操作方式由 `OperationalResourceLoader` 注入，與 `SecureResourceLoader` 的安全邊界分開
+- AI 以 `read_shared_file` 直接讀取訊息或 `[委派附件]` 提供的確切 `/shared/...` 路徑；不提供 `list_shared_files`，也不由 `OperationalResourceLoader` 注入工具操作提示
 
 #### 狀態：✅ 符合（2026-06-12 更新實作）
 

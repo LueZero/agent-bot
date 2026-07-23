@@ -65,23 +65,15 @@ export function makeLinkWorkspaceFileTool(userId: string, sessionId: string): To
 
   return {
     name: 'link_workspace_file',
-    label: '插入檔案連結',
+    label: 'Link workspace file',
     description: [
-      '將 workspace 中已存在的檔案轉成顯示標記和下載連結，讓使用者可在聊天室直接預覽或下載。',
-      '此工具不建立、修改或搬移檔案，也不決定成果的寫入位置。不得為了呼叫本工具而額外建立檔案。',
-      '',
-      '使用方式：',
-      '  1. 只有使用者需要取得既有檔案，或任務明確要求可下載成果時才呼叫。',
-      '  2. 傳入該既有檔案相對於 workspace 的路徑。',
-      '  3. 將工具返回的 ```file-card 標記「原樣」貼入回覆，不得修改或省略。',
-      '',
-      '範例（實際路徑由 skill 或專案規範決定）：',
-      '  link_workspace_file("designated-output/report.md")',
-      '  （回覆文字中包含 link_workspace_file 回傳的完整標記）',
+      'Creates a preview/download marker for a file that already exists in the current user workspace.',
+      'This tool does not create, modify, move, or choose the location of a file. Never create or duplicate a file merely to call this tool.',
+      'Call it only when the user needs an existing artifact as a preview or download. Pass its exact workspace-relative path and reproduce the returned file-card marker unchanged.',
     ].join('\n'),
     parameters: Type.Object({
       path: Type.String({
-        description: '相對於 workspace 的檔案路徑，例如 output/report.md',
+        description: 'Exact path relative to the workspace, for example output/report.md.',
       }),
     }),
 
@@ -92,7 +84,7 @@ export function makeLinkWorkspaceFileTool(userId: string, sessionId: string): To
       // 路徑安全
       if (relPath.includes('..') || path.isAbsolute(relPath)) {
         return {
-          content: [{ type: 'text' as const, text: '錯誤：路徑含有非法字元。' }],
+          content: [{ type: 'text' as const, text: 'Path must be workspace-relative and must not contain parent traversal.' }],
           details: { isError: true },
         };
       }
@@ -100,7 +92,7 @@ export function makeLinkWorkspaceFileTool(userId: string, sessionId: string): To
       const absPath = path.resolve(userWsDir, relPath);
       if (!absPath.startsWith(path.resolve(userWsDir) + path.sep) && absPath !== path.resolve(userWsDir)) {
         return {
-          content: [{ type: 'text' as const, text: '錯誤：路徑超出 workspace 範圍。' }],
+          content: [{ type: 'text' as const, text: 'Path resolves outside the workspace.' }],
           details: { isError: true },
         };
       }
@@ -111,7 +103,7 @@ export function makeLinkWorkspaceFileTool(userId: string, sessionId: string): To
         stat = await fs.stat(absPath);
       } catch {
         return {
-          content: [{ type: 'text' as const, text: `錯誤：找不到檔案 ${relPath}，請確認檔案已由對應 skill 或可用檔案工具寫入 workspace。` }],
+          content: [{ type: 'text' as const, text: `File not found: ${relPath}. Confirm that the responsible workflow wrote it to this workspace path.` }],
           details: { isError: true },
         };
       }
@@ -140,14 +132,14 @@ export function makeLinkWorkspaceFileTool(userId: string, sessionId: string): To
         content: [{
           type: 'text' as const,
           text: [
-            `✅ 檔案標記已產生：${name} (${mimeType}, ${(stat.size / 1024).toFixed(1)} KB)`,
-            `下載路徑：${downloadPath}`,
+            `Created a file marker for ${name} (${mimeType}, ${(stat.size / 1024).toFixed(1)} KB).`,
+            `Download path: ${downloadPath}`,
             '',
-            '請在你的回覆中「原樣」貼上以下標記（不要修改 JSON 內容）：',
+            'Reproduce the following marker unchanged in the user-facing response:',
             '',
             marker,
             '',
-            `或若只需純文字連結，可用：${mdLink}`,
+            `Plain Markdown link alternative: ${mdLink}`,
           ].join('\n'),
         }],
         details: {},

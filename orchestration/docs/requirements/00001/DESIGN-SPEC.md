@@ -30,13 +30,10 @@ function userWorkspaceDir(userId: string): string {
 }
 ```
 
-`list_shared_files` 工具（`container/runner/src/tools/list-shared-files.ts`）與 `read_shared_file` 工具（`container/runner/src/tools/read-shared-file.ts`）同樣以 userId 限定存取範圍：
+`read_shared_file` 工具（`container/runner/src/tools/read-shared-file.ts`）以 userId 限定存取範圍，並只接受訊息或 `[委派附件]` 已提供的確切路徑；平台不提供共享目錄列舉工具：
 
 ```typescript
-// list_shared_files：只掃描目前使用者的目錄，不會列出其他使用者的檔案
 const userSharedDir = path.resolve(path.join(SHARED_DIR, safe));
-const files = await scanDir(userSharedDir);  // 只掃 /shared/<userId>/
-
 // read_shared_file：沙盒拒絕路徑超出 /shared/<userId>/
 if (!absPath.startsWith(userSharedDir + path.sep) && absPath !== userSharedDir) {
   return { error: '無存取權限：路徑超出允許範圍。' };
@@ -55,7 +52,7 @@ if (!absPath.startsWith(path.resolve(userWsDir) + path.sep) && absPath !== path.
 
 每位使用者的 workspace 和上傳檔案**完全隔離**，不同使用者無法互相存取。
 
-Runner 不註冊通用 workspace 寫入工具，也不注入固定產出目錄。代理人依目前任務的 skill、`AGENTS.md` 或專案規範，以其被允許的檔案工具寫入指定產出區；`OperationalResourceLoader` 僅在 `agent.json.tools` 的 Provider allowlist 開放 `link_workspace_file` 時注入 `LINK_WORKSPACE_FILE_HINT`。該提示只說明如何把既有檔案顯示為 `file-card`，不得影響是否產檔或產出位置，也不得要求為了連結而額外建立檔案。前端直接從訊息歷史還原檔案卡，不依賴額外的檔案建立 SSE 事件或 localStorage 副本。
+Runner 註冊 `write_workspace_file` 作為通用後備產檔工具，但不注入固定產出目錄或工具操作 system prompt。代理人先依使用者要求、skill、`AGENTS.md` 或專案規範決定是否產檔及確切位置，再把該 workspace 相對路徑傳給工具。工具預設 `overwrite: false`，拒絕絕對路徑與 parent traversal，也不得為了下載而搬移或複製既有成果。`link_workspace_file` 只為同一路徑的既有檔案產生 `file-card`。工具 schema、label、描述與結果訊息均使用英文；領域特有規則由各代理人自行補充。前端直接從訊息歷史還原檔案卡，不依賴額外的檔案建立 SSE 事件或 localStorage 副本。
 
 #### 後續訊息路由
 

@@ -19,18 +19,18 @@ export function makeReadSharedFileTool(userId: string): ToolDefinition {
 
   return {
     name: 'read_shared_file',
-    label: '讀取共享檔案',
+    label: 'Read shared file',
     description:
-      '讀取使用者上傳的檔案。path 使用訊息附件清單中的完整路徑；若不知道路徑，先呼叫 list_shared_files。' +
-      '文字檔超過 200KB 時只回傳前 200KB。',
+      'Reads a user-uploaded file from the exact shared-file path included in the current message or delegated attachment block. ' +
+      'Text files larger than 200 KB are truncated to the first 200 KB.',
     parameters: Type.Object({
-      path: Type.String({ description: '共享檔案的完整路徑。範例：/shared/user-id/report.txt' }),
+      path: Type.String({ description: 'Exact shared-file path, for example /shared/user-id/report.txt.' }),
     }),
     async execute(_id, params) {
       const p = params as { path: string };
       if (!p.path?.trim()) {
         return {
-          content: [{ type: 'text' as const, text: '參數無效：缺少 path。範例：{"path":"/shared/user-id/report.txt"}' }],
+          content: [{ type: 'text' as const, text: 'Path is required, for example {"path":"/shared/user-id/report.txt"}.' }],
           details: { isError: true },
         };
       }
@@ -39,7 +39,7 @@ export function makeReadSharedFileTool(userId: string): ToolDefinition {
         : path.resolve(userSharedDir, p.path);
 
       if (!absPath.startsWith(userSharedDir + path.sep) && absPath !== userSharedDir) {
-        return { content: [{ type: 'text' as const, text: '拒絕存取：path 必須位於目前使用者的共享目錄內。' }], details: { isError: true } };
+        return { content: [{ type: 'text' as const, text: 'Access denied: path must be inside the current user shared directory.' }], details: { isError: true } };
       }
 
       try {
@@ -49,14 +49,14 @@ export function makeReadSharedFileTool(userId: string): ToolDefinition {
           const buf = Buffer.alloc(MAX_READ_BYTES);
           try { await fh.read(buf, 0, MAX_READ_BYTES, 0); } finally { await fh.close(); }
           return {
-            content: [{ type: 'text' as const, text: `[檔案大小 ${fmtSize(stat.size)}，僅回傳前 200KB]\n${buf.toString('utf-8')}` }],
+            content: [{ type: 'text' as const, text: `[File size: ${fmtSize(stat.size)}; returning the first 200 KB only]\n${buf.toString('utf-8')}` }],
             details: {},
           };
         }
         const content = await fs.readFile(absPath, 'utf-8');
         return { content: [{ type: 'text' as const, text: content }], details: {} };
       } catch (err: any) {
-        return { content: [{ type: 'text' as const, text: `讀取失敗：${err.message}` }], details: { isError: true } };
+        return { content: [{ type: 'text' as const, text: `File could not be read: ${err.message}` }], details: { isError: true } };
       }
     },
   };

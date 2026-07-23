@@ -49,11 +49,11 @@ export interface DelegateAgentInfo {
 
 function buildDelegationPrompt(toAgentId: string, taskPrompt: string): string {
   return `${taskPrompt}\n\n` +
-    `[委派交接協議]\n` +
-    `這是本次委派的傳輸協議，不是工作內容的一部分。完成工作後只呼叫一次 delegate_status；有效回報會由平台立即結束本次委派：\n` +
-    `- success：委派工作已完整完成。\n` +
-    `- needs_confirmation：仍有待辦、阻礙或需要主代理／使用者決定，並在 remaining 說明。\n` +
-    `不得只在一般回覆文字中描述狀態而省略 delegate_status，也不得在回報後繼續輸出或呼叫工具。`;
+    `[Delegation handoff protocol]\n` +
+    `This transport protocol is not part of the task. When work ends, call delegate_status exactly once; a valid report immediately terminates this delegated run:\n` +
+    `- success: delegated work is fully complete.\n` +
+    `- needs_confirmation: work, a blocker, or a decision remains; explain it in remaining.\n` +
+    `Do not report status only in ordinary response text, and do not emit more output or call another tool after delegate_status.`;
 }
 
 let _agents: DelegateAgentInfo[] = [];
@@ -65,24 +65,24 @@ export function setAvailableAgents(agents: DelegateAgentInfo[]): void {
 
 export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
   const listDesc = _agents.length > 0
-    ? `\n\n目前可委派代理人：\n${_agents.map(a =>
+    ? `\n\nAvailable agents:\n${_agents.map(a =>
         `  - ${a.id}${a.name !== a.id ? ` (${a.name})` : ''}${a.description ? `: ${a.description}` : ''}`
       ).join('\n')}`
-    : '\n\n目前無可委派代理人（Orchestrator 不可用或尚未註冊）';
+    : '\n\nNo agents are currently available for delegation.';
 
   return {
     name: 'delegate_agent',
-    label: '委派給其他代理人',
-    description: `將任務委派給指定的專業代理人，等待其完成後回傳結果。${listDesc}`,
+    label: 'Delegate to agent',
+    description: `Delegates a task to a selected specialist agent and waits for its result.${listDesc}`,
     parameters: Type.Object({
       toAgentId: Type.String({
-        description: `目標代理人 ID${_agents.length > 0 ? `（${_agents.map(a => a.id).join('/')}）` : ''}`,
+        description: `Target agent ID${_agents.length > 0 ? ` (${_agents.map(a => a.id).join('/')})` : ''}.`,
       }),
-      prompt: Type.String({ description: '要傳給目標代理人的任務描述，用繁體中文說明你希望他完成什麼' }),
+      prompt: Type.String({ description: 'Self-contained task instructions for the target agent.' }),
       shareFileIds: Type.Optional(Type.Array(Type.String(), {
-        description: '要同步給目標代理人的檔案 ID（Pi 端的 fileId）',
+        description: 'Optional uploaded-file IDs to make available to the target agent.',
       })),
-      timeoutMs: Type.Optional(Type.Number({ description: `等待逾時（毫秒），預設 ${DELEGATE_TIMEOUT_MS / 1000} 秒` })),
+      timeoutMs: Type.Optional(Type.Number({ description: `Timeout in milliseconds. Defaults to ${DELEGATE_TIMEOUT_MS / 1000} seconds.` })),
     }),
     async execute(_toolCallId, params, signal, onUpdate) {
       const p = params as { toAgentId: string; prompt: string; shareFileIds?: string[]; timeoutMs?: number };
@@ -96,10 +96,10 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
           `delegate:blocked_by_status previous=${gate.agentId} status=${gate.report.status} next=${p.toAgentId}`);
         return {
           content: text(
-            `本回合不能繼續委派給「${p.toAgentId}」。` +
-            `前一位代理人「${gate.agentId}」目前狀態為 ${gate.report.status}：` +
-            `${gate.report.remaining ?? gate.report.summary}。` +
-            '請 Main 先詢問使用者要繼續目前代理人或進入下一位代理人。'
+            `Cannot delegate to ${p.toAgentId} again in this turn. ` +
+            `The previous agent ${gate.agentId} reported ${gate.report.status}: ` +
+            `${gate.report.remaining ?? gate.report.summary}. ` +
+            'Ask the user whether to continue with the current agent or move to another agent.'
           ),
           details: { isError: true, blockedByDelegateStatus: gate.report },
         };
@@ -109,7 +109,7 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
       const knownAgents = await _fetchKnownAgents();
       if (knownAgents.length > 0 && !knownAgents.some(a => a.id === p.toAgentId)) {
         agentLog('WARN', fromSessionId, `delegate:agent_not_found id=${p.toAgentId} known=[${knownAgents.map(a => a.id).join(',')}]`);
-        return { content: text(`委派失敗：代理人 "${p.toAgentId}" 不存在或未啟動`), details: { isError: true } };
+        return { content: text(`Delegation failed: agent "${p.toAgentId}" is unavailable or not registered.`), details: { isError: true } };
       }
 
       // 每次委派生成唯一 traceId，串接 orchestrator 全鏈 log
@@ -149,7 +149,7 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
         if (!resp.ok || !resp.body) {
           const body = await resp.text().catch(() => '');
           agentLog('WARN', fromSessionId, `delegate:fail to=${p.toAgentId} http=${resp.status}`);
-          return { content: text(`委派失敗：HTTP ${resp.status} — ${body}`), details: { isError: true } };
+          return { content: text(`Delegation failed: HTTP ${resp.status} — ${body}`), details: { isError: true } };
         }
 
         // ── 解析 SSE 串流，把子代理人事件轉為 onUpdate 進度 ───────────────────
@@ -205,7 +205,7 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
                   }
                 }
                 if (evt.type === 'delegation_error' || evt.type === 'agent_error' || evt.type === 'error') {
-                  delegationError = String(evt.message ?? evt.errorMessage ?? '錯誤');
+                  delegationError = String(evt.message ?? evt.errorMessage ?? 'Unknown error');
                 }
               } catch { /* skip malformed */ }
             }
@@ -219,40 +219,40 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
         if (delegationError !== null) {
           agentLog('ERROR', fromSessionId, `delegate:error to=${p.toAgentId} traceId=${traceId} error="${delegationError}"`);
           // 若對話已有部分結果，附帶回傳；否則單純回傳錯誤
-          const partialNote = result.trim() ? `\n\n部分結果：${result}` : '';
-          return { content: text(`委派失敗：${delegationError}${partialNote}`), details: { isError: true } };
+          const partialNote = result.trim() ? `\n\nPartial result: ${result}` : '';
+          return { content: text(`Delegation failed: ${delegationError}${partialNote}`), details: { isError: true } };
         }
         if (!result.trim() && !delegationPaused && !delegateStatus) {
           agentLog('WARN', fromSessionId, `delegate:empty to=${p.toAgentId}`);
-          return { content: text('（代理人無回覆內容）'), details: { isError: false } };
+          return { content: text('(The delegated agent returned no response content.)'), details: { isError: false } };
         }
         // delegateStatus 在 SSE data callback 中賦值；建立明確快照供 TS 控制流分析。
         const pausedSnapshot = delegationPaused as { reason: string; instruction?: string } | null;
         const submittedDelegateStatus = (delegateStatus ?? (pausedSnapshot ? {
           status: 'needs_confirmation',
-          summary: `${p.toAgentId} 已保存目前進度，因執行政策暫停。`,
-          remaining: `以相同 session 接續原委派工作（原因：${pausedSnapshot.reason}）。`,
+          summary: `${p.toAgentId} saved its current progress and paused due to execution policy.`,
+          remaining: `Resume the original delegated work in the same session (reason: ${pausedSnapshot.reason}).`,
         } : {
           status: 'needs_confirmation',
-          summary: `${p.toAgentId} 已回覆工作結果，但未成功提交委派狀態。`,
-          remaining: '必須由原委派代理人以 delegate_status 補交有效的結構化狀態。',
+          summary: `${p.toAgentId} returned work output but did not submit a valid delegation status.`,
+          remaining: 'The original delegated agent must submit a valid structured report through delegate_status.',
         })) as DelegateStatusReport;
         const finalDelegateStatus = submittedDelegateStatus
           ? normalizeDelegateStatusReport(submittedDelegateStatus)
           : null;
         if (finalDelegateStatus && toolCallAfterDelegateStatus) {
           finalDelegateStatus.status = 'needs_confirmation';
-          finalDelegateStatus.remaining = 'delegate_status 之後仍有其他工具呼叫，該狀態不是最後交接結果。';
+          finalDelegateStatus.remaining = 'Another tool was called after delegate_status, so the submitted status was not the final handoff.';
         }
         if (finalDelegateStatus && finalDelegateStatus.status === 'needs_confirmation') {
           _delegationTurnGates.set(fromSessionId, { agentId: p.toAgentId, report: finalDelegateStatus });
           return {
             content: text(
               `${result}\n\n---\n` +
-              `[委派狀態：需要確認]\n` +
-              `已完成：${finalDelegateStatus.summary}\n` +
-              `尚未處理：${finalDelegateStatus.remaining ?? '未提供'}\n` +
-              `請詢問使用者要繼續目前代理人、改交下一位代理人或停止。\n本回合不得再呼叫 delegate_agent。`
+              `[Delegation status: confirmation required]\n` +
+              `Completed: ${finalDelegateStatus.summary}\n` +
+              `Remaining: ${finalDelegateStatus.remaining ?? 'Not provided'}\n` +
+              `Ask the user whether to continue with this agent, move to another agent, or stop. Do not call delegate_agent again in this turn.`
             ),
             details: { delegationStatus: finalDelegateStatus, requiresMainDecision: true },
           };
@@ -268,7 +268,7 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
         };
       } catch (err: any) {
         agentLog('ERROR', fromSessionId, `delegate:exception to=${p.toAgentId} traceId=${traceId} err=${err.message}`);
-        return { content: text(`委派例外：${err.message}`), details: { isError: true } };
+        return { content: text(`Delegation exception: ${err.message}`), details: { isError: true } };
       }
     },
   };
@@ -284,10 +284,10 @@ function _handleDelegateEvent(
   const tag = `[${agentId}]`;
   switch (evt.type) {
     case 'delegation_start':
-      onUpdate?.({ content: [{ type: 'text', text: `啟動...` }] });
+      onUpdate?.({ content: [{ type: 'text', text: 'Starting...' }] });
       break;
     case 'thinking_start':
-      onUpdate?.({ content: [{ type: 'text', text: `💭 思考中...` }] });
+      onUpdate?.({ content: [{ type: 'text', text: '💭 Thinking...' }] });
       break;
     case 'tool_start':
       onUpdate?.({ content: [{ type: 'text', text: `🔧 ${evt.toolName}` }] });
@@ -314,7 +314,7 @@ function _handleDelegateEvent(
     case 'delegation_error':
     case 'agent_error':
     case 'error':
-      onUpdate?.({ content: [{ type: 'text', text: `⚠️ ${evt.message ?? evt.errorMessage ?? '錯誤'}` }] });
+      onUpdate?.({ content: [{ type: 'text', text: `⚠️ ${evt.message ?? evt.errorMessage ?? 'Unknown error'}` }] });
       break;
   }
 }

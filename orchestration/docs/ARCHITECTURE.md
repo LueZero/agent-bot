@@ -164,7 +164,7 @@ A2A 目前是節點級信任：只要 `X-A2A-Secret` 正確，Orchestrator 會�
 | 即時串流回應 | ✅ | ✅ | SSE pipe；TraceCard 顯示思考/工具/委派過程 |
 | 提示模板 | ✅ | ⏳ | Runner `/agent/prompts`；Orchestrator proxy；前端 `/` autocomplete 待實作 |
 | 壓縮 | ✅ | ✅ | **Context 保護**：Pi 內建工具使用 SDK 原生輸出限制／分頁；Runner 不通用截斷平台與專案自訂工具；對話歷史最後由 Pi library LLM 摘要壓縮。SSE 提供 `compaction_start/end`；壓縮設定與回應保留區依 `contextWindow` / `maxTokens` 縮放；詳見 [COMPACTION.md](./COMPACTION.md) |
-| 檔案上傳與下載 | ✅ | ✅ | session-bound 上傳（`/api/sessions/:id/files`）；跨主機先上傳遠端 FileService，再傳遠端有效 `/shared/...` 路徑；workspace 依 `?agentId=` 路由；成果由各代理人的 skill／專案規範決定產出區，Runner 僅提供既有檔案的 `link_workspace_file`；`SecureResourceLoader` 僅注入安全邊界 |
+| 檔案上傳與下載 | ✅ | ✅ | session-bound 上傳（`/api/sessions/:id/files`）；跨主機先上傳遠端 FileService，再傳遠端有效 `/shared/...` 路徑；workspace 依 `?agentId=` 路由；`read_shared_file` 直接讀取訊息給定路徑；`write_workspace_file` 僅寫入呼叫者指定的相對路徑並預設禁止覆寫；`link_workspace_file` 連結既有成果；工具說明不注入 system prompt |
 
 ---
 

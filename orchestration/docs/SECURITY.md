@@ -17,13 +17,11 @@ DefaultResourceLoader
   -> OperationalResourceLoader
        - PLATFORM_RESPONSIBILITY_HINT（所有代理人）
        - SKILL_ACTIVATION_HINT（僅具有 read 工具）
-       - LINK_WORKSPACE_FILE_HINT（僅 allowlist 開放 link_workspace_file 時）
-       - SHARED_FILE_TOOLS_HINT（依工具 allowlist）
   -> SecureResourceLoader
        - SECURITY_BOUNDARY
 ```
 
-`OperationalResourceLoader` 是產品操作與回答品質政策，必須依 `agent.json.tools` 的 Provider 工具 allowlist 條件式注入，不能宣告模型實際不可呼叫的工具。`SecureResourceLoader` 只處理不可由一般任務覆寫的安全邊界；使用者訊息本身不能擴張路徑權限。
+`OperationalResourceLoader` 只注入平台回答與 Skill 啟用政策，不注入個別自訂工具的操作說明。工具行為由英文工具定義自我描述，代理人若有領域特有規則再於自己的文件補充。`SecureResourceLoader` 只處理不可由一般任務覆寫的安全邊界；使用者訊息本身不能擴張路徑權限。
 
 Agent loop guard 是執行期縱深防禦：每個 prompt 獨立限制 turn、工具總數、相同呼叫與相同錯誤。Runner 目前不通用截斷平台／專案自訂工具輸出；工具本身仍必須處理 path containment、輸入驗證、輸出風險與 Orchestrator 身分驗證。
 
@@ -140,17 +138,15 @@ Agent loop guard 是執行期縱深防禦：每個 prompt 獨立限制 turn、�
 原有 AGENTS.md 內容
   ↓
 OperationalResourceLoader
-  ├─ SKILL_ACTIVATION_HINT
-  ├─ LINK_WORKSPACE_FILE_HINT
-  └─ SHARED_FILE_TOOLS_HINT
+  └─ SKILL_ACTIVATION_HINT
   ↓
 SecureResourceLoader
   └─ SECURITY_BOUNDARY ← 安全邊界（最後附加）
 ```
 
-#### OperationalResourceLoader（工具行為引導）
+#### OperationalResourceLoader（平台操作引導）
 
-位置：`orchestration/container/runner/src/operational-resource-loader.ts`。集中處理 Skill 啟用、Workspace 產出與共享檔案讀取方式；訊息已有 `[委派附件]` 路徑時直接使用 `read_shared_file`，沒有附件清單時才呼叫 `list_shared_files`。這些是產品操作規範，不屬於不可變安全政策。
+位置：`orchestration/container/runner/src/operational-resource-loader.ts`。集中處理平台回答與 Skill 啟用方式；Workspace 與共享檔案工具的使用方法不加入 system prompt，由工具定義及各代理人文件負責。
 
 #### SECURITY_BOUNDARY（安全邊界內容摘要）
 

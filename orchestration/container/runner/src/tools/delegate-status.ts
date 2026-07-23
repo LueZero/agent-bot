@@ -48,29 +48,29 @@ export function normalizeDelegateStatusReport(
 export function makeDelegateStatusTool(): ToolDefinition {
   return {
     name: 'delegate_status',
-    label: '回報委派狀態',
+    label: 'Report delegation status',
     description:
-      '委派代理完成工作時只呼叫一次，回報 success（已完成）或 needs_confirmation（需要主代理或使用者確認）。' +
-      '有效回報會立即結束本次委派執行。needs_confirmation 必須說明 remaining。',
+      'Call exactly once when delegated work ends. Report success when complete, or needs_confirmation when the main agent or user must decide how to proceed. ' +
+      'A valid report terminates the delegated run immediately. needs_confirmation requires remaining.',
     parameters: Type.Object({
       status: Type.Union([
         Type.Literal('success'),
         Type.Literal('needs_confirmation'),
-      ], { description: 'success 表示完成；needs_confirmation 表示需要確認後才能繼續。' }),
-      summary: Type.String({ description: '已完成內容或目前狀況的簡短摘要。' }),
-      remaining: Type.Optional(Type.String({ description: '需要確認的事項或尚未完成內容。' })),
+      ], { description: 'success means complete; needs_confirmation means a decision is required before continuing.' }),
+      summary: Type.String({ description: 'Brief summary of completed work or the current state.' }),
+      remaining: Type.Optional(Type.String({ description: 'Decision required, blocker, or work that remains.' })),
     }),
     async execute(_toolCallId, params) {
       const report = normalizeDelegateStatusReport(params as DelegateStatusReport);
       if (!report.summary) {
         return {
-          content: [{ type: 'text' as const, text: 'summary 不可為空，請補充後重新回報一次。' }],
+          content: [{ type: 'text' as const, text: 'summary must not be empty. Add a summary and submit the report again.' }],
           details: { isError: true },
         };
       }
       if (report.status === 'needs_confirmation' && !report.remaining) {
         return {
-          content: [{ type: 'text' as const, text: 'needs_confirmation 必須提供 remaining，請補充後重新回報一次。' }],
+          content: [{ type: 'text' as const, text: 'needs_confirmation requires remaining. Describe what must be decided or completed and submit again.' }],
           details: { isError: true },
         };
       }
@@ -78,8 +78,8 @@ export function makeDelegateStatusTool(): ToolDefinition {
         content: [{
           type: 'text' as const,
           text: report.status === 'success'
-            ? '委派工作已成功完成。'
-            : '委派工作需要確認，已交回主代理處理。',
+            ? 'Delegated work completed successfully.'
+            : 'Delegated work requires confirmation and has been handed back to the main agent.',
         }],
         details: { delegateStatus: report },
         terminate: true,

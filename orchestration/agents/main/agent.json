@@ -3,7 +3,7 @@
   "name": "主要代理人",
   "description": "通用型 pi 代理人，擁有讀寫、指令執行等基本工具",
   "endpoint": "http://localhost:8001",
-  "tools": ["subagent", "read", "write", "edit", "bash", "grep", "find", "ls", "delegate_agent", "read_shared_file", "link_workspace_file"],
+  "tools": ["subagent", "read", "write", "edit", "bash", "grep", "find", "ls", "delegate_agent", "read_shared_file"],
   "provider": "github-copilot",
   "model": "gpt-4o",
   "contextWindow": 128000,

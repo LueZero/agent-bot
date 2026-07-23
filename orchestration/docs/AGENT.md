@@ -2,13 +2,15 @@
 
 本文說明如何在 `agents/<id>/` 目錄下完整配置一個 pi 代理人，涵蓋模型設定、系統提示、技能、自訂工具與容器擴充。
 
+> 檔案工具設計摘要：平台提供 `write_workspace_file` 作為未定義專用產檔流程時的通用後備能力，但工具不選擇或暗示輸出目錄；呼叫者必須依使用者要求、skill、`AGENTS.md` 或專案規範提供確切的 workspace 相對路徑。`read_shared_file` 直接讀取訊息所附的確切 `/shared/...` 路徑，平台不再提供 `list_shared_files`。各工具的 schema、label、描述與結果訊息統一使用英文，且不再透過全域 system prompt 補充工具操作方式。
+
 ---
 
 ## 平台政策與代理人文件的分界（現行設計）
 
-`AGENTS.md` 只描述該代理人的領域職責、允許範圍、專案知識與交付規格。安全邊界、平台回答職責、Skill 啟用、工具提示、agent loop 限制、sampling 與觀測日誌都由 Runner 統一提供，不應複製到各代理人的 `AGENTS.md`。
+`AGENTS.md` 只描述該代理人的領域職責、允許範圍、專案知識與交付規格。安全邊界、平台回答職責、Skill 啟用、agent loop 限制、sampling 與觀測日誌都由 Runner 統一提供，不應複製到各代理人的 `AGENTS.md`。工具特有操作方式由英文工具定義表達；代理人有額外領域需求時再自行補充。
 
-Runner 建立 session 時依序使用：Pi `DefaultResourceLoader` 載入代理人資源；`OperationalResourceLoader` 對所有代理人加入 `PLATFORM_RESPONSIBILITY_HINT`，並只在具有 `read` 時加入 `SKILL_ACTIVATION_HINT`；Workspace／共享檔案提示也只在對應工具實際註冊時加入；最後由 `SecureResourceLoader` 加入安全邊界。
+Runner 建立 session 時依序使用：Pi `DefaultResourceLoader` 載入代理人資源；`OperationalResourceLoader` 對所有代理人加入 `PLATFORM_RESPONSIBILITY_HINT`，並只在具有 `read` 時加入 `SKILL_ACTIVATION_HINT`；不注入 Workspace／共享檔案工具提示；最後由 `SecureResourceLoader` 加入安全邊界。
 
 Skill 仍由開發該代理人的團隊維護，平台不修改 Skill。新增代理人時應專注填寫職責與工具 allowlist，避免把平台規則重複寫入代理人描述。
 
@@ -294,8 +296,8 @@ export default [tool1, tool2, tool3];
 | `ls` | 列出目錄 |
 | `delegate_agent` | 委派子任務給其他代理人（系統自動注入）|
 | `delegate_status` | 委派對象回報 `success` 或 `needs_confirmation` 結構化狀態（Runner 對所有代理人自動注入）|
-| `list_shared_files` | 列出使用者已上傳的所有共享檔案（路徑＋大小）；系統自動注入 |
 | `read_shared_file` | 讀取共享檔案內容；超過 200KB 只回傳前段 |
+| `write_workspace_file` | 將內容寫入呼叫者明確指定的 workspace 相對路徑；預設不覆寫，且不決定產出目錄 |
 | `link_workspace_file` | 為已由 skill／專案檔案工具寫入指定產出區的 workspace 檔案，取得顯示標記與下載連結 |
 | `subagent` | 在容器內 spawn 子代理人進程（需安裝 `pi-subagents`，base image 已預裝）|
 

@@ -46,7 +46,7 @@ import { buildAuthStorage, buildModelRegistry, loadModel, PI_AUTH_PATH } from '.
 import { makeDelegateAgentTool, setAvailableAgents } from './tools/delegate.js';
 import { makeDelegateStatusTool } from './tools/delegate-status.js';
 import { makeReadSharedFileTool } from './tools/read-shared-file.js';
-import { makeListSharedFilesTool } from './tools/list-shared-files.js';
+import { makeWriteWorkspaceFileTool } from './tools/write-workspace-file.js';
 import { makeLinkWorkspaceFileTool } from './tools/link-workspace-file.js';
 import { initSessionManager } from './session-manager.js';
 import { createSessionRouter } from './routes/session.routes.js';
@@ -103,8 +103,8 @@ initSessionManager({
   makeToolsForSession: (sessionId, userId) => [
     makeDelegateAgentTool(sessionId),
     makeDelegateStatusTool(),
-    makeListSharedFilesTool(userId),
     makeReadSharedFileTool(userId),
+    makeWriteWorkspaceFileTool(userId),
     makeLinkWorkspaceFileTool(userId, sessionId),
   ],
 });
