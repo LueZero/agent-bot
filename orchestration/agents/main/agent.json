@@ -12,7 +12,8 @@
   "compat": {
     "supportsDeveloperRole": false,
     "supportsReasoningEffort": false,
-    "supportsStore": false
+    "supportsStore": false,
+    "maxTokensField": "max_tokens"
   },
   "a2aEnabled": true
 }

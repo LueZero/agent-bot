@@ -75,6 +75,16 @@ export function loadModel(config: AgentConfig, registry?: ModelRegistry): Return
     // 設為 true 後，pi SDK 才會依 thinkingLevel 送出 enable_thinking 參數給 LM Studio。
     // 規則：agent.json 有設 thinkingLevel（且非 "off"）→ true；否則 false（不送 thinking 參數）
     const hasThinking = !!config.thinkingLevel && config.thinkingLevel !== 'off';
+    // LM Studio's OpenAI-compatible chat endpoint expects max_tokens.
+    // The upstream SDK otherwise defaults unknown endpoints to
+    // max_completion_tokens, which LM Studio may ignore and then generate
+    // until the context window is exhausted.
+    const compat = {
+      ...config.compat,
+      ...(config.provider.toLowerCase() === 'lmstudio' && !config.compat?.maxTokensField
+        ? { maxTokensField: 'max_tokens' as const }
+        : {}),
+    };
     const customModel = {
       id:            config.model,
       name:          config.model,
@@ -86,7 +96,7 @@ export function loadModel(config: AgentConfig, registry?: ModelRegistry): Return
       cost:          { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow: config.contextWindow ?? 32768,
       maxTokens:     config.maxTokens     ?? 8192,
-      ...(config.compat ? { compat: config.compat } : {}),
+      ...(Object.keys(compat).length > 0 ? { compat } : {}),
     };
     console.log(`[runner:${AGENT_ID}] model(local)=${config.provider}/${config.model} → ${config.baseUrl}`);
     return customModel as any;
