@@ -28,17 +28,17 @@ export default defineConfig({
   customLogger: logger,
   plugins: [react()],
   server: {
-    port: 5174,
     host: true,
+    port: 5174,
     proxy: {
-      // nanoclaw-pi orchestrator (sessions / agents / ws)
+      // orchestrator (sessions / agents / ws)
       "/api/orchestration": {
         target: "http://localhost:9000",
         changeOrigin: true,
         ws: true,
         rewrite: (path) => path.replace(/^\/api\/orchestration/, ""),
       },
-      // nanoclaw-pi-api (members / auth / permissions)
+      // api (members / auth / permissions)
       "/api": {
         target: "http://localhost:8000",
         changeOrigin: true,

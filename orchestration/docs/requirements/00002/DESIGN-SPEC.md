@@ -549,4 +549,4 @@ Context bar 下方分兩列：
 - Finalization：`final-response-guard-extension` 只承擔最後工具邊界判定、一次受控補答與補答工具阻擋；失敗回傳 `EMPTY_FINAL_RESPONSE`。
 - 前台 reload 狀態還原：activity service、stats DTO、Web rehydration 與單元測試已完成。
 - 自動驗證：Runner build 與 4 個 Node tests 覆蓋 History 投影、穩定 ID、工具關聯、final 工具邊界、一次補答及 extension 責任分離；Web typecheck/build 覆蓋共用 renderer 整合。
-- 部署驗收：每個客製 Agent Dockerfile 都會在 build 時複製 `nanoclaw-pi-base`，因此基底更新後須重建該 Agent 映像，再驗收即時／F5／Agent 切換。
+- 部署驗收：每個客製 Agent Dockerfile 都會在 build 時複製 `agent-base`，因此基底更新後須重建該 Agent 映像，再驗收即時／F5／Agent 切換。

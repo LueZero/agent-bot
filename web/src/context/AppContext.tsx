@@ -1,5 +1,5 @@
 /**
- * AppContext.tsx — nanoclaw-pi-web
+ * AppContext.tsx
  * 主題切換 + orchestrator WebSocket 連線管理
  */
 import {

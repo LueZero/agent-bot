@@ -34,13 +34,13 @@ const ACTIONS: {
     id: 'start', label: 'Up', desc: 'docker compose up -d',
     icon: <Play size={14} />,
     cls: 'border-green-300 dark:border-green-700/50 text-green-700 dark:text-green-300 hover:bg-green-50 dark:hover:bg-green-900/20',
-    enableWhen: (svc) => !svc || svc.status !== 'running',
+    enableWhen: (svc) => !!svc && svc.status !== 'running',
   },
   {
     id: 'build', label: 'Build & Up', desc: 'docker compose up -d --build',
     icon: <Hammer size={14} />,
     cls: 'border-blue-300 dark:border-blue-700/50 text-blue-700 dark:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-900/20',
-    enableWhen: () => true,
+    enableWhen: (svc) => !!svc,
   },
   {
     id: 'restart', label: 'Restart', desc: 'docker compose restart',
@@ -68,6 +68,7 @@ export default function AgentsPage() {
   const [env, setEnv]               = useState<ComposeEnv>('dev')
   const [loading, setLoading]       = useState(true)
   const [error, setError]           = useState<string | null>(null)
+  const [composeError, setComposeError] = useState<string | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [mobileView, setMobileView] = useState<'list' | 'detail'>('list')
   const [pending, setPending]       = useState<Record<string, boolean>>({})
@@ -88,7 +89,11 @@ export default function AgentsPage() {
       const map: Record<string, ComposeServiceInfo> = {}
       for (const svc of result.services) map[svc.serviceId] = svc
       setComposeMap(map)
-    } catch { /* 非管理員時靜默失敗 */ }
+      setComposeError(null)
+    } catch (e) {
+      setComposeMap({})
+      setComposeError(e instanceof Error ? e.message : '無法載入 Docker Compose 狀態')
+    }
   }, [env])
 
   useEffect(() => {
@@ -204,6 +209,11 @@ export default function AgentsPage() {
       {error && (
         <div className="mb-4 rounded-xl bg-red-500/10 border border-red-200 dark:border-red-800 px-4 py-3 text-sm text-red-600 dark:text-red-400">
           {error}
+        </div>
+      )}
+      {composeError && (
+        <div className="mb-4 rounded-xl bg-amber-500/10 border border-amber-200 dark:border-amber-800 px-4 py-3 text-sm text-amber-700 dark:text-amber-400">
+          容器管理暫時無法使用：{composeError}
         </div>
       )}
 

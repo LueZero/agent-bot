@@ -1,7 +1,7 @@
 {
-  "name": "nanoclaw-pi-api",
+  "name": "api",
   "version": "1.0.0",
-  "description": "nanoclaw-pi 會員與權限管理 API",
+  "description": "API",
   "type": "module",
   "scripts": {
     "dev": "tsx watch --env-file .env src/index.ts",

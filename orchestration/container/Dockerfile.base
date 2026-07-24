@@ -1,9 +1,9 @@
-# Base Dockerfile for nanoclaw-pi agents
+# Base Dockerfile for agents
 # 使用此 Dockerfile 作為所有代理人的基礎 image
 #
 # 每個代理人可以 FROM 此 image 並安裝自己的常駐程式或工具：
 #
-#   FROM nanoclaw-pi-base:latest
+#   FROM agent-base:latest
 #   # 安裝代理人所需的額外工具
 #   RUN npm install -g my-special-tool
 #   # 或複製代理人專屬常駐程式

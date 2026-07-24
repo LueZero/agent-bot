@@ -1,6 +1,6 @@
 /**
- * napi.ts — nanoclaw-pi-web
- * 指向 /api (→ localhost:9000, nanoclaw-pi-api，members/permissions)
+ * napi.ts — web
+ * 指向 /api (→ localhost:9000, api，members/permissions)
  */
 import { STORAGE_KEYS, getStorage } from './storage'
 

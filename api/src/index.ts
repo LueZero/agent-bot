@@ -32,7 +32,7 @@ await app.register(fastifyCors, {
 
 // ── DB Init ────────────────────────────────────────────────────────────────
 await initPgSchema();
-console.log("[nanoclaw-pi-api] PG schema ready");
+console.log("[api] PG schema ready");
 
 // ── Plugins ─────────────────────────────────────────────────────────────────
 await app.register(fastifyMultipart, { limits: { fileSize: 200 * 1024 * 1024 } });
@@ -43,7 +43,7 @@ await registerMemberRoutes(app);
 // ── Health ─────────────────────────────────────────────────────────────────
 app.get("/health", async () => ({
   ok: true,
-  service: "nanoclaw-pi-api",
+  service: "api",
   uptime: process.uptime(),
 }));
 
@@ -55,7 +55,7 @@ setInterval(() => {
 // ── Start ──────────────────────────────────────────────────────────────────
 try {
   await app.listen({ port: config.port, host: config.host });
-  console.log(`[nanoclaw-pi-api] Listening on ${config.host}:${config.port}`);
+  console.log(`[api] Listening on ${config.host}:${config.port}`);
 } catch (err) {
   app.log.error(err);
   await pool.end().catch(() => {});

@@ -65,7 +65,7 @@ interface GroupInfo {
 // ── API helpers ───────────────────────────────────────────────────────────────
 
 function getBase() {
-  // nanoclaw-pi-web: /api proxy → localhost:9000 (nanoclaw-pi-api)
+  // web: /api proxy → localhost:9000 (api)
   return ''
 }
 

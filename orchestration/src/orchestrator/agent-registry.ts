@@ -58,12 +58,12 @@ export class AgentRegistry {
       }
 
       // 在 Docker 容器內（/.dockerenv 存在），localhost endpoint 無法連到其他容器
-      // 按命名慣例自動改寫：nanoclaw-agent-{id}:3000
+      // 按命名慣例自動改寫：agent-{id}:3000
       // 本機 npm run dev 時不觸發，agent.json 原始 URL 照用
       if (def.endpoint?.includes('localhost')) {
         const inDocker = await fs.access('/.dockerenv').then(() => true).catch(() => false);
         if (inDocker) {
-          def.endpoint = `http://nanoclaw-agent-${def.id}:9999`;
+          def.endpoint = `http://agent-${def.id}:9999`;
           console.log(`[AgentRegistry] Docker mode: rewrite endpoint for ${def.id} → ${def.endpoint}`);
         }
       }
@@ -168,7 +168,7 @@ export class AgentRegistry {
   imageName(agentId: string): string {
     const def = this.get(agentId);
     if (def?.image) return def.image;
-    // 預設：nanoclaw-pi-agent-<agentId>:latest
-    return `nanoclaw-pi-agent-${agentId}:latest`;
+    // 預設：agent-<agentId>:latest
+    return `agent-${agentId}:latest`;
   }
 }

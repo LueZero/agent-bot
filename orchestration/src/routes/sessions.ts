@@ -132,7 +132,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     return res.status(400).json({ error: `Agent "${agentId}" has no endpoint configured` });
   });
 
-  // 列出使用者的所有 session（回傳 id 以相容 nanoclaw-pi-web）
+  // 列出使用者的所有 session（回傳 id 以相容 web）
   router.get('/', (req, res) => {
     const userId = getUserId(req);
     const agentIdFilter = req.query.agentId as string | undefined;
@@ -198,7 +198,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     res.json({ ok: true });
   });
 
-  // ── REST 訊息介面（供 nanoclaw-pi-web ChatPage 使用）────────────────────────
+  // ── REST 訊息介面（供 web ChatPage 使用）────────────────────────
 
   // 取得訊息歷史（從 agent runner 讀取，若不可用則回傳空陣列）
   // ?agentId= 可指定特定代理人（委派 session 每個代理人有各自的 JSONL）

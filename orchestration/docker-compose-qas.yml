@@ -1,4 +1,4 @@
-# nanoclaw-pi Docker Compose
+# Docker Compose
 #
 # 新架構：每個 agent 是獨立的 HTTP 服務，orchestrator 是純路由器
 #
@@ -8,23 +8,19 @@
 # Docker 生產模式：
 #   docker compose up -d    ← 啟動全部（orchestrator + agents）
 
-networks:
-  pi-net:
-    driver: bridge
-
 services:
   # ── Base Image（只 build，不 run）────────────────────────────────────────
   agent-base:
     build:
       context: ./container
       dockerfile: Dockerfile.base
-    image: nanoclaw-pi-base:latest
+    image: agent-base:latest
     profiles: ["build"]   # docker compose --profile build build agent-base
 
   # ── Main Agent Runner（port 8001）──────────────────────────────────────
   agent-main:
-    image: nanoclaw-pi-base:latest
-    container_name: nanoclaw-agent-main
+    image: agent-base:latest
+    container_name: agent-main
     restart: unless-stopped
     ports:
       - "8001:9999"
@@ -41,7 +37,7 @@ services:
       - WORKSPACE_DIR=/workspace
       # 模型 / Provider 設定移至 agents/main/agent.json，不依賴 env
       # A2A 委派：Docker 部署時用內部網路名稱；本機 host 用 host.docker.internal
-      - ORCHESTRATOR_URL=${ORCHESTRATOR_URL:-http://nanoclaw-pi-orchestrator:9999}
+      - ORCHESTRATOR_URL=${ORCHESTRATOR_URL:-http://orchestrator:9999}
       - A2A_SHARED_SECRET=${A2A_SHARED_SECRET:-}
       - RUNNER_LOGS_DIR=/logs/agents/main
       - RUNNER_LOG_FULL_PROVIDER_REQUESTS=${RUNNER_LOG_FULL_PROVIDER_REQUESTS:-false}
@@ -60,8 +56,6 @@ services:
       - ./logs/agents:/logs/agents
       # GitHub Copilot OAuth 認證（掛載整個目錄，讓 lockfile 可建立 .lock）
       - ${USERPROFILE}/.pi/agent:/home/node/.pi/agent
-    networks:
-      - pi-net
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:9999/health"]
       interval: 30s
@@ -73,28 +67,33 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.orchestrator
-    container_name: nanoclaw-orchestrator
+    container_name: orchestrator
     restart: unless-stopped
     ports:
       - "${PORT:-9000}:9999"
     environment:
       - NODE_ENV=production
+      - DEPLOY_ENV=qas
+      - COMPOSE_DIR=${ORCHESTRATION_HOST_DIR:-/workspace/orchestration}
       - PORT=9999
       - JWT_SECRET=${JWT_SECRET:?JWT_SECRET is required}
       - A2A_SHARED_SECRET=${A2A_SHARED_SECRET:?A2A_SHARED_SECRET is required}
-      # MEMBER_JWT_SECRET 必須與 nanoclaw-pi-api 的 MEMBER_JWT_SECRET 相同
+      # MEMBER_JWT_SECRET 必須與 api 的 MEMBER_JWT_SECRET 相同
       # 用來驗證 api 簽發的會員 JWT；未設定時 fallback 到 JWT_SECRET
       - MEMBER_JWT_SECRET=${MEMBER_JWT_SECRET:-}
       - API_KEY=${API_KEY:-}
       - ORCHESTRATOR_BASE_URL=${ORCHESTRATOR_BASE_URL:-http://localhost:9000}
     volumes:
+      # 僅 Orchestrator 取得 Docker 管理能力；需搭配 admin API 權限。
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Linux 容器管理模式請設定 ORCHESTRATION_HOST_DIR 為主機絕對路徑，
+      # 並掛到容器內相同路徑，確保 Docker daemon 能解析 Compose bind mounts。
+      - ${ORCHESTRATION_HOST_DIR:-.}:${ORCHESTRATION_HOST_DIR:-/workspace/orchestration}:ro
       # Session metadata (sessions.json) → data/sessions/（與本機 dev 共用，前台統一查詢）
       - ./data/sessions:/app/data/sessions
       # 工作區
       - ./data/workspace:/app/data/workspace
       - ./agents:/app/agents:ro
-    networks:
-      - pi-net
     depends_on:
       - agent-main
     healthcheck:

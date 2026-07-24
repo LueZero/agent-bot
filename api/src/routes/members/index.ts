@@ -481,7 +481,7 @@ export async function registerMemberRoutes(app: FastifyInstance): Promise<void> 
 
     await verifyMemberJwt(request, reply);
     if (!request.member) return;
-
+       
     if (request.member.isAdmin) return;
 
     const perm = await resolveMemberAgentPermissionForFolder(request.member.sub, folder);
@@ -508,9 +508,9 @@ export async function requireGroupChat(
   }
 }
 
-// ── WebSocket 權限異動通知（pi-api 無 WS，空實作）────────────────────────────────────
+// ── WebSocket 權限異動通知（api 無 WS，空實作）────────────────────────────────────
 
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
 function broadcastPermissionChanged(_memberId: string): void {
-  // no-op in nanoclaw-pi-api (no WebSocket)
+  // no-op in api (no WebSocket)
 }

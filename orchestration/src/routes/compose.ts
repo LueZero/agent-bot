@@ -25,13 +25,14 @@ import type { Request, Response, NextFunction } from 'express';
 const execFileAsync = promisify(execFile);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-/** docker-compose.yml 所在目錄（orchestration 根目錄） */
-const COMPOSE_DIR = path.resolve(__dirname, '..', '..');
+/** docker-compose.yml 所在目錄（容器部署時由唯讀 bind mount 提供） */
+const COMPOSE_DIR = process.env.COMPOSE_DIR
+  ? path.resolve(process.env.COMPOSE_DIR)
+  : path.resolve(__dirname, '..', '..');
 
 // ── 允許操作的 service 名稱（排除 agent-base 與 orchestrator）──────────────
 const ALLOWED_SERVICES = new Set([
-  'agent-main',
-  'agent-*'
+  'agent-main'
 ]);
 
 // ── compose 環境 → compose 檔案名稱 ─────────────────────────────────────────
@@ -41,10 +42,11 @@ const COMPOSE_FILES: Record<string, string> = {
   prod: 'docker-compose-prod.yml',
 };
 
-// ── serviceId → container name（固定命名慣例 nanoclaw-agent-{id}）──────────
+const defaultComposeEnv = (): string => process.env.DEPLOY_ENV ?? 'dev';
+
+// ── serviceId → container name ───────────────────────────────────────────
 function containerName(serviceId: string): string {
-  const shortId = serviceId.replace(/^agent-/, '');
-  return `nanoclaw-agent-${shortId}`;
+  return serviceId;
 }
 
 // ── 管理員中介層（roles 陣列含 'admin' 才通過）────────────────────────────
@@ -122,7 +124,7 @@ export function buildComposeRouter() {
 
   // ── GET /api/compose/services?env=dev ──────────────────────────────────────
   router.get('/services', async (req, res) => {
-    const env = (req.query.env as string) ?? 'dev';
+    const env = (req.query.env as string) ?? defaultComposeEnv();
     if (!COMPOSE_FILES[env]) {
       return res.status(400).json({ error: `Invalid env "${env}". Allowed: dev, qas, prod` });
     }
@@ -149,7 +151,7 @@ export function buildComposeRouter() {
   // docker compose up -d --no-build <service>（啟動已存在的 image，不重新 build）
   router.post('/services/:serviceId/start', async (req, res) => {
     const { serviceId } = req.params;
-    const env = (req.body?.env as string) ?? 'dev';
+    const env = (req.body?.env as string) ?? defaultComposeEnv();
     if (!ALLOWED_SERVICES.has(serviceId))
       return res.status(400).json({ error: `Service "${serviceId}" not in allowlist` });
     if (!COMPOSE_FILES[env])
@@ -169,7 +171,7 @@ export function buildComposeRouter() {
   // docker compose stop <service>（停止但保留容器）
   router.post('/services/:serviceId/stop', async (req, res) => {
     const { serviceId } = req.params;
-    const env = (req.body?.env as string) ?? 'dev';
+    const env = (req.body?.env as string) ?? defaultComposeEnv();
     if (!ALLOWED_SERVICES.has(serviceId))
       return res.status(400).json({ error: `Service "${serviceId}" not in allowlist` });
     if (!COMPOSE_FILES[env])
@@ -189,7 +191,7 @@ export function buildComposeRouter() {
   // docker compose restart <service>
   router.post('/services/:serviceId/restart', async (req, res) => {
     const { serviceId } = req.params;
-    const env = (req.body?.env as string) ?? 'dev';
+    const env = (req.body?.env as string) ?? defaultComposeEnv();
     if (!ALLOWED_SERVICES.has(serviceId))
       return res.status(400).json({ error: `Service "${serviceId}" not in allowlist` });
     if (!COMPOSE_FILES[env])
@@ -209,7 +211,7 @@ export function buildComposeRouter() {
   // docker compose stop + rm -f（停止並移除容器）
   router.post('/services/:serviceId/down', async (req, res) => {
     const { serviceId } = req.params;
-    const env = (req.body?.env as string) ?? 'dev';
+    const env = (req.body?.env as string) ?? defaultComposeEnv();
     if (!ALLOWED_SERVICES.has(serviceId))
       return res.status(400).json({ error: `Service "${serviceId}" not in allowlist` });
     if (!COMPOSE_FILES[env])
@@ -232,7 +234,7 @@ export function buildComposeRouter() {
   // docker compose up -d --build <service>（重新 build image 後啟動）
   router.post('/services/:serviceId/build', async (req, res) => {
     const { serviceId } = req.params;
-    const env = (req.body?.env as string) ?? 'dev';
+    const env = (req.body?.env as string) ?? defaultComposeEnv();
     if (!ALLOWED_SERVICES.has(serviceId))
       return res.status(400).json({ error: `Service "${serviceId}" not in allowlist` });
     if (!COMPOSE_FILES[env])
@@ -257,7 +259,7 @@ export function buildComposeRouter() {
   router.post('/services/:serviceId/stream', (req, res) => {
     const { serviceId } = req.params;
     const action = (req.body?.action as string) ?? '';
-    const env    = (req.body?.env as string) ?? 'dev';
+    const env    = (req.body?.env as string) ?? defaultComposeEnv();
 
     if (!ALLOWED_SERVICES.has(serviceId))
       return res.status(400).json({ error: `Service "${serviceId}" not in allowlist` });

@@ -112,7 +112,7 @@ function saveAuthJson(authPath, data) {
 }
 
 async function main() {
-  console.log("=== nanoclaw-pi GitHub Copilot 登入 ===\n");
+  console.log("=== GitHub Copilot 登入 ===\n");
   
   // 1. 啟動 Device Code Flow
   console.log("正在啟動 GitHub Device Code OAuth...");

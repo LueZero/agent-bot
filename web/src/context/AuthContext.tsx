@@ -1,5 +1,5 @@
 /**
- * AuthContext.tsx — nanoclaw-pi-web
+ * AuthContext.tsx
  * 會員 JWT 認證，API 指向 /api/orchestration (→ localhost:9000)
  */
 import {

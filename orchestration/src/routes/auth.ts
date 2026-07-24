@@ -14,7 +14,7 @@ function signHmacJwt(payload: object, secret: string): string {
 /**
  * POST /auth/token
  * Body: { apiKey: string, admin?: boolean }
- * 回傳 30 天有效的 JWT，前台可存入 localStorage('nanoclaw_member_token')
+ * 回傳 30 天有效的 JWT，前台存入集中管理的 localStorage token key
  * admin: true → roles 含 'admin'（需搭配正確 apiKey）
  */
 router.post('/token', (req, res) => {

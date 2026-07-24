@@ -1,7 +1,7 @@
 -- ═══════════════════════════════════════════════════════════════════════════
--- nanoclaw-pi 任務排程 PostgreSQL Schema
--- 依賴：nanoclaw-api-main init-pg.sql 中的 member / member_group_agent_perm
--- 執行方式: psql -h <host> -U postgres -d xxx -f init-pg.sql
+-- 任務排程 PostgreSQL Schema
+-- 依賴：main init-pg.sql 中的 member / member_group_agent_perm
+-- 執行方式: psql -h <host> -U postgres -d iotclaw -f init-pg.sql
 -- ═══════════════════════════════════════════════════════════════════════════
 
 -- ═══════════════════════════════════════════════════════════════════════════
@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS scheduled_task (
   -- 任務擁有者的 userId string（對應 JWT payload.userId / sub，方便查詢）
   owner_user_key  TEXT NOT NULL,
 
-  -- 目標代理人（對應 agents/ 目錄名稱，例如 'main'）
+  -- 目標代理人（對應 agents/ 目錄名稱，例如 'main', 'ams'）
   agent_id        TEXT NOT NULL,
   -- agent group_folder（對應 member_group_agent_perm.group_folder，用來做存取控制）
   agent_folder    TEXT NOT NULL,
@@ -92,7 +92,7 @@ CREATE INDEX IF NOT EXISTS idx_stask_folder    ON scheduled_task(agent_folder);
 CREATE INDEX IF NOT EXISTS idx_stask_status    ON scheduled_task(status);
 CREATE INDEX IF NOT EXISTS idx_stask_run_at    ON scheduled_task(run_at) WHERE run_at IS NOT NULL;
 
-COMMENT ON TABLE scheduled_task IS 'nanoclaw-pi 任務排程定義';
+COMMENT ON TABLE scheduled_task IS '任務排程定義';
 
 -- ═══════════════════════════════════════════════════════════════════════════
 -- 3. 任務執行記錄表（task_run）
@@ -138,7 +138,7 @@ CREATE INDEX IF NOT EXISTS idx_trun_task_id    ON task_run(task_id);
 CREATE INDEX IF NOT EXISTS idx_trun_status     ON task_run(status);
 CREATE INDEX IF NOT EXISTS idx_trun_triggered  ON task_run(triggered_at DESC);
 
-COMMENT ON TABLE task_run IS 'nanoclaw-pi 任務每次執行記錄';
+COMMENT ON TABLE task_run IS '任務每次執行記錄';
 
 -- ═══════════════════════════════════════════════════════════════════════════
 -- 4. updated_at 自動更新 trigger
@@ -294,4 +294,4 @@ CREATE INDEX IF NOT EXISTS idx_insight_status    ON session_insight(status);
 CREATE INDEX IF NOT EXISTS idx_insight_score     ON session_insight(score DESC) WHERE status = 'public';
 CREATE INDEX IF NOT EXISTS idx_insight_created   ON session_insight(created_at DESC);
 
-COMMENT ON TABLE session_insight IS 'nanoclaw-pi 對話洞察：AI 分析摘要與排行榜資料';
+COMMENT ON TABLE session_insight IS '對話洞察：AI 分析摘要與排行榜資料';

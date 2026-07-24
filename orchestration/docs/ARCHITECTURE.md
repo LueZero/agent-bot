@@ -21,12 +21,12 @@
 ```
 pi/web  (${WEB_PORT:-15174} Vite dev / Docker: 80)
         │
-        ├─ /api/*                  → pi/api  (${API_PORT:-18000})    [會員/JWT]
+        ├─ /api/*                  → pi/api  (${API_PORT:-8000})    [會員/JWT]
         └─ /api/orchestration/*    → Orchestrator                   [代理人/會話]
                Vite proxy / nginx proxy: strip /api/orchestration prefix
                         │
                         ▼
-         Orchestrator  (本機: ${PORT:-9000} / Docker host: ${PORT:-19000} / container: 9999)
+         Orchestrator  (本機: ${PORT:-9000} / Docker host: ${PORT:-9000} / container: 9999)
           ├── AgentRegistry     ← 掃描 agents/ 目錄，載入 agent.json
           ├── SessionStore      ← data/sessions/sessions.json（metadata only）
           ├── FileService       ← data/workspace/uploads/<userId>/
@@ -41,7 +41,7 @@ pi/web  (${WEB_PORT:-15174} Vite dev / Docker: 80)
 ```
 
 > **Docker 模式 endpoint 自動改寫**：AgentRegistry 在偵測到 `/.dockerenv` 時，
-> 將 `localhost` endpoint 自動改寫為 `http://nanoclaw-agent-{id}:9999`（Bridge 網路內部名稱）。
+> 將 `localhost` endpoint 自動改寫為 `http://agent-{id}:9999`（Bridge 網路內部名稱）。
 
 ---
 
@@ -50,8 +50,8 @@ pi/web  (${WEB_PORT:-15174} Vite dev / Docker: 80)
 | 服務 | 本機開發 port | Docker host port | 容器內 port |
 |------|-------------|-----------------|------------|
 | web | `${WEB_PORT:-15174}`（Vite dev server）| `${WEB_PORT:-15174}:80`（nginx）| `80` |
-| api | `${API_PORT:-18000}` | `${API_PORT:-18000}` | 同左 |
-| orchestrator | `${PORT:-9000}` | `${PORT:-19000}` | `9999` |
+| api | `${API_PORT:-18000}` | `${API_PORT:-8000}` | 同左 |
+| orchestrator | `${PORT:-9000}` | `${PORT:-9000}` | `9999` |
 | agent-main | `agent.json → endpoint` | `10001` | `9999` |
 | agent-example-a | `agent.json → endpoint` | `10002` | `9999` |
 | agent-example-b | `agent.json → endpoint` | `10003` | `9999` |
@@ -59,7 +59,7 @@ pi/web  (${WEB_PORT:-15174} Vite dev / Docker: 80)
 
 > **本機開發**：Orchestrator 讀取 `PORT` env，預設 `9000`。  
 > **Docker 部署**：orchestrator host port 由 `${PORT:-19000}` 決定，容器內固定 `9999`。  
-> **Agent endpoint**：從 `agents/<id>/agent.json` 的 `endpoint` 欄位讀取，本機開發可自訂，Docker 模式下自動改寫為 `http://nanoclaw-agent-{id}:9999`。
+> **Agent endpoint**：從 `agents/<id>/agent.json` 的 `endpoint` 欄位讀取，本機開發可自訂，Docker 模式下自動改寫為 `http://agent-{id}:9999`。
 
 ---
 
@@ -328,13 +328,13 @@ RUNNER_LOGS_DIR/<agentId>-provider-requests-YYYY-MM-DD.jsonl
 | 服務 | 容器名稱 | Host Port | 容器 Port | 薄註 |
 |------|---------|-----------|---------|------|
 | `agent-base` | —（build only）| — | — | |
-| `agent-main` | `nanoclaw-agent-main` | `10001` | `9999` | |
-| `agent-example-a` | `nanoclaw-agent-example-a` | `10002` | `9999` | 範例專業代理人 |
-| `agent-example-b` | `nanoclaw-agent-example-b` | `10003` | `9999` | 範例專業代理人 |
+| `agent-main` | `agent-main` | `10001` | `9999` | |
+| `agent-example-a` | `agent-example-a` | `10002` | `9999` | 範例專業代理人 |
+| `agent-example-b` | `agent-example-b` | `10003` | `9999` | 範例專業代理人 |
 | `agent-remote` | 依遠端部署命名 | 依環境決定 | `9999` | 跨主機選用 |
-| `orchestrator` | `nanoclaw-orchestrator` | `${PORT:-19000}` | `9999` | |
-| `api` | `nanoclaw-api` | `${API_PORT:-18000}` | `${API_PORT:-18000}` | 独立 compose |
-| `web` | `nanoclaw-web` | `${WEB_PORT:-15174}` | `80` | 独立 compose |
+| `orchestrator` | `orchestrator` | `${PORT:-9000}` | `9999` | |
+| `api` | `api` | `${API_PORT:-8000}` | `${API_PORT:-8000}` | 独立 compose |
+| `web` | `web` | `${WEB_PORT:-15174}` | `80` | 独立 compose |
 
 ### Volume Bind-Mount
 
@@ -449,7 +449,7 @@ Orchestrator：
 | `AGENT_DIR` | `./agent-config` | `agent.json` / `AGENTS.md` 目錄 |
 | `SESSIONS_DIR` | `./sessions` | JSONL 對話檔目錄 |
 | `WORKSPACE_DIR` | `./workspace` | 工作目錄（agent 可讀寫）|
-| `ORCHESTRATOR_URL` | `http://nanoclaw-pi-orchestrator:9999`（Docker）/ `http://localhost:9000`（本機）| A2A 回呼 Orchestrator URL；容器內偵測到 `localhost` 且在 Docker 中時自動改寫為 `host.docker.internal` |
+| `ORCHESTRATOR_URL` | `http://orchestrator:9000`（Docker）/ `http://localhost:9000`（本機）| A2A 回呼 Orchestrator URL；容器內偵測到 `localhost` 且在 Docker 中時自動改寫為 `host.docker.internal` |
 | `A2A_SHARED_SECRET` | `dev-a2a-secret` | A2A 鑑權密鑰（需與 Orchestrator 一致）|
 | `RUNNER_LOGS_DIR` | `/logs/agents/<agentId>` | Agent 事件日誌目錄；Docker Compose 會為每個 agent 指定獨立子資料夾 |
 | `RUNNER_LOG_FULL_PROVIDER_REQUESTS` | `false` | 除錯開關；開啟後將送往模型前的完整 payload 寫入獨立 JSONL。包含完整 system prompt、messages、tools 與 sampling；常見密鑰欄位會遮蔽。生產環境應保持關閉 |

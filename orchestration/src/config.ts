@@ -11,7 +11,7 @@ export const HOST = process.env.HOST ?? '0.0.0.0';
 
 // ── Auth ───────────────────────────────────────────────────────────────────
 export const JWT_SECRET = process.env.JWT_SECRET ?? 'dev-secret-change-me';
-// MEMBER_JWT_SECRET：用來驗證 nanoclaw-pi-api 簽發的會員 JWT（HS256）
+// MEMBER_JWT_SECRET：用來驗證 api 簽發的會員 JWT（HS256）
 // 若未設定則回退到 JWT_SECRET（兩邊 secret 相同時可省略）
 export const MEMBER_JWT_SECRET = process.env.MEMBER_JWT_SECRET ?? JWT_SECRET;
 // API_KEY：前台可直接以 Bearer <API_KEY> 存取，或用 POST /auth/token 換 JWT
@@ -93,7 +93,7 @@ export const CONTAINER_SESSION_DIR = '/sessions';
 export const CONTAINER_WORKSPACE_DIR = '/workspace';
 
 // ── PostgreSQL (Scheduler) ──────────────────────────────────────────────────
-// 比照 nanoclaw-api-main 使用分離的 DB_* 環境變數
+// 比照 api-main 使用分離的 DB_* 環境變數
 export const PG_CONFIG = {
   host:     process.env.DB_HOST     ?? '192.168.71.29',
   port:     parseInt(process.env.DB_PORT ?? '5432', 10),

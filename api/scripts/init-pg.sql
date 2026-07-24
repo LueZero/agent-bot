@@ -84,7 +84,7 @@ CREATE INDEX IF NOT EXISTS idx_mgpp_group ON member_group_page_perm(group_id);
 --   'members'          → /members
 
 -- ═══════════════════════════════════════════════════════════════════════════
--- 5. 群組代理人權限（per RBAC-group × per nanoclaw-group-folder）
+-- 5. 群組代理人權限（per RBAC-group × per group-folder）
 -- ═══════════════════════════════════════════════════════════════════════════
 CREATE TABLE IF NOT EXISTS member_group_agent_perm (
   group_id            UUID NOT NULL REFERENCES member_group(id) ON DELETE CASCADE,

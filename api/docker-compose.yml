@@ -1,4 +1,4 @@
-# nanoclaw-pi-api — 獨立啟動
+# 獨立啟動
 #
 # 使用方式：
 #   cp .env.example .env   # 第一次使用
@@ -12,15 +12,18 @@ name: orchestration
 services:
   api:
     build: .
-    image: nanoclaw-api:latest
-    container_name: nanoclaw-api
+    image: api:latest
+    container_name: api
     restart: unless-stopped
     ports:
       - "${API_PORT:-8000}:${API_PORT:-8000}"
     env_file:
       - .env
+    volumes:
+      # /api/containers 透過 Dockerode 讀取主機容器狀態。
+      - /var/run/docker.sock:/var/run/docker.sock
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:$${API_PORT:-8000}/api/members || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://localhost:$${API_PORT:-18000}/api/members || exit 1"]
       interval: 30s
       timeout: 10s
       retries: 3

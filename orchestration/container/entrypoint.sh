@@ -18,7 +18,7 @@ mkdir -p "${WORKSPACE_DIR:-/workspace}" "${SESSIONS_DIR:-/sessions}" /shared "$R
 # /shared 也一併修正：volume 掛載後可能為 root 所有，導致 node user 無法讀取共享檔
 chown -R node:node "${WORKSPACE_DIR:-/workspace}" "${SESSIONS_DIR:-/sessions}" /shared "$RUNNER_LOGS" 2>/dev/null || true
 
-echo "[entrypoint] Starting nanoclaw-pi agent runner..."
+echo "[entrypoint] Starting agent runner..."
 echo "[entrypoint] Agent: ${AGENT_ID:-unknown}, Port: ${PORT:-3000}"
 echo "[entrypoint] AGENT_DIR: ${AGENT_DIR:-/agent-config}"
 

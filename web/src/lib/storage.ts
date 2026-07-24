@@ -1,8 +1,8 @@
 /**
- * storage.ts — nanoclaw-pi-web
+ * storage.ts — web
  * 集中管理 localStorage key，避免硬編碼散落各處
  *
- * localStorage 以 origin 隔離，pi-web (port 5174) 與 nanoclaw-web (port 5173)
+ * localStorage 以 origin 隔離，不同 port 的 Web 應用
  * 各自獨立，不需要加命名空間前綴。
  */
 

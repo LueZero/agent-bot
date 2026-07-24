@@ -1,4 +1,4 @@
-# nanoclaw-pi-api Dockerfile
+# api Dockerfile
 # Multi-stage build: compile TypeScript → run with Node.js
 
 # ── Stage 1: Build ───────────────────────────────────────────────────────────

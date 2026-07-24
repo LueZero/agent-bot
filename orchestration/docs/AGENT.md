@@ -33,7 +33,7 @@ Skill 仍由開發該代理人的團隊維護，平台不修改 Skill。新增�
 
 1. 建立 `agents/<id>/`，加入 `agent.json`（`endpoint` 填實際 Agent Runner URL）
 2. 建立 `agents/<id>/AGENTS.md`（系統提示）
-3. 建立 `agents/<id>/Dockerfile`（`FROM nanoclaw-pi-base:latest` + 自訂擴充）
+3. 建立 `agents/<id>/Dockerfile`（`FROM agent-base:latest` + 自訂擴充）
 4. `docker-compose.yml` 新增服務（複製 `agent-main` 區塊，修改 `AGENT_ID` 與 host port）
 5. 重啟 Orchestrator（自動掃描新代理人，無需其他設定）
 
@@ -45,7 +45,7 @@ Skill 仍由開發該代理人的團隊維護，平台不修改 Skill。新增�
 agents/<id>/
 ├── agent.json           # 必填：模型、工具、基本設定
 ├── AGENTS.md            # 必填：系統提示（附加到 pi 預設 system prompt 之後）
-├── Dockerfile           # 必填：容器映像（繼承 nanoclaw-pi-base）
+├── Dockerfile           # 必填：容器映像（繼承 base）
 ├── agents/              # 選填：子代理人定義（pi-subagents 自動探索）
 │   └── <name>.md        # 子代理人定義：frontmatter + 系統提示
 ├── prompts/             # 選填：提示詞模板（/指令 快速展開）
@@ -358,11 +358,11 @@ defaultContext: fork
 
 ## Dockerfile — 容器擴充
 
-所有代理人容器繼承自 `nanoclaw-pi-base`（定義於 `container/Dockerfile.base`），只需在此基礎上追加。
+所有代理人容器繼承自 `base`（定義於 `container/Dockerfile.base`），只需在此基礎上追加。
 
 ```dockerfile
 # agents/<id>/Dockerfile
-FROM nanoclaw-pi-base:latest
+FROM agent-base:latest
 
 USER root
 
@@ -651,8 +651,8 @@ agent-my-agent:
   build:
     context: .
     dockerfile: agents/my-agent/Dockerfile
-  image: nanoclaw-my-agent:latest
-  container_name: nanoclaw-agent-my-agent
+  image: agent-my:latest
+  container_name: agent-my
   restart: unless-stopped
   ports:
     - "xxx:9999"          # host port 需與 endpoint 一致
@@ -663,7 +663,7 @@ agent-my-agent:
     - AGENT_DIR=/agent-config
     - SESSIONS_DIR=/sessions
     - WORKSPACE_DIR=/workspace
-    - ORCHESTRATOR_URL=${ORCHESTRATOR_URL:-http://nanoclaw-pi-orchestrator:9999}
+    - ORCHESTRATOR_URL=${ORCHESTRATOR_URL:-http://orchestrator:9999}
     - A2A_SHARED_SECRET=${A2A_SHARED_SECRET:-}
     - RUNNER_LOGS_DIR=/logs/agents
   volumes:
@@ -677,7 +677,7 @@ agent-my-agent:
     - pi-net
 ```
 
-> **Docker 模式 endpoint 自動改寫**：容器內偵測到 `/.dockerenv` 時，`localhost:8003` 自動改寫為 `http://nanoclaw-agent-my-agent:9999`（Bridge 網路內部名稱）。
+> **Docker 模式 endpoint 自動改寫**：容器內偵測到 `/.dockerenv` 時，`localhost:8003` 自動改寫為 `http://agent-my:9999`（Bridge 網路內部名稱）。
 
 ---
 

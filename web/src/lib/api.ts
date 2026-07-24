@@ -44,7 +44,6 @@ export interface DashboardMetrics {
   uptime: number
   memoryUsage: { total: number; used: number; free: number }
   diskUsage: { total: number; used: number; free: number; path: string }
-  nanoclaw: { running: boolean; pid?: number; uptime?: number }
   containers: { running: number; total: number }
   containerDetails?: { running: number; idle: number; stopped: number }
   cpu?: number
@@ -331,7 +330,7 @@ export interface WorkspaceFile {
   modifiedAt: number
 }
 
-// nanoclaw-pi 的 SessionRecord 用 sessionId(非 id)、createdAt 為 number
+// SessionRecord 用 sessionId(非 id)、createdAt 為 number
 // 此 helper 統一轉為 SessionListItem，避免 undefined.slice() 崩潰白頁
 function normalizeSession(raw: Record<string, unknown>): SessionListItem {
   const id = (raw.id ?? raw.sessionId ?? '') as string
@@ -462,9 +461,8 @@ export const api = {
 
   health: () => orchGet<{ ok: boolean; uptime?: number }>('/api/health'),
 
-  // Nanoclaw-web compatible endpoints (FCS/DCB/AMS/DUTY pages)
+  // compatible endpoints (FCS/DCB/AMS/DUTY pages)
   dashboard: () => orchGet<DashboardMetrics>('/api/dashboard'),
-  status: () => orchGet<{ nanoclaw: { running: boolean } }>('/api/status'),
   logs: (lines = 200) => orchGet<{ logs: string[] }>(`/api/logs?lines=${lines}`),
   serviceToggle: (enable: boolean) => orchPost('/api/service/toggle', { enable }),
   serviceRestart: () => orchPost('/api/service/restart'),
@@ -654,21 +652,13 @@ export const api = {
     orchPost<ComposeActionResult>(`/api/compose/services/${encodeURIComponent(serviceId)}/build`, { env }),
 
   /**
-   * SSE 串流版本：即時輸出 docker compose 操作的 stdout / stderr
-   * 回傳 AsyncGenerator，yield { event, data } 直到操作完成
-   *
-   * Vite dev-server proxy（http-proxy）會緩衝 chunked transfer encoding，
-   * 導致 SSE 事件全部積在最後才送出。
-   * 解決方法：dev 模式直連 orchestrator port 9000，繞過 proxy。
-   * 生產環境前端與後端同 origin，走相對路徑即可。
+   * SSE 串流版本：即時輸出 docker compose 操作的 stdout / stderr。
+   * 一律走同源 /api/orchestration proxy，避免瀏覽器硬編碼主機 port、
+   * CORS，以及 Web 跑在遠端或容器內時 localhost 指向錯誤。
    */
   composeStream: async function* (serviceId: string, action: string, env: ComposeEnv) {
-    // dev (Vite port 5174): 直連 orchestrator 避免 proxy 緩衝 SSE
-    const streamBase = (import.meta.env as { DEV?: boolean }).DEV
-      ? 'http://localhost:9000'
-      : getOrchestrationBase()
     const res = await fetch(
-      `${streamBase}/api/compose/services/${encodeURIComponent(serviceId)}/stream`,
+      `${getOrchestrationBase()}/api/compose/services/${encodeURIComponent(serviceId)}/stream`,
       {
         method: 'POST',
         headers: { ...getHeaders(), 'Content-Type': 'application/json' },

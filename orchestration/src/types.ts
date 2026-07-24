@@ -1,5 +1,5 @@
 /**
- * nanoclaw-pi 型別定義
+ * 型別定義
  *
  * 涵蓋代理人、會話、容器、檔案共享、A2A 協議所有核心型別。
  */
@@ -42,7 +42,7 @@ export interface AgentDefinition {
   /** 模型 Context Window 大小（tokens）；從 agent.json 直接傳至前台供 token 用量顯示 */
   contextWindow?: number;
   /**
-   * 跨主機代理人配置：若設定此欄位，則此代理人實際運行在遠端 nanoclaw-pi worker。
+   * 跨主機代理人配置：若設定此欄位，則此代理人實際運行在遠端 worker。
    * 本機 orchestrator 會自動將 session 與訊息透明代理到遠端。
    * @example "http://worker-host:9000"
    */
@@ -76,7 +76,7 @@ export interface SessionRecord {
    */
   agentEndpoint?: string;
   /**
-   * 跨主機代理人：若設定，表示此 session 實際運行在遠端 nanoclaw-pi worker。
+   * 跨主機代理人：若設定，表示此 session 實際運行在遠端 worker。
    */
   remoteOrchestrator?: string;
 }

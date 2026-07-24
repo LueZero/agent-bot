@@ -7,11 +7,11 @@ import { JWT_SECRET, MEMBER_JWT_SECRET, A2A_SHARED_SECRET, API_KEY } from '../co
 
 export interface AuthPayload {
   userId: string;
-  /** nanoclaw-pi-api JWT 使用 sub 而非 userId */
+  /** api JWT 使用 sub 而非 userId */
   sub?: string;
   roles: string[];
   exp: number;
-  /** nanoclaw-pi-api JWT 使用 isAdmin 而非 roles */
+  /** api JWT 使用 isAdmin 而非 roles */
   isAdmin?: boolean;
 }
 
@@ -76,7 +76,7 @@ export function authMiddleware(
 
   const payload = verifyHmacJwt(token, JWT_SECRET);
   if (!payload) {
-    // 嘗試用 nanoclaw-pi-api 的 MEMBER_JWT_SECRET 驗簽（member token）
+    // 嘗試用 api 的 MEMBER_JWT_SECRET 驗簽（member token）
     const memberPayload = verifyHmacJwt(token, MEMBER_JWT_SECRET);
     if (!memberPayload) {
       return res.status(401).json({ error: 'Invalid or expired token' });

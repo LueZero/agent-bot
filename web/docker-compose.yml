@@ -1,4 +1,4 @@
-# nanoclaw-pi-web — 獨立啟動
+# 獨立啟動
 #
 # 使用方式：
 #   cp .env.example .env   # 第一次使用
@@ -13,8 +13,8 @@ services:
   web:
     build:
       context: .
-    image: nanoclaw-web:latest
-    container_name: nanoclaw-web
+    image: web:latest
+    container_name: web
     restart: unless-stopped
     ports:
       - "${WEB_PORT:-15174}:80"
@@ -22,8 +22,8 @@ services:
       # Runtime：nginx proxy 目標
       # Docker Desktop (Windows/Mac)：host.docker.internal 指向主機
       # Linux 主機：改成主機 IP 或與 api container 共用網路後用 service name
-      - API_URL=${API_URL:-http://host.docker.internal:18000}
-      - ORCH_URL=${ORCH_URL:-http://host.docker.internal:19000}
+      - API_URL=${API_URL:-http://host.docker.internal:8000}
+      - ORCH_URL=${ORCH_URL:-http://host.docker.internal:9000}
       # 告訴 nginx entrypoint 只替換這兩個變數，其餘 nginx 內建變數不動
       - NGINX_ENVSUBST_TEMPLATE_VARS=API_URL ORCH_URL
     healthcheck:

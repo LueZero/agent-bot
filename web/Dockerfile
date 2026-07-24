@@ -1,4 +1,4 @@
-# nanoclaw-pi-web Dockerfile
+# Dockerfile
 # Multi-stage build: Vite build → nginx 靜態服務
 #
 # Runtime 環境變數（nginx proxy 目標，由 docker-compose 傳入）：

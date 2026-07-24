@@ -1,5 +1,5 @@
 {
-  "name": "nanoclaw-pi-container-runner",
+  "name": "container-runner",
   "version": "0.1.0",
   "description": "Container-side HTTP runner wrapping pi --mode rpc",
   "type": "module",

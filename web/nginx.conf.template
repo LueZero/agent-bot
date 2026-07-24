@@ -1,4 +1,4 @@
-# nginx.conf.template — nanoclaw-pi-web
+# nginx.conf.template
 #
 # 啟動時由 nginx Docker entrypoint 透過 envsubst 替換：
 #   $API_URL  → API 服務位址（e.g. http://host.docker.internal:18000）

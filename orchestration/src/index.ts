@@ -1,5 +1,5 @@
 /**
- * nanoclaw-pi  主進入點
+ * 主進入點
  *
  * 啟動 HTTP 伺服器，初始化所有子系統：
  *   - AgentRegistry    (掃描 agents/ 目錄)
@@ -76,9 +76,9 @@ async function bootstrap() {
     taskScheduler = new TaskScheduler(taskStore, agentRegistry, sessionStore);
     await taskScheduler.start();
     insightStore = new InsightStore();
-    console.log(`[nanoclaw-pi] Scheduler + Insight initialized (DB: ${PG_CONFIG.host}:${PG_CONFIG.port}/${PG_CONFIG.database})`);
+    console.log(`[ORCHESTRATION] Scheduler + Insight initialized (DB: ${PG_CONFIG.host}:${PG_CONFIG.port}/${PG_CONFIG.database})`);
   } else {
-    console.warn('[nanoclaw-pi] DB_HOST not set — task scheduler & insight store disabled');
+    console.warn('[ORCHESTRATION] DB_HOST not set — task scheduler & insight store disabled');
   }
 
   // ── Express 應用 ─────────────────────────────────────────────────────────
@@ -96,7 +96,7 @@ async function bootstrap() {
   //             上限 1000/15min ≈ 1.1 req/s，正常監控頁重整不受影響
   //
   // 舊設定 300/15min 全 IP 共用會導致：多位使用者 + A2A 內部呼叫 + 監控頁重整
-  // 短時間打爆限制 → 前端全部變「載入中」，XXX 收到 429 無法執行委派任務
+  // 短時間打爆限制 → 前端全部變「載入中」，DCB 收到 429 無法執行委派任務
 
   /** 從 Authorization header 安全解析 JWT sub/id（失敗回退 IP） */
   function extractRateLimitKey(req: import('express').Request): string {
@@ -298,23 +298,23 @@ async function bootstrap() {
   });
 
   httpServer.listen(PORT, HOST, () => {
-    console.log(`[nanoclaw-pi] Orchestrator running at http://${HOST}:${PORT}`);
+    console.log(`[ORCHESTRATION] Orchestrator running at http://${HOST}:${PORT}`);
     console.log(`  Agents loaded: ${agentRegistry.list().map((a) => a.id).join(', ')}`);
   });
 
   httpServer.on('error', (err: NodeJS.ErrnoException) => {
     if (err.code === 'EADDRINUSE') {
-      console.error(`[nanoclaw-pi] Port ${PORT} already in use, retrying in 3s...`);
+      console.error(`[ORCHESTRATION] Port ${PORT} already in use, retrying in 3s...`);
       setTimeout(() => httpServer.listen(PORT, HOST), 3000);
     } else {
-      console.error('[nanoclaw-pi] Server error:', err);
+      console.error('[ORCHESTRATION] Server error:', err);
       process.exit(1);
     }
   });
 
   // ── Graceful shutdown ────────────────────────────────────────────────────
   const shutdown = () => {
-    console.log('[nanoclaw-pi] Shutting down...');
+    console.log('[ORCHESTRATION] Shutting down...');
     taskScheduler?.stop();
     taskStore?.close().catch(() => {});
     httpServer.close();
@@ -325,6 +325,6 @@ async function bootstrap() {
 }
 
 bootstrap().catch((err) => {
-  console.error('[nanoclaw-pi] Fatal startup error:', err);
+  console.error('[ORCHESTRATION] Fatal startup error:', err);
   process.exit(1);
 });
