@@ -1,3 +1,8 @@
+import {
+  createResponseRunState,
+  type ResponseRunState,
+} from './response-policy/response-run-state.js';
+
 export interface PromptRunState {
   startedAt: number;
   promptChars: number;
@@ -15,6 +20,7 @@ export interface PromptRunState {
   loopRecoveryBlockedKeys: string[];
   loopRecoveryViolations: number;
   abortReason?: 'MAX_TURNS' | 'MAX_TOOL_CALLS' | 'REPEATED_ERROR' | 'REPEATED_IDENTICAL_CALL' | 'REPEATED_CALL_PATTERN';
+  response: ResponseRunState;
 }
 
 export interface PromptRunHolder { promptRun?: PromptRunState }
@@ -85,11 +91,13 @@ export function repeatedCallPattern(keys: string[]): { patternLength: number; re
 }
 
 export function beginPromptRun(entry: PromptRunHolder, prompt = ''): void {
+  const taskMode = classifyTaskMode(prompt);
+  const verificationExpected = expectsProjectVerification(prompt);
   entry.promptRun = {
     startedAt: Date.now(),
     promptChars: prompt.length,
-    taskMode: classifyTaskMode(prompt),
-    verificationExpected: expectsProjectVerification(prompt),
+    taskMode,
+    verificationExpected,
     verificationRetryQueued: false,
     budgetReminderQueued: false,
     turnCount: 0,
@@ -100,6 +108,7 @@ export function beginPromptRun(entry: PromptRunHolder, prompt = ''): void {
     recentCallKeys: [],
     loopRecoveryBlockedKeys: [],
     loopRecoveryViolations: 0,
+    response: createResponseRunState(prompt),
   };
 }
 

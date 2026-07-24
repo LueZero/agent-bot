@@ -12,7 +12,6 @@
 import express from 'express';
 import fs from 'fs/promises';
 import path from 'path';
-import { SessionManager as JsonlSessionManager } from '@earendil-works/pi-coding-agent';
 import { cleanupSessionResources } from '@earendil-works/pi-ai';
 
 import { AGENT_ID, SESSIONS_DIR } from '../config.js';
@@ -22,7 +21,7 @@ import {
   deleteSession, sessionCount,
 } from '../session-manager.js';
 import { promptAborters, promptProcessingLock } from '../services/prompt-lock.service.js';
-import { extractText } from '../utils/content.js';
+import { loadSessionHistory } from '../services/session-history.service.js';
 
 export function createSessionRouter(): express.Router {
   const router = express.Router();
@@ -97,21 +96,11 @@ export function createSessionRouter(): express.Router {
   // GET /sessions/:id/messages
   router.get('/sessions/:sessionId/messages', async (req, res) => {
     const { sessionId } = req.params;
-    const sessionFile = path.join(SESSIONS_DIR, sessionId, `${sessionId}.jsonl`);
-    try { await fs.access(sessionFile); } catch { return res.json([]); }
     try {
-      const sm = JsonlSessionManager.open(sessionFile);
-      const entries = (sm.getEntries() as any[])
-        .filter(e => e.type === 'message' && (e.message?.role === 'user' || e.message?.role === 'assistant'));
-      return res.json(entries.map((e, i) => ({
-        id: `${sessionId}-${i}`,
-        role: e.message.role as 'user' | 'assistant',
-        content: extractText(e.message.content),
-        timestamp: e.timestamp ?? new Date(0).toISOString(),
-        sessionId,
-      })).filter(m => m.content.trim() !== ''));
-    } catch {
-      return res.json([]);
+      return res.json(await loadSessionHistory(sessionId));
+    } catch (err: any) {
+      agentLog('ERROR', sessionId, `session:history failed ${err.message}`);
+      return res.status(500).json({ error: 'Unable to read session history' });
     }
   });
 

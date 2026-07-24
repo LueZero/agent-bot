@@ -1,11 +1,25 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
-import { api, type SessionListItem, type ChatMessage, type AgentInfo, type UploadedFileMeta, type WorkspaceFile, type InsightRecord } from '../../lib/api'
+import {
+  api,
+  type ActiveContextActivity,
+  type SessionStatsResponse,
+  type SessionListItem,
+  type ChatMessage,
+  type AgentInfo,
+  type UploadedFileMeta,
+  type WorkspaceFile,
+  type InsightRecord,
+} from '../../lib/api'
 import {
   Send, Plus, Trash2, MessageSquare, ChevronLeft, Loader2, Bot,
-  ChevronDown, Wrench, Brain, AlertCircle, ChevronUp, Zap, Paperclip, X, FileText, Download, DatabaseZap, Image, Eye, CalendarClock, StopCircle, Sparkles,
+  ChevronDown, AlertCircle, Paperclip, X, FileText, Download, DatabaseZap, Image, Eye, CalendarClock, StopCircle, Sparkles,
   Folder, FolderOpen,
 } from 'lucide-react'
 import SchedulerPanel from './SchedulerPanel'
+import {
+  AgentExecutionBlocks,
+  type LiveExecutionEvent,
+} from '../../components/claw/AgentExecutionBlocks'
 import { useAuth } from '../../context/AuthContext'
 import { useApp } from '../../context/AppContext'
 import clsx from 'clsx'
@@ -16,21 +30,16 @@ import { getStorage, setStorage, STORAGE_KEYS } from '../../lib/storage'
 
 // ── Trace types ──────────────────────────────────────────────────────────────
 
-interface TraceEvent {
-  type: 'thinking' | 'tool' | 'delegate' | 'compaction'
-  name: string
-  content?: string                    // thinking / compaction 摘要
-  input?: Record<string, unknown>     // tool/delegate 輸入
-  tokensBefore?: number               // compaction 前 token 數
-  tokensAfter?: number                // compaction 後 token 數（下一個 done 事件補填）
-  startedAt: number
-  endedAt?: number
-}
+type TraceEvent = LiveExecutionEvent
 
-interface TraceRecord {
-  events: TraceEvent[]
-  startedAt: number
-  completedAt?: number
+interface TaskBudgetView {
+  turns: number
+  maxTurns: number
+  toolCalls: number
+  maxToolCalls: number
+  toolResults?: number
+  toolErrors?: number
+  stopReason?: string
 }
 
 // ── File card (AI-generated file) ────────────────────────────────────────────
@@ -125,6 +134,10 @@ export default function ChatPage() {
 
   const [sessions, setSessions] = useState<SessionListItem[]>([])
   const [activeSession, setActiveSession] = useState<SessionListItem | null>(null)
+  const activeSessionKeyRef = useRef('')
+  activeSessionKeyRef.current = activeSession
+    ? `${activeSession.id}:${activeSession.agentId ?? ''}`
+    : ''
   const [loadingSessions, setLoadingSessions] = useState(true)
 
   const [messages, setMessages] = useState<ChatMessage[]>([])
@@ -141,13 +154,14 @@ export default function ChatPage() {
   // Trace state
   const [liveTrace, setLiveTrace] = useState<TraceEvent[]>([])
   const liveTraceRef = useRef<TraceEvent[]>([])
-  const traceStartedAtRef = useRef<number>(0)
-  const [persistedTraces, setPersistedTraces] = useState<Map<string, TraceRecord>>(new Map())
-
   const abortRef = useRef<AbortController | null>(null)
   // Start open on desktop, closed on mobile
   const [showSidebar, setShowSidebar] = useState(() => typeof window !== 'undefined' ? window.innerWidth >= 768 : true)
-  const bottomRef = useRef<HTMLDivElement>(null)
+  const messageListRef = useRef<HTMLDivElement>(null)
+  const shouldAutoFollowRef = useRef(true)
+  const initialScrollPendingRef = useRef(true)
+  const previousScrollTopRef = useRef(0)
+  const touchStartYRef = useRef<number | null>(null)
 
   // Textarea auto-grow ref
   const textareaRef = useRef<HTMLTextAreaElement>(null)
@@ -201,12 +215,42 @@ export default function ChatPage() {
   const [contextWindowForAgent, setContextWindowForAgent] = useState<number | null>(null)
   const [lastInputTokens, setLastInputTokens] = useState<number | null>(null)
   const [reservedContextTokens, setReservedContextTokens] = useState(0)
-  const [lastTaskBudget, setLastTaskBudget] = useState<{
-    turns: number; maxTurns: number; toolCalls: number; maxToolCalls: number
-    stopReason?: string
-  } | null>(null)
+  const [lastTaskBudget, setLastTaskBudget] = useState<TaskBudgetView | null>(null)
+  const [activeContextActivity, setActiveContextActivity] = useState<ActiveContextActivity | null>(null)
+  const [contextDetailsExpanded, setContextDetailsExpanded] = useState(false)
   // 記錄待補 tokensAfter 的壓縮事件 index（等下一個 done 事件填入）
   const pendingCompactionIdxRef = useRef<number | null>(null)
+
+  const applySessionStats = useCallback((
+    stats: SessionStatsResponse,
+    preserveRuntimeStopReason = false,
+  ) => {
+    if (stats.contextUsage?.contextWindow) {
+      setContextWindowForAgent(stats.contextUsage.contextWindow)
+    }
+    if (stats.contextUsage?.tokens !== null && stats.contextUsage?.tokens !== undefined) {
+      setLastInputTokens(stats.contextUsage.tokens)
+    }
+    setReservedContextTokens(stats.contextBudget?.reservedTokens ?? 0)
+    setActiveContextActivity(stats.activeContextActivity)
+    setLastTaskBudget(previous => stats.lastPromptActivity
+      ? {
+          ...stats.lastPromptActivity,
+          ...(preserveRuntimeStopReason && previous?.stopReason
+            ? { stopReason: previous.stopReason }
+            : {}),
+        }
+      : null)
+  }, [])
+
+  const refreshSessionStats = useCallback(async (
+    session: SessionListItem,
+    preserveRuntimeStopReason = false,
+  ) => {
+    const stats = await api.piSessionStats(session.id, session.agentId ?? undefined)
+    if (activeSessionKeyRef.current !== `${session.id}:${session.agentId ?? ''}`) return
+    applySessionStats(stats, preserveRuntimeStopReason)
+  }, [applySessionStats])
 
   const loadAgents = useCallback(async () => {
     try {
@@ -261,6 +305,9 @@ export default function ChatPage() {
 
   useEffect(() => {
     if (!activeSession) return
+    let cancelled = false
+    initialScrollPendingRef.current = true
+    shouldAutoFollowRef.current = true
     setLoadingMessages(true)
     // 切換 session 時取消進行中的 SSE 串流，並重設 sending/compacting 狀態
     // 避免舊 session 的非同步 operation 讓新 session 的按鈕維持 disabled
@@ -270,35 +317,53 @@ export default function ChatPage() {
     // 切換 session 時清除 trace 狀態；file-card 由訊息中的標記直接還原。
     setLiveTrace([])
     liveTraceRef.current = []
-    setPersistedTraces(new Map())
     // 切換 session 時重設 token 顯示，等 stats 回來後再填入
     setLastInputTokens(null)
     setReservedContextTokens(0)
     setLastTaskBudget(null)
+    setActiveContextActivity(null)
     api.piMessages(activeSession.id, activeSession.agentId ?? undefined)
-      .then(setMessages)
+      .then(items => { if (!cancelled) setMessages(items) })
       .catch(() => {})
-      .finally(() => setLoadingMessages(false))
+      .finally(() => { if (!cancelled) setLoadingMessages(false) })
     // 拉取 session 的 context token 用量，立即顯示正確的進度條
-    api.piSessionStats(activeSession.id, activeSession.agentId ?? undefined)
-      .then(stats => {
-        if (stats.contextUsage) {
-          // 不論 tokens 是否 null，先小設定 contextWindow（雲端模型需要這步）
-          if (stats.contextUsage.contextWindow > 0) {
-            setContextWindowForAgent(prev => prev ?? stats.contextUsage!.contextWindow)
-          }
-          // tokens 非 null 才更新進度條（null 則保留舊值或展示空白）
-          if (stats.contextUsage.tokens !== null) {
-            setLastInputTokens(stats.contextUsage.tokens)
-          }
-        }
-      })
+    refreshSessionStats(activeSession)
       .catch(() => {})
-  }, [activeSession?.id])
+    return () => { cancelled = true }
+  }, [activeSession?.id, activeSession?.agentId, refreshSessionStats])
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }, [messages, streamContent, liveTrace, streamError])
+    if (loadingMessages) return
+    const isInitialScroll = initialScrollPendingRef.current
+    if (!isInitialScroll && !shouldAutoFollowRef.current) return
+
+    const frame = window.requestAnimationFrame(() => {
+      const list = messageListRef.current
+      if (!list) return
+      if (!isInitialScroll && !shouldAutoFollowRef.current) return
+      list.scrollTop = list.scrollHeight
+      previousScrollTopRef.current = list.scrollTop
+      shouldAutoFollowRef.current = true
+      if (isInitialScroll) initialScrollPendingRef.current = false
+    })
+    return () => window.cancelAnimationFrame(frame)
+  }, [loadingMessages, messages, streamContent, liveTrace, streamError])
+
+  const handleMessageListScroll = useCallback(() => {
+    const list = messageListRef.current
+    if (!list) return
+    const distanceFromBottom = list.scrollHeight - list.scrollTop - list.clientHeight
+    const movedUp = list.scrollTop < previousScrollTopRef.current - 1
+    previousScrollTopRef.current = list.scrollTop
+
+    if (movedUp) {
+      shouldAutoFollowRef.current = false
+      return
+    }
+    // 使用者必須確實回到底部，才重新啟用串流跟隨；避免剛往上滑
+    // 仍落在寬鬆門檻內，而立刻被下一個 token 拉回底部。
+    if (distanceFromBottom <= 4) shouldAutoFollowRef.current = true
+  }, [])
 
   // 切換 session 時重新載入 workspace 檔案
   useEffect(() => {
@@ -387,6 +452,7 @@ export default function ChatPage() {
     setSelectedCmd(null)
     const attachmentIds = pendingFiles.map(f => f.fileId)
     setPendingFiles([])
+    shouldAutoFollowRef.current = true
     setSending(true)
     setLastTaskBudget(null)
     setStreamContent('')
@@ -395,7 +461,6 @@ export default function ChatPage() {
     // 重置 trace
     liveTraceRef.current = []
     setLiveTrace([])
-    traceStartedAtRef.current = Date.now()
 
     const tempMsg: ChatMessage = {
       id: `temp-${Date.now()}`,
@@ -447,15 +512,89 @@ export default function ChatPage() {
           try {
             const evt = JSON.parse(line.slice(6)) as Record<string, unknown>
             switch (evt.type) {
-              case 'text_delta':
-                streamText += (evt.delta as string) ?? ''
-                setStreamContent(streamText)
+              case 'text_start': {
+                const existingText = findLastIdx(
+                  liveTraceRef.current,
+                  event => (event.type === 'final' || event.type === 'commentary') && !event.endedAt,
+                )
+                const blockId = String(
+                  evt.blockId
+                    ?? (existingText >= 0
+                      ? liveTraceRef.current[existingText].id
+                      : `${evt.runId ?? activeSession.id}:text:${Date.now()}`),
+                )
+                if (!liveTraceRef.current.some(event => event.id === blockId)) {
+                  liveTraceRef.current = [
+                    ...liveTraceRef.current,
+                    {
+                      id: blockId,
+                      type: 'final',
+                      name: '回答',
+                      content: '',
+                      startedAt: Date.now(),
+                    },
+                  ]
+                  setLiveTrace(liveTraceRef.current)
+                }
                 break
+              }
+
+              case 'text_delta': {
+                const delta = (evt.delta as string) ?? ''
+                streamText += delta
+                setStreamContent(streamText)
+                const providedId = typeof evt.blockId === 'string' ? evt.blockId : undefined
+                let textIndex = providedId
+                  ? findLastIdx(liveTraceRef.current, event => event.id === providedId)
+                  : -1
+                if (textIndex < 0) {
+                  textIndex = findLastIdx(
+                    liveTraceRef.current,
+                    event => (event.type === 'final' || event.type === 'commentary') && !event.endedAt,
+                  )
+                }
+                if (textIndex >= 0) {
+                  liveTraceRef.current = liveTraceRef.current.map((event, index) =>
+                    index === textIndex
+                      ? { ...event, content: (event.content ?? '') + delta }
+                      : event
+                  )
+                } else {
+                  liveTraceRef.current = [
+                    ...liveTraceRef.current,
+                    {
+                      id: providedId ?? `${evt.runId ?? activeSession.id}:text:${Date.now()}`,
+                      type: 'final',
+                      name: '回答',
+                      content: delta,
+                      startedAt: Date.now(),
+                    },
+                  ]
+                }
+                setLiveTrace(liveTraceRef.current)
+                break
+              }
+
+              case 'text_end': {
+                const providedId = typeof evt.blockId === 'string' ? evt.blockId : undefined
+                const textIndex = findLastIdx(
+                  liveTraceRef.current,
+                  event => (providedId ? event.id === providedId : event.type === 'final') && !event.endedAt,
+                )
+                if (textIndex >= 0) {
+                  liveTraceRef.current = liveTraceRef.current.map((event, index) =>
+                    index === textIndex ? { ...event, endedAt: Date.now() } : event
+                  )
+                  setLiveTrace(liveTraceRef.current)
+                }
+                break
+              }
 
               case 'thinking_start': {
+                const blockId = String(evt.blockId ?? `${evt.runId ?? activeSession.id}:thinking:${Date.now()}`)
                 liveTraceRef.current = [
                   ...liveTraceRef.current,
-                  { type: 'thinking', name: '思考', content: '', startedAt: Date.now() },
+                  { id: blockId, type: 'thinking', name: '思考', content: '', startedAt: Date.now() },
                 ]
                 setLiveTrace(liveTraceRef.current)
                 break
@@ -489,15 +628,27 @@ export default function ChatPage() {
               case 'tool_start': {
                 const toolName = (evt.toolName as string) ?? 'tool'
                 const isDelegate = toolName === 'delegate_agent'
+                // 一段文字後仍繼續呼叫工具，代表它是公開進度而非 final。
+                if (streamText.trim()) {
+                  liveTraceRef.current = liveTraceRef.current.map(event =>
+                    event.type === 'final'
+                      ? { ...event, type: 'commentary' as const, name: '進度' }
+                      : event
+                  )
+                  streamText = ''
+                  setStreamContent('')
+                }
                 // 後端送 evt.args（不是 evt.input）
                 const toolArgs = (evt.args ?? evt.input) as Record<string, unknown> | undefined
                 const displayName = isDelegate
                   ? ((toolArgs?.toAgentId as string) ?? (toolArgs?.agentId as string) ?? '代理人')
                   : toolName
                 const newEvt: TraceEvent = {
-                  type: isDelegate ? 'delegate' : 'tool',
+                  id: String(evt.toolCallId ?? `${evt.runId ?? activeSession.id}:tool:${Date.now()}`),
+                  type: isDelegate ? 'delegate' : 'toolCall',
                   name: displayName,
                   input: toolArgs,
+                  toolCallId: evt.toolCallId as string | undefined,
                   startedAt: Date.now(),
                 }
                 liveTraceRef.current = [...liveTraceRef.current, newEvt]
@@ -506,15 +657,39 @@ export default function ChatPage() {
               }
 
               case 'tool_end': {
-                const lastUnfinished = findLastIdx(liveTraceRef.current,
-                  e => e.type !== 'thinking' && !e.endedAt)
-                if (lastUnfinished >= 0) {
-                  const updated = liveTraceRef.current.map((e, i) =>
-                    i === lastUnfinished ? { ...e, endedAt: Date.now() } : e
-                  )
-                  liveTraceRef.current = updated
-                  setLiveTrace(updated)
-                }
+                const toolCallId = String(evt.toolCallId ?? '')
+                const callIndex = findLastIdx(
+                  liveTraceRef.current,
+                  event => event.toolCallId === toolCallId
+                    && (event.type === 'toolCall' || event.type === 'delegate'),
+                )
+                const resultBlocks = Array.isArray(evt.result) ? evt.result as Array<Record<string, unknown>> : []
+                const resultText = resultBlocks
+                  .filter(block => block.type === 'text')
+                  .map(block => String(block.text ?? ''))
+                  .join('')
+                const toolName = String(
+                  callIndex >= 0
+                    ? liveTraceRef.current[callIndex].name
+                    : (evt.toolName ?? 'tool'),
+                )
+                const ended = liveTraceRef.current.map((event, index) =>
+                  index === callIndex ? { ...event, endedAt: Date.now() } : event
+                )
+                liveTraceRef.current = [
+                  ...ended,
+                  {
+                    id: `${toolCallId || evt.runId || activeSession.id}:result:${Date.now()}`,
+                    type: 'toolResult',
+                    name: toolName,
+                    toolCallId,
+                    content: resultText,
+                    isError: evt.isError === true,
+                    startedAt: Date.now(),
+                    endedAt: Date.now(),
+                  },
+                ]
+                setLiveTrace(liveTraceRef.current)
                 break
               }
 
@@ -540,6 +715,7 @@ export default function ChatPage() {
 
               case 'compaction_start': {
                 const newEvt: TraceEvent = {
+                  id: `${evt.runId ?? activeSession.id}:compaction:${Date.now()}`,
                   type: 'compaction',
                   name: '壓縮對話',
                   startedAt: Date.now(),
@@ -551,27 +727,33 @@ export default function ChatPage() {
 
               case 'compaction_end': {
                 const tokensAfter = (evt as any).tokensAfter as number | undefined
+                const errorMessage = (evt as any).errorMessage as string | undefined
                 const lastCmp = findLastIdx(liveTraceRef.current, e => e.type === 'compaction')
                 if (lastCmp >= 0) {
                   const updated = liveTraceRef.current.map((e, i) =>
                     i === lastCmp ? {
                       ...e,
                       endedAt: Date.now(),
-                      content: (evt.summary as string) ?? '',
+                      content: errorMessage || ((evt.summary as string) ?? ''),
                       tokensBefore: (evt.tokensBefore as number) ?? 0,
                       tokensAfter,  // 壓縮後立即可顯示
+                      isError: Boolean(errorMessage),
                     } : e
                   )
                   liveTraceRef.current = updated
                   setLiveTrace(updated)
                   pendingCompactionIdxRef.current = null // 已填入，不需等 done
                 }
-                // 壓縮後立即更新進度條（tokensAfter 直接來自 event，不需再打 stats API）
-                if (tokensAfter !== undefined) setLastInputTokens(tokensAfter)
-                // 壓縮完成後刷新訊息（歷史已更新）
-                api.piMessages(activeSession.id, activeSession.agentId ?? undefined)
-                  .then(msgs => { if (msgs.length > 0) setMessages(msgs) })
-                  .catch(() => {})
+                if (errorMessage) {
+                  setStreamError(`上下文重整失敗：${errorMessage}`)
+                } else {
+                  // 壓縮後立即更新進度條（tokensAfter 直接來自 event，不需再打 stats API）
+                  if (tokensAfter !== undefined) setLastInputTokens(tokensAfter)
+                  // 壓縮完成後刷新訊息（歷史已更新）
+                  api.piMessages(activeSession.id, activeSession.agentId ?? undefined)
+                    .then(msgs => { if (msgs.length > 0) setMessages(msgs) })
+                    .catch(() => {})
+                }
                 break
               }
 
@@ -621,14 +803,6 @@ export default function ChatPage() {
                 if (newMsgs.length > 0) setMessages(newMsgs)
                 const lastAiMsg = [...newMsgs].reverse().find(m => m.role === 'assistant')
                 if (lastAiMsg) {
-                  if (liveTraceRef.current.length > 0) {
-                    const record: TraceRecord = {
-                      events: liveTraceRef.current,
-                      startedAt: traceStartedAtRef.current,
-                      completedAt: Date.now(),
-                    }
-                    setPersistedTraces(prev => new Map(prev).set(lastAiMsg.id, record))
-                  }
                   if (pendingUsageRef.current) {
                     const u = pendingUsageRef.current
                     setMessageUsages(prev => new Map(prev).set(lastAiMsg.id, u))
@@ -637,6 +811,7 @@ export default function ChatPage() {
                 }
                 liveTraceRef.current = []
                 setLiveTrace([])
+                await refreshSessionStats(activeSession, true).catch(() => {})
                 // finish_reason=length 可能是輸出上限，也可能是可用 context 不足。
                 if (wasTruncated) {
                   setStreamError('⚠️ 回應達到模型輸出長度上限，或可用 Context 不足。若 Context 接近門檻，系統會在下一輪自動壓縮；你也可以要求接續回答。')
@@ -719,7 +894,6 @@ export default function ChatPage() {
 
     liveTraceRef.current = []
     setLiveTrace([])
-    traceStartedAtRef.current = Date.now()
 
     abortRef.current?.abort()
     const abort = new AbortController()
@@ -744,7 +918,12 @@ export default function ChatPage() {
           try {
             const evt = JSON.parse(line.slice(6)) as Record<string, unknown>
             if (evt.type === 'compaction_start') {
-              liveTraceRef.current = [...liveTraceRef.current, { type: 'compaction' as const, name: '壓縮對話', startedAt: Date.now() }]
+              liveTraceRef.current = [...liveTraceRef.current, {
+                id: `${activeSession.id}:compaction:${Date.now()}`,
+                type: 'compaction' as const,
+                name: '壓縮對話',
+                startedAt: Date.now(),
+              }]
               setLiveTrace(liveTraceRef.current)
             } else if (evt.type === 'compaction_end') {
               const errorMsg = evt.errorMessage as string | undefined
@@ -752,7 +931,14 @@ export default function ChatPage() {
               const lastCmp = findLastIdx(liveTraceRef.current, e => e.type === 'compaction')
               if (lastCmp >= 0) {
                 const updated = liveTraceRef.current.map((e, i) => i === lastCmp
-                  ? { ...e, endedAt: Date.now(), content: errorMsg ? '' : ((evt.summary as string) ?? ''), tokensBefore: (evt.tokensBefore as number) ?? 0, tokensAfter }
+                  ? {
+                      ...e,
+                      endedAt: Date.now(),
+                      content: errorMsg || ((evt.summary as string) ?? ''),
+                      tokensBefore: (evt.tokensBefore as number) ?? 0,
+                      tokensAfter,
+                      isError: Boolean(errorMsg),
+                    }
                   : e
                 )
                 liveTraceRef.current = updated
@@ -769,6 +955,7 @@ export default function ChatPage() {
                 if (tokensAfter !== undefined) setLastInputTokens(tokensAfter)
                 api.piMessages(activeSession.id, activeSession.agentId ?? undefined)
                   .then(msgs => { if (msgs.length > 0) setMessages(msgs) }).catch(() => {})
+                refreshSessionStats(activeSession, true).catch(() => {})
               }
             } else if (evt.type === 'error') {
               // 只有在 compaction_end 從未送達時才會收到此 error（例如 model 連線失敗）
@@ -1060,7 +1247,7 @@ export default function ChatPage() {
         </div>
       </aside>
 
-      <div className="flex-1 flex flex-col min-w-0">
+      <div className="flex-1 flex flex-col min-w-0 bg-th-bg">
         <div className="flex items-center gap-2 px-3 h-12 border-b border-th-border bg-th-surface flex-shrink-0 mt-12 md:mt-0">
           {/* Sidebar toggle */}
           <button
@@ -1126,7 +1313,32 @@ export default function ChatPage() {
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
+        <div
+          ref={messageListRef}
+          className="flex-1 overflow-y-auto bg-th-bg px-4 py-4 space-y-4"
+          style={{ overflowAnchor: 'none' }}
+          onScroll={handleMessageListScroll}
+          onWheelCapture={event => {
+            if (event.deltaY < 0) shouldAutoFollowRef.current = false
+          }}
+          onTouchStartCapture={event => {
+            touchStartYRef.current = event.touches[0]?.clientY ?? null
+          }}
+          onTouchMoveCapture={event => {
+            const currentY = event.touches[0]?.clientY
+            if (
+              currentY !== undefined
+              && touchStartYRef.current !== null
+              && currentY > touchStartYRef.current
+            ) {
+              shouldAutoFollowRef.current = false
+            }
+            if (currentY !== undefined) touchStartYRef.current = currentY
+          }}
+          onTouchEndCapture={() => {
+            touchStartYRef.current = null
+          }}
+        >
           {loadingMessages && <div className="text-center text-th-text-3 text-sm animate-pulse">載入訊息…</div>}
           {!loadingMessages && !activeSession && (
             <div className="flex flex-col items-center justify-center h-full text-th-text-3">
@@ -1136,32 +1348,32 @@ export default function ChatPage() {
             </div>
           )}
 
-          {/* 訊息列表，AI 回覆前插入對應的持久化 trace 卡片 */}
-          {messages.flatMap(msg => {
-            const items = []
-            if (msg.role === 'assistant' && persistedTraces.has(msg.id)) {
-              items.push(
-                <TraceCard key={`trace-${msg.id}`} record={persistedTraces.get(msg.id)!} isLive={false} />
-              )
-            }
-            items.push(
-              <MessageBubble
-                key={msg.id}
-                msg={msg}
-                displayName={displayName}
-                usage={messageUsages.get(msg.id)}
-                sessionId={activeSession?.id ?? ''}
-                agentId={activeSession?.agentId ?? ''}
-              />
-            )
-            return items
-          })}
+          {/* 歷史資料直接來自目前 Agent 的 Pi JSONL，包含 thinking/toolCall/toolResult。 */}
+          {messages.map(msg => (
+            <MessageBubble
+              key={msg.id}
+              msg={msg}
+              displayName={displayName}
+              usage={messageUsages.get(msg.id)}
+              sessionId={activeSession?.id ?? ''}
+              agentId={activeSession?.agentId ?? ''}
+            />
+          ))}
 
-          {/* 串流中的即時推理 trace */}
+          {/* 即時與歷史共用同一套 block renderer；尚未遇到工具時先暫視為 final。 */}
           {liveTrace.length > 0 && (
-            <TraceCard
-              record={{ events: liveTrace, startedAt: traceStartedAtRef.current }}
+            <AgentExecutionBlocks
+              events={liveTrace}
               isLive
+              renderText={(text, context) => (
+                <AssistantTextBubble
+                  text={text}
+                  presentation={context.presentation}
+                  sessionId={activeSession?.id ?? ''}
+                  agentId={activeSession?.agentId ?? ''}
+                  streaming={context.presentation === 'final'}
+                />
+              )}
             />
           )}
 
@@ -1178,24 +1390,6 @@ export default function ChatPage() {
                     代理人可能正在啟動，請稍候或點擊 ⬛ 停止後重試
                   </p>
                 )}
-              </div>
-            </div>
-          )}
-
-          {/* 串流回應 */}
-          {streamContent && (
-            <div className="flex justify-start animate-fade-in">
-              <div className="max-w-[82%] min-w-0 rounded-2xl rounded-tl-sm px-4 py-2.5 bg-th-surface border border-th-border-2 shadow-card-md ring-1 ring-white/40 dark:ring-white/5">
-                <div className="ai-message prose prose-sm dark:prose-invert max-w-none text-th-text text-sm overflow-x-auto">
-                  <ReactMarkdown
-                    remarkPlugins={[remarkGfm]}
-                    rehypePlugins={[rehypeHighlight]}
-                    components={makeAiMarkdownComponents(activeSession?.id ?? '', activeSession?.agentId ?? '')}
-                  >{streamContent}</ReactMarkdown>
-                </div>
-                <p className="text-[11px] text-th-text-3 mt-1 flex items-center gap-1">
-                  <Loader2 size={10} className="animate-spin" /> 生成中…
-                </p>
               </div>
             </div>
           )}
@@ -1222,8 +1416,6 @@ export default function ChatPage() {
               </div>
             </div>
           )}
-
-          <div ref={bottomRef} />
         </div>
 
         <div className="px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] md:pb-3 border-t border-th-border bg-th-surface flex-shrink-0">
@@ -1234,41 +1426,71 @@ export default function ChatPage() {
             const color = pct >= 90 ? 'bg-red-500' : pct >= 75 ? 'bg-orange-400' : pct >= 55 ? 'bg-yellow-400' : 'bg-emerald-400'
             const textColor = pct >= 90 ? 'text-red-500' : pct >= 75 ? 'text-orange-400' : pct >= 55 ? 'text-yellow-500' : 'text-emerald-500'
             return (
-              <div className="mb-2 space-y-1">
-                <div className="flex items-center gap-2">
-                  <div className="relative flex-1 h-1.5 rounded-full bg-th-border overflow-hidden">
-                    <div className={`absolute inset-y-0 left-0 rounded-full transition-all duration-500 ${color}`} style={{ width: `${pct}%` }} />
-                    {reservedPct > 0 && (
-                      <div
-                        className="absolute inset-y-0 right-0 border-l border-th-surface bg-[repeating-linear-gradient(135deg,rgba(148,163,184,.45)_0,rgba(148,163,184,.45)_2px,transparent_2px,transparent_5px)]"
-                        style={{ width: `${reservedPct}%` }}
-                        title={`保留回應 ${(reservedContextTokens / 1000).toFixed(1)}k tokens`}
-                      />
-                    )}
-                  </div>
-                  <span className={`text-[10px] tabular-nums font-mono flex-shrink-0 ${textColor}`}>
-                    {(lastInputTokens / 1000).toFixed(1)}k / {(contextWindowForAgent / 1000).toFixed(0)}k ctx ({pct.toFixed(0)}%)
+              <div className="mb-2">
+                <button
+                  type="button"
+                  className="flex w-full items-center gap-2 rounded-md px-1 py-0.5 text-left text-[10px] text-th-text-3 hover:bg-th-hover hover:text-th-text transition-colors"
+                  aria-expanded={contextDetailsExpanded}
+                  onClick={() => setContextDetailsExpanded(value => !value)}
+                >
+                  <span className="font-medium">Context 使用量</span>
+                  <span className={`ml-auto tabular-nums font-mono ${textColor}`}>
+                    {(lastInputTokens / 1000).toFixed(1)}k / {(contextWindowForAgent / 1000).toFixed(0)}k ({pct.toFixed(0)}%)
                   </span>
-                </div>
-                <div className="flex justify-between text-[10px] text-th-text-3 tabular-nums">
-                  <span>目前上下文</span>
-                  {reservedContextTokens > 0 && <span>斜線：保留回應 {(reservedContextTokens / 1000).toFixed(1)}k</span>}
-                </div>
-                {lastTaskBudget && (
-                  <div className="flex flex-wrap gap-x-3 text-[10px] text-th-text-3 tabular-nums">
-                    <span>工具 {lastTaskBudget.toolCalls} / {lastTaskBudget.maxToolCalls}</span>
-                    <span>回合 {lastTaskBudget.turns} / {lastTaskBudget.maxTurns}</span>
-                    {lastTaskBudget.stopReason && (
-                      <span className="text-orange-400">
-                        已停止：{lastTaskBudget.stopReason}
-                        <button
-                          type="button"
-                          className="ml-2 underline hover:text-orange-300"
-                          onClick={() => setInput('確認繼續目前任務，請依現有對話、工具結果與委派狀態，從尚未完成處接續。')}
-                        >
-                          確認繼續
-                        </button>
-                      </span>
+                  <ChevronDown
+                    size={12}
+                    className={clsx('flex-shrink-0 transition-transform', contextDetailsExpanded && 'rotate-180')}
+                  />
+                </button>
+                {contextDetailsExpanded && (
+                  <div className="mt-1.5 space-y-1.5 px-1">
+                    <div className="relative h-1.5 rounded-full bg-th-border overflow-hidden">
+                      <div className={`absolute inset-y-0 left-0 rounded-full transition-all duration-500 ${color}`} style={{ width: `${pct}%` }} />
+                      {reservedPct > 0 && (
+                        <div
+                          className="absolute inset-y-0 right-0 border-l border-th-surface bg-[repeating-linear-gradient(135deg,rgba(148,163,184,.45)_0,rgba(148,163,184,.45)_2px,transparent_2px,transparent_5px)]"
+                          style={{ width: `${reservedPct}%` }}
+                          title={`保留回應 ${(reservedContextTokens / 1000).toFixed(1)}k tokens`}
+                        />
+                      )}
+                    </div>
+                    {reservedContextTokens > 0 && (
+                      <div className="text-right text-[10px] text-th-text-3 tabular-nums">
+                        斜線：保留回應 {(reservedContextTokens / 1000).toFixed(1)}k
+                      </div>
+                    )}
+                    {activeContextActivity && (
+                      <div className="flex flex-wrap gap-x-3 text-[10px] text-th-text-3 tabular-nums">
+                        <span>
+                          目前上下文：{activeContextActivity.messageCount} 訊息
+                          {' · '}{activeContextActivity.toolCallCount} 工具
+                          {activeContextActivity.toolErrorCount > 0 && ` · ${activeContextActivity.toolErrorCount} 失敗`}
+                        </span>
+                        <span className="text-th-text-3/70">
+                          {activeContextActivity.assistantCount} AI 回應 · {activeContextActivity.toolResultCount} 工具結果
+                        </span>
+                      </div>
+                    )}
+                    {lastTaskBudget && (
+                      <div className="flex flex-wrap gap-x-3 text-[10px] text-th-text-3 tabular-nums">
+                        <span>上一輪：工具 {lastTaskBudget.toolCalls} / {lastTaskBudget.maxToolCalls}</span>
+                        <span>回合 {lastTaskBudget.turns} / {lastTaskBudget.maxTurns}</span>
+                        {(lastTaskBudget.toolErrors ?? 0) > 0 && (
+                          <span className="text-red-400">工具失敗 {lastTaskBudget.toolErrors}</span>
+                        )}
+                        {lastTaskBudget.stopReason && (
+                          <span className="text-orange-400">
+                            已停止：{lastTaskBudget.stopReason}
+                            <button
+                              type="button"
+                              className="ml-2 underline hover:text-orange-300"
+                              onClick={() => setInput('確認繼續目前任務，請依現有對話、工具結果與委派狀態，從尚未完成處接續。')}
+                            >
+                              確認繼續
+                            </button>
+                          </span>
+                        )}
+                      </div>
                     )}
                   </div>
                 )}
@@ -1569,38 +1791,44 @@ export default function ChatPage() {
   )
 }
 
-function MessageBubble({ msg, displayName, usage, sessionId, agentId }: {
-  msg: ChatMessage
-  displayName: string
-  usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; totalCostUsd: number }
+function AssistantTextBubble({
+  text,
+  presentation,
+  sessionId,
+  agentId,
+  timestamp,
+  usage,
+  streaming = false,
+}: {
+  text: string
+  presentation: 'commentary' | 'final'
   sessionId: string
   agentId: string
+  timestamp?: string
+  usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; totalCostUsd: number }
+  streaming?: boolean
 }) {
-  const isUser = msg.role === 'user'
   return (
-    <div className={clsx('flex', isUser ? 'justify-end' : 'justify-start')}>
-      <div className={clsx(
-        'max-w-[82%] min-w-0 rounded-2xl px-4 py-2.5 text-sm',
-        isUser
-          ? 'rounded-tr-sm bg-gradient-to-b from-th-primary to-th-primary-2 text-white shadow-card'
-          : 'rounded-tl-sm bg-th-surface border border-th-border-2 shadow-card-md ring-1 ring-white/40 dark:ring-white/5 text-th-text',
-      )}>
-        {isUser ? (
-          <p className="whitespace-pre-wrap break-words">{msg.content}</p>
-        ) : (
-          <div className="ai-message prose prose-sm dark:prose-invert max-w-none overflow-x-auto">
-            <ReactMarkdown
-              remarkPlugins={[remarkGfm]}
-              rehypePlugins={[rehypeHighlight]}
-              components={makeAiMarkdownComponents(sessionId, agentId)}
-            >{msg.content}</ReactMarkdown>
-          </div>
-        )}
-        <div className={clsx('flex items-center gap-2 mt-1 flex-wrap', isUser ? 'justify-end' : 'justify-start')}>
-          <p className={clsx('text-[11px]', isUser ? 'text-blue-200/70' : 'text-th-text-3')}>
-            {isUser ? displayName : 'AI'} · {new Date(msg.timestamp).toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit' })}
+    <div className="max-w-[82%] min-w-0 rounded-2xl rounded-tl-sm bg-th-surface border border-th-border-2 px-4 py-2.5 text-sm text-th-text shadow-card-md ring-1 ring-white/40 dark:ring-white/5">
+      {presentation === 'commentary' && (
+        <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-sky-600 dark:text-sky-400">進度</p>
+      )}
+      <div className="ai-message prose prose-sm dark:prose-invert max-w-none overflow-x-auto">
+        <ReactMarkdown
+          remarkPlugins={[remarkGfm]}
+          rehypePlugins={[rehypeHighlight]}
+          components={makeAiMarkdownComponents(sessionId, agentId)}
+        >{text}</ReactMarkdown>
+      </div>
+      {(timestamp || streaming) && (
+        <div className="mt-1 flex flex-wrap items-center gap-2">
+          <p className="flex items-center gap-1 text-[11px] text-th-text-3">
+            {streaming && <Loader2 size={10} className="animate-spin" />}
+            {streaming
+              ? '生成中…'
+              : `AI · ${new Date(timestamp!).toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit' })}`}
           </p>
-          {!isUser && usage && (
+          {usage && (
             <p className="text-[10px] text-th-text-3/60 tabular-nums">
               ctx {(usage.inputTokens / 1000).toFixed(1)}k · out {(usage.outputTokens / 1000).toFixed(1)}k
               {usage.cacheReadTokens > 0 && ` · cache ${(usage.cacheReadTokens / 1000).toFixed(1)}k`}
@@ -1608,226 +1836,55 @@ function MessageBubble({ msg, displayName, usage, sessionId, agentId }: {
             </p>
           )}
         </div>
-      </div>
+      )}
     </div>
   )
 }
 
-// ── TraceCard ─────────────────────────────────────────────────────────────────
-
-function TraceCard({ record, isLive }: { record: TraceRecord; isLive: boolean }) {
-  const [open, setOpen] = useState(isLive)
-
-  const thinkingCount = record.events.filter(e => e.type === 'thinking').length
-  const toolCount     = record.events.filter(e => e.type === 'tool').length
-  const delegateCount = record.events.filter(e => e.type === 'delegate').length
-  const compactionCount = record.events.filter(e => e.type === 'compaction').length
-
-  const summaryParts: string[] = []
-  if (thinkingCount > 0) summaryParts.push('思考')
-  if (toolCount > 0)     summaryParts.push(`${toolCount} 工具`)
-  if (delegateCount > 0) {
-    const names = record.events.filter(e => e.type === 'delegate').map(e => e.name)
-    summaryParts.push(`委派 ${names.join('、')}`)
-  }
-  if (compactionCount > 0) summaryParts.push('壓縮')
-
-  const durationSec = record.completedAt
-    ? ((record.completedAt - record.startedAt) / 1000).toFixed(1)
-    : null
-
-  return (
-    <div className="flex justify-start animate-fade-in">
-      <div className="min-w-[220px] max-w-[80%] rounded-xl overflow-hidden border border-th-border border-l-2 border-l-purple-400/50 dark:border-l-purple-500/60 bg-th-surface shadow-card">
-        <button
-          onClick={() => setOpen(v => !v)}
-          className="w-full flex items-center gap-2.5 px-3 py-2 hover:bg-purple-50/60 dark:hover:bg-purple-900/20 transition-colors group bg-gradient-to-r from-purple-50/50 to-transparent dark:from-purple-900/15 dark:to-transparent"
-        >
-          {isLive
-            ? <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse flex-shrink-0" />
-            : <span className="w-1.5 h-1.5 rounded-full bg-th-border-2 flex-shrink-0" />
-          }
-          <Zap size={11} className={clsx('flex-shrink-0', isLive ? 'text-emerald-500' : 'text-th-text-3')} />
-          <span className="flex-1 text-left text-[11px] text-th-text-2">
-            {isLive ? '推理中' : '推理過程'}
-            {summaryParts.length > 0 && (
-              <span className="ml-1.5 text-th-text-3">· {summaryParts.join(' · ')}</span>
-            )}
-          </span>
-          {durationSec && (
-            <span className="text-[10px] text-th-text-3 font-mono mr-1">{durationSec}s</span>
-          )}
-          <span className="text-th-text-3 group-hover:text-th-text-2 transition-colors">
-            {open ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
-          </span>
-        </button>
-
-        {open && record.events.length > 0 && (
-          <div className="border-t border-purple-200/60 dark:border-purple-800/40 px-3 py-2.5 space-y-1.5 bg-purple-50/30 dark:bg-purple-950/20">
-            {record.events.map((evt, i) => (
-              <TraceEventRow
-                key={i}
-                event={evt}
-                isLast={i === record.events.length - 1}
-                isLive={isLive}
-              />
-            ))}
-          </div>
-        )}
-      </div>
-    </div>
-  )
-}
-
-// ── TraceEventRow ─────────────────────────────────────────────────────────────
-
-function TraceEventRow({
-  event,
-  isLast,
-  isLive,
-}: {
-  event: TraceEvent
-  isLast: boolean
-  isLive: boolean
+function MessageBubble({ msg, displayName, usage, sessionId, agentId }: {
+  msg: ChatMessage
+  displayName: string
+  usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; totalCostUsd: number }
+  sessionId: string
+  agentId: string
 }) {
-  const [thinkingOpen, setThinkingOpen] = useState(isLive)
-  const isActive = isLive && !event.endedAt
-  const durationMs = event.endedAt ? event.endedAt - event.startedAt : null
-  const durationLabel = durationMs != null
-    ? durationMs < 1000 ? `${durationMs}ms` : `${(durationMs / 1000).toFixed(1)}s`
-    : null
-
-  if (event.type === 'thinking') {
+  if (msg.role === 'toolResult') {
     return (
-      <div className="flex items-start gap-2.5">
-        <div className="flex flex-col items-center flex-shrink-0 mt-0.5">
-          <div className={clsx(
-            'w-5 h-5 rounded-full flex items-center justify-center',
-            isActive ? 'bg-purple-100 dark:bg-purple-900/50 ring-1 ring-purple-400' : 'bg-th-surface border border-th-border',
-          )}>
-            <Brain size={10} className={clsx(isActive ? 'text-purple-600 dark:text-purple-400 animate-pulse' : 'text-purple-500 dark:text-purple-400')} />
-          </div>
-          {!isLast && <div className="w-px h-2 bg-th-border mt-0.5" />}
-        </div>
-
-        <div className="flex-1 min-w-0 pb-1">
-          <button
-            onClick={() => setThinkingOpen(v => !v)}
-            className="flex items-center gap-2 w-full text-left group/t"
-          >
-            <span className={clsx('text-[11px] font-semibold', isActive ? 'text-purple-600 dark:text-purple-400' : 'text-purple-600 dark:text-purple-400')}>
-              思考
-            </span>
-            {isActive && <span className="text-[10px] text-purple-500 dark:text-purple-400 animate-pulse">進行中…</span>}
-            {durationLabel && <span className="text-[10px] text-th-text-3 font-mono">{durationLabel}</span>}
-            {event.content && (
-              <span className="ml-auto text-th-text-3 group-hover/t:text-th-text-2 transition-colors">
-                {thinkingOpen ? <ChevronUp size={10} /> : <ChevronDown size={10} />}
-              </span>
-            )}
-          </button>
-          {thinkingOpen && event.content && (
-            <div className="mt-1.5 text-[10px] text-th-text-2 font-mono leading-relaxed whitespace-pre-wrap max-h-36 overflow-y-auto rounded-lg bg-white/80 dark:bg-purple-950/40 border border-purple-200/60 dark:border-purple-800/40 px-2.5 py-1.5">
-              {event.content}
-            </div>
-          )}
+      <div className="flex justify-start">
+        <div className="w-full min-w-0 max-w-[82%]">
+          <AgentExecutionBlocks message={msg} />
         </div>
       </div>
     )
   }
 
-  if (event.type === 'delegate') {
+  if (msg.role === 'assistant') {
     return (
-      <div className="flex items-start gap-2.5">
-        <div className="flex flex-col items-center flex-shrink-0 mt-0.5">
-          <div className={clsx(
-            'w-5 h-5 rounded-full flex items-center justify-center',
-            isActive ? 'bg-sky-100 dark:bg-sky-900/50 ring-1 ring-sky-400' : 'bg-th-surface border border-th-border',
-          )}>
-            <Bot size={10} className={clsx(isActive ? 'text-sky-600 dark:text-sky-400' : 'text-sky-500 dark:text-sky-400')} />
-          </div>
-          {!isLast && <div className="w-px h-2 bg-th-border mt-0.5" />}
-        </div>
-        <div className="flex-1 min-w-0 pb-1">
-          <div className="flex items-center gap-1.5 text-[11px]">
-            <span className={clsx('font-semibold', isActive ? 'text-sky-600 dark:text-sky-400' : 'text-sky-600 dark:text-sky-400')}>委派</span>
-            <span className="text-th-text-3">→</span>
-            <span className={clsx('font-bold', isActive ? 'text-sky-700 dark:text-sky-300' : 'text-sky-700 dark:text-sky-300')}>
-              {event.name}
-            </span>
-            {isActive && <Loader2 size={10} className="text-sky-500 animate-spin" />}
-            {durationLabel && (
-              <span className="ml-auto text-[10px] text-th-text-3 font-mono">{durationLabel}</span>
-            )}
-          </div>
-          {/* 子代理人即時進度（tool_progress 事件累積） */}
-          {event.content && (
-            <div className="mt-1.5 text-[10px] text-th-text-2 font-mono leading-relaxed whitespace-pre-wrap max-h-28 overflow-y-auto rounded-lg bg-sky-50/80 dark:bg-sky-950/30 border border-sky-200/60 dark:border-sky-800/40 px-2.5 py-1.5">
-              {event.content}
-            </div>
-          )}
-        </div>
-      </div>
-    )
-  }
-
-  if (event.type === 'compaction') {
-    return (
-      <div className="flex items-start gap-2.5">
-        <div className="flex flex-col items-center flex-shrink-0 mt-0.5">
-          <div className={clsx(
-            'w-5 h-5 rounded-full flex items-center justify-center',
-            isActive ? 'bg-teal-100 dark:bg-teal-900/50 ring-1 ring-teal-400' : 'bg-th-surface border border-th-border',
-          )}>
-            <DatabaseZap size={10} className={clsx(isActive ? 'text-teal-600 dark:text-teal-400 animate-pulse' : 'text-teal-500 dark:text-teal-400')} />
-          </div>
-          {!isLast && <div className="w-px h-2 bg-th-border mt-0.5" />}
-        </div>
-        <div className="flex-1 min-w-0 pb-1">
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-[11px] font-semibold text-teal-600 dark:text-teal-400">壓縮對話</span>
-            {isActive && <span className="text-[10px] text-teal-500 animate-pulse">進行中…</span>}
-            {event.tokensBefore != null && event.tokensBefore > 0 && !isActive && (
-              <span className="text-[10px] font-mono text-th-text-3">
-                <span className="text-orange-400">{(event.tokensBefore / 1000).toFixed(1)}k</span>
-                {event.tokensAfter != null
-                  ? <> → <span className="text-emerald-500">{(event.tokensAfter / 1000).toFixed(1)}k</span>
-                    <span className="text-th-text-3/60"> (-{((1 - event.tokensAfter / event.tokensBefore) * 100).toFixed(0)}%)</span>
-                    </>
-                  : <span className="text-th-text-3/60"> tokens</span>
-                }
-              </span>
-            )}
-            {durationLabel && <span className="ml-auto text-[10px] text-th-text-3 font-mono">{durationLabel}</span>}
-          </div>
-          {event.content && (
-            <p className="mt-1 text-[10px] text-th-text-2 leading-relaxed line-clamp-2 opacity-70">{event.content}</p>
-          )}
-        </div>
-      </div>
-    )
-  }
-
-  // tool
-  return (
-    <div className="flex items-center gap-2.5">
-      <div className="flex flex-col items-center flex-shrink-0">
-        <div className={clsx(
-          'w-5 h-5 rounded-full flex items-center justify-center',
-          isActive ? 'bg-amber-100 dark:bg-amber-900/50 ring-1 ring-amber-400' : 'bg-th-surface border border-th-border',
-        )}>
-          <Wrench size={9} className={clsx(isActive ? 'text-amber-600 dark:text-amber-400' : 'text-amber-500 dark:text-amber-400')} />
-        </div>
-        {!isLast && <div className="w-px h-2 bg-th-border mt-0.5" />}
-      </div>
-      <div className="flex-1 flex items-center gap-1.5 text-[11px] min-w-0">
-        <span className={clsx('font-semibold truncate', isActive ? 'text-amber-600 dark:text-amber-400' : 'text-amber-600 dark:text-amber-400')}>
-          {event.name}
-        </span>
-        {isActive && <Loader2 size={10} className="text-amber-500 animate-spin flex-shrink-0" />}
-        {durationLabel && (
-          <span className="ml-auto text-[10px] text-th-text-3 font-mono flex-shrink-0">{durationLabel}</span>
+      <AgentExecutionBlocks
+        message={msg}
+        renderText={(text, context) => (
+          <AssistantTextBubble
+            text={text}
+            presentation={context.presentation}
+            sessionId={sessionId}
+            agentId={agentId}
+            timestamp={context.isLastText ? msg.timestamp : undefined}
+            usage={context.isLastText ? usage : undefined}
+          />
         )}
+      />
+    )
+  }
+
+  return (
+    <div className="flex justify-end">
+      <div className="max-w-[82%] min-w-0 rounded-2xl rounded-tr-sm bg-gradient-to-b from-th-primary to-th-primary-2 px-4 py-2.5 text-sm text-white shadow-card">
+        <p className="whitespace-pre-wrap break-words">{msg.content}</p>
+        <div className="mt-1 flex flex-wrap items-center justify-end gap-2">
+          <p className="text-[11px] text-blue-200/70">
+            {displayName} · {new Date(msg.timestamp).toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit' })}
+          </p>
+        </div>
       </div>
     </div>
   )

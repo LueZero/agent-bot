@@ -44,6 +44,8 @@ import {
   repeatedCallPattern,
   type PromptRunState,
 } from './runtime-policy.js';
+import { makePublicProgressExtension } from './response-policy/public-progress-extension.js';
+import { makeFinalResponseGuardExtension } from './response-policy/final-response-guard-extension.js';
 export { beginPromptRun, endPromptRun } from './runtime-policy.js';
 
 // ── pi-subagents extension path（自動偵測：安裝即生效）─────────────────────────────
@@ -383,10 +385,21 @@ export async function createSession(sessionId: string, userId: string): Promise<
     () => entryRef?.promptRun,
     { temperature: agentConfig.temperature, topP: agentConfig.topP, maxTokens: agentConfig.maxTokens },
   );
+  const publicProgressExtension = makePublicProgressExtension(
+    () => entryRef?.promptRun,
+  );
+  const finalResponseGuardExtension = makeFinalResponseGuardExtension(
+    sessionId,
+    () => entryRef?.promptRun,
+  );
   const loader = new SecureResourceLoader(new OperationalResourceLoader(new DefaultResourceLoader({
     cwd: workspaceDir,
     agentDir: _deps.agentDir,
-    extensionFactories: [loopGuardExtension],
+    extensionFactories: [
+      loopGuardExtension,
+      publicProgressExtension,
+      finalResponseGuardExtension,
+    ],
     // 若 pi-subagents 已安裝（/app/node_modules/pi-subagents），自動載入 subagent 工具
     ...(piSubagentsDir ? { additionalExtensionPaths: [piSubagentsDir] } : {}),
   }), agentConfig.tools));

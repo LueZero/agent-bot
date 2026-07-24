@@ -65,7 +65,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     if (agentDef.remoteOrchestrator && !isSelf(agentDef.remoteOrchestrator)) {
       try {
         const remoteAgentId = agentDef.remoteAgentId ?? agentId;
-        // Pi 先建立 session（取得 sessionId），再帶給 XXX 使用（統一 ID）
+        // Pi 先建立 session（取得 sessionId），再帶給 ODT 使用（統一 ID）
         const session = await sessionStore.create({ userId, agentId, remoteOrchestrator: agentDef.remoteOrchestrator });
         const remoteResp = await fetch(`${agentDef.remoteOrchestrator}/api/sessions`, {
           method: 'POST',
@@ -280,6 +280,13 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     if (!session || !sessionBelongsTo(session.userId, userId)) {
       return res.status(404).json({ error: 'Session not found' });
     }
+    const emptyStats = {
+      sessionId: req.params.id,
+      contextUsage: null,
+      contextBudget: null,
+      activeContextActivity: null,
+      lastPromptActivity: null,
+    };
 
     if (session.remoteOrchestrator) {
       try {
@@ -287,21 +294,21 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
           `${session.remoteOrchestrator}/api/sessions/${req.params.id}/stats`,
           { headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId }, signal: AbortSignal.timeout(8_000) },
         );
-        if (!r.ok) return res.json({ sessionId: req.params.id, contextUsage: null });
+        if (!r.ok) return res.json(emptyStats);
         return res.json(await r.json());
       } catch {
-        return res.json({ sessionId: req.params.id, contextUsage: null });
+        return res.json(emptyStats);
       }
     }
 
     const endpoint = session.agentEndpoint;
-    if (!endpoint) return res.json({ sessionId: req.params.id, contextUsage: null });
+    if (!endpoint) return res.json(emptyStats);
     try {
       const r = await fetch(`${endpoint}/sessions/${req.params.id}/stats`, { signal: AbortSignal.timeout(8_000) });
-      if (!r.ok) return res.json({ sessionId: req.params.id, contextUsage: null });
+      if (!r.ok) return res.json(emptyStats);
       return res.json(await r.json());
     } catch {
-      return res.json({ sessionId: req.params.id, contextUsage: null });
+      return res.json(emptyStats);
     }
   });
 

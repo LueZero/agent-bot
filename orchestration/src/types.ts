@@ -203,7 +203,8 @@ export type AgentStreamEvent =
   | { type: 'compaction_start'; reason: 'threshold' | 'overflow' | 'manual'; sessionId: string }
   | {
       type: 'compaction_end'; summary: string; tokensBefore: number; tokensAfter?: number;
-      errorMessage?: string; aborted?: boolean; willRetry?: boolean; sessionId: string;
+      errorMessage?: string;
+      aborted?: boolean; willRetry?: boolean; sessionId: string;
     }
   /**
    * 每輪 AI 回應完成後注入；tokens 來自 Runner 的 contextInputTokens，不是累積 usage。

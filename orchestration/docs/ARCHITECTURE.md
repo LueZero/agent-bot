@@ -214,7 +214,7 @@ A2A 目前是節點級信任：只要 `X-A2A-Secret` 正確，Orchestrator 會�
 | POST | `/sessions/:id/prompt/stream` | 發送訊息（SSE 串流）|
 | POST | `/sessions/:id/prompt` | 同步呼叫（A2A 使用）|
 | POST | `/sessions/:id/compact/stream` | 手動壓縮對話（SSE 串流）|
-| GET | `/sessions/:id/stats` | 取得 context token 用量（用於前台進度條）|
+| GET | `/sessions/:id/stats` | 取得 context token／保留額度、active context 活動與最近 prompt 統計（供前台 reload 還原）|
 | POST | `/sessions/:id/abort` | 中止目前 prompt；會呼叫 pi AgentSession `abort()` |
 | POST | `/sessions/:id/steer` | Steering |
 | POST | `/sessions/:id/follow-up` | Follow-up |
@@ -247,13 +247,26 @@ Pi 內建工具輸出由 SDK 原生工具層保護，避免單次讀檔或命令
 
 Runner 不對 Pi 已處理的內建工具結果做第二次截斷。`read` 使用 `offset` / `limit` 接續；`bash` 可依結果中的完整輸出暫存路徑再讀取。
 
-Runner 也不再對平台工具（例如 `delegate_agent`、`read_shared_file`）或 `agents/<id>/tools/*` 載入的專案自訂工具施加通用截斷，也不另存 `.iotclaw/tool-results`。工具結果原樣交給 Pi；若未來實測需要限制，應依各工具的輸出型態分別設計。
+Runner 也不再對平台工具（例如 `delegate_agent`、`read_shared_file`）或 `agents/<id>/tools/*` 載入的專案自訂工具施加通用截斷，也不另存。工具結果原樣交給 Pi；若未來實測需要限制，應依各工具的輸出型態分別設計。
 
 Context 壓縮門檻、回應保留區與 `keepRecentTokens` 會在 Session 建立時依模型 `contextWindow` / `maxTokens` 計算；之後不逐輪改寫。
 
 #### 專案查證補救
 
 `expectsProjectVerification()` 只辨識明確要求確認目前專案、設定、流程、程式碼或路徑的問題。若第一個 turn 完全沒有工具呼叫，Runner 只排入一次 follow-up 查證提醒。一般知識、寫作及不需要專案證據的問題不觸發；這不是全域 `tool_choice: required`。
+
+#### 公開進度與 Final Guard
+
+Agent Runner 透過兩個 session-scoped Pi ExtensionFactory 分開處理：
+
+- `makePublicProgressExtension()`：只在一般 `before_agent_start` 加入精簡、公開的 commentary guidance；短問答不強制固定進度階段。
+- `makeFinalResponseGuardExtension()`：在 `agent_end` 依事件順序檢查最後一次 toolCall／toolResult 之後是否有非空白 Assistant text；沒有時只排入一次隱藏 finalization，並在該補答回合的 `tool_call` 阻擋新工具。
+
+工具前的 Assistant text 是 commentary，不能單獨滿足 final。補答仍沒有可顯示文字時，Runner 回傳 `EMPTY_FINAL_RESPONSE`。兩個 extension 都不使用 `session_before_compact`、`session_compact`、`firstKeptEntryId` 或 compaction summary，詳見 [需求 00002 設計規格](./requirements/00002/DESIGN-SPEC.md#6-需求-3final-answer-保證)。
+
+#### 完整執行紀錄與重播
+
+每個 Agent 的 Pi session JSONL 是唯一紀錄來源。`GET /sessions/:id/messages` 保留 Assistant `thinking`、`text`、`toolCall` 與 `toolResult`，並回傳 entry ID、`entryId:contentIndex` block ID、sequence 與 `toolCallId`。Web 的即時 SSE 與歷史資料都交給 `AgentExecutionBlocks`，依 block 原順序呈現；thinking 與大型工具結果可收合，但內容不會從 History API 移除。Main 只保留既有精簡委派進度，Target Agent 的完整紀錄仍位於自己的 `sessionId + agentId`。
 
 #### Sampling
 
@@ -271,7 +284,16 @@ Provider hook 只改寫 adapter 原本已產生的欄位：輸出上限支援 `m
 
 #### Context 使用量
 
-Runner 的 `done` 事件分開回傳 `contextBudget` 與 `taskBudget`。`contextBudget.usedTokens` 是最後一次模型請求的實際 context fill，不是歷史 input token 累計；`reservedTokens` 與壓縮策略使用同一公式。Web 進度條以完整 context window 為分母，斜線區域表示預留回應空間；任務區只顯示模型回合、工具呼叫與暫停原因。
+Runner 的 `done` 事件分開回傳 `contextBudget` 與 `taskBudget`。`contextBudget.usedTokens` 是最後一次模型請求的實際 context fill，不是歷史 input token 累計；`reservedTokens` 與壓縮策略使用同一公式。
+
+`GET /sessions/:id/stats` 供頁面 reload／Session 或 Agent 切換時還原：
+
+- `contextUsage`：目前 token fill。
+- `contextBudget`：`reservedTokens` 與 `usableTokens`。
+- `activeContextActivity`：`session.messages` 中的訊息、Assistant、toolCall、toolResult 與工具錯誤數。
+- `lastPromptActivity`：JSONL active branch 最後一筆 user message 之後的回合、工具、結果與錯誤數；沒有 user prompt 時為 `null`。
+
+Web 不需送新提示詞即可還原上述資訊。進度條以完整 context window 為分母，斜線區域表示預留回應空間；「目前上下文」與「上一輪」分開顯示，避免把 active context 累計與單輪 runtime budget 混為一談。
 
 #### 結構化觀測事件
 

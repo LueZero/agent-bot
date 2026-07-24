@@ -606,7 +606,7 @@ contextTokens > contextWindow - reserveTokens（預設 16384）
 ### 前端建議行為
 
 - `compaction_start`：TraceCard 顯示 `🗜 正在壓縮對話...`（spinner）
-- `compaction_end`：顯示 `已壓縮（節省 N tokens）`，可折疊顯示 summary；同時呼叫訊息刷新（壓縮後歷史已更新）
+- `compaction_end`：顯示 `已壓縮（節省 N tokens）`，可折疊顯示 summary；手動壓縮成功後刷新訊息及 session stats，使 token、保留額度與 active context 工具統計一致
 
 ### Runner 中的設定來源
 

@@ -28,6 +28,8 @@ import { promptProcessingLock, promptAborters } from '../services/prompt-lock.se
 import { handleEvent } from '../controllers/prompt.controller.js';
 import { sumUsage, appendAttachmentHint } from '../utils/content.js';
 import { beginDelegationTurn } from '../tools/delegate.js';
+import { emptyFinalFailure } from '../response-policy/response-finalizer.js';
+import { loadSessionActivity } from '../services/session-activity.service.js';
 import {
   calculateReservedContextTokens,
   LOOP_POLICY,
@@ -93,6 +95,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
     const turnIdx   = { v: 0 };
     const usageRef  = { v: sumUsage([]) };
     const errorRef  = { v: undefined as any };
+    const runId = `${sessionId}:${Date.now()}`;
     // 追蹤本輪是否發生過壓縮，壓縮後的估算 context 大小
     // 用於 done 事件的 contextInputTokens（threshold 壓縮後 lastAsst.usage 是壓縮前的舊值）
     const compactionTokensAfterRef = { v: undefined as number | undefined };
@@ -110,7 +113,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
       }
     };
 
-    send({ type: 'session_start', sessionId, agentId: AGENT_ID, model: `${ctx.agentConfig.provider}/${ctx.agentConfig.model}` });
+    send({ type: 'session_start', runId, sessionId, agentId: AGENT_ID, model: `${ctx.agentConfig.provider}/${ctx.agentConfig.model}` });
 
     const unsubscribe = entry.session.subscribe((event: AgentSessionEvent) => {
       if (event.type === 'compaction_start') {
@@ -158,7 +161,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
         return;
       }
 
-      handleEvent(event, sessionId, turnIdx, toolNames, usageRef, errorRef, send);
+      handleEvent(event, sessionId, turnIdx, toolNames, usageRef, errorRef, send, runId);
     });
 
     setSessionAttachments(sessionId, attachments);
@@ -173,7 +176,12 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
     });
     try {
       await entry.session.prompt(appendAttachmentHint(message, attachments));
-      if (errorRef.v && entry.promptRun?.abortReason) {
+      const finalFailure = !errorRef.v ? emptyFinalFailure(entry.promptRun) : undefined;
+      if (finalFailure) {
+        agentLog('ERROR', sessionId,
+          `model:empty_final_response finalizationAttempted=${finalFailure.finalization.attempted}`);
+        send({ type: 'error', ...finalFailure, sessionId, agentId: AGENT_ID });
+      } else if (errorRef.v && entry.promptRun?.abortReason) {
         const run = entry.promptRun;
         send({
           type: 'done', sessionId, agentId: AGENT_ID, usage: usageRef.v, paused: true,
@@ -318,6 +326,12 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
     try {
       await entry.session.prompt(appendAttachmentHint(message, attachments));
       entry.lastUsedAt = Date.now();
+      const finalFailure = !errorRef.v ? emptyFinalFailure(entry.promptRun) : undefined;
+      if (finalFailure) {
+        agentLog('ERROR', sessionId,
+          `model:empty_final_response finalizationAttempted=${finalFailure.finalization.attempted}`);
+        return res.status(502).json({ error: finalFailure.message, ...finalFailure, usage: usageRef.v });
+      }
       if (usageRef.v.inputTokens === 0 && usageRef.v.outputTokens === 0 && textParts.join('').trim().length === 0) {
         const errMsg = 'AI service returned no usable response. Check model service connectivity and provider logs.';
         agentLog('ERROR', sessionId, `model:empty_response ${errMsg}`);
@@ -427,7 +441,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
     }
   });
 
-  // GET /sessions/:id/stats — 回傳當前 session 的 context 使用量（供前台切換 session 時顯示進度條）
+  // GET /sessions/:id/stats — 回傳 context 使用量及可由 Pi session 客觀還原的活動統計
   router.get('/sessions/:sessionId/stats', async (req, res) => {
     const entry = await getOrRestoreSession(req.params.sessionId);
     if (!entry) return res.status(404).json({ error: 'Session not found' });
@@ -480,8 +494,30 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
             percent: inputTokens !== null ? Math.min(100, (inputTokens / contextWindow) * 100) : null,
           }
         : null;
+      const reservedTokens = contextWindow > 0
+        ? calculateReservedContextTokens(contextWindow, ctx.agentConfig.maxTokens ?? 8192)
+        : 0;
+      const contextBudget = contextWindow > 0
+        ? {
+            reservedTokens,
+            usableTokens: Math.max(0, contextWindow - reservedTokens),
+          }
+        : null;
+      const activity = await loadSessionActivity(
+        req.params.sessionId,
+        msgs,
+        {
+          maxTurns: LOOP_POLICY.maxTurnsPerPrompt,
+          maxToolCalls: LOOP_POLICY.maxToolCallsPerPrompt,
+        },
+      );
 
-      res.json({ sessionId: session.sessionId || req.params.sessionId, contextUsage });
+      res.json({
+        sessionId: session.sessionId || req.params.sessionId,
+        contextUsage,
+        contextBudget,
+        ...activity,
+      });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }

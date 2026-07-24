@@ -20,6 +20,7 @@ export function handleEvent(
   usageRef: { v: UsageSnapshot },
   errorRef: { v?: any },
   send?: (data: object) => void,
+  runId = sessionId,
 ): void {
   switch (event.type) {
     case 'agent_start':
@@ -32,17 +33,21 @@ export function handleEvent(
 
     case 'message_update': {
       const ae = event.assistantMessageEvent;
+      const contentIndex = 'contentIndex' in ae ? ae.contentIndex : undefined;
+      const blockId = contentIndex === undefined
+        ? undefined
+        : `${runId}:${turnIdx.v}:${contentIndex}`;
       switch (ae.type) {
-        case 'text_delta':     send?.({ type: 'text_delta',     delta: ae.delta, sessionId, agentId: AGENT_ID }); break;
-        case 'thinking_delta': send?.({ type: 'thinking_delta', delta: ae.delta, sessionId, agentId: AGENT_ID }); break;
-        case 'text_start':     send?.({ type: 'text_start',     sessionId, agentId: AGENT_ID }); break;
-        case 'text_end':       send?.({ type: 'text_end',       sessionId, agentId: AGENT_ID }); break;
+        case 'text_delta':     send?.({ type: 'text_delta',     delta: ae.delta, contentIndex, blockId, runId, sessionId, agentId: AGENT_ID }); break;
+        case 'thinking_delta': send?.({ type: 'thinking_delta', delta: ae.delta, contentIndex, blockId, runId, sessionId, agentId: AGENT_ID }); break;
+        case 'text_start':     send?.({ type: 'text_start',     contentIndex, blockId, runId, sessionId, agentId: AGENT_ID }); break;
+        case 'text_end':       send?.({ type: 'text_end',       contentIndex, blockId, runId, sessionId, agentId: AGENT_ID }); break;
         case 'thinking_start':
           agentLog('INFO', sessionId, 'think:start');
-          send?.({ type: 'thinking_start', sessionId, agentId: AGENT_ID }); break;
+          send?.({ type: 'thinking_start', contentIndex, blockId, runId, sessionId, agentId: AGENT_ID }); break;
         case 'thinking_end':
           agentLog('INFO', sessionId, 'think:end');
-          send?.({ type: 'thinking_end', sessionId, agentId: AGENT_ID }); break;
+          send?.({ type: 'thinking_end', contentIndex, blockId, runId, sessionId, agentId: AGENT_ID }); break;
       }
       break;
     }
@@ -63,7 +68,7 @@ export function handleEvent(
       const shortId = event.toolCallId.split('|')[0];
       const argsStr = JSON.stringify(event.args ?? {});
       agentLog('INFO', sessionId, `tool:start name=${event.toolName} id=${shortId} args=${argsStr.length > 400 ? argsStr.slice(0, 400) + '...' : argsStr}`);
-      send?.({ type: 'tool_start', toolName: event.toolName, toolCallId: event.toolCallId, args: event.args, sessionId, agentId: AGENT_ID }); break;
+      send?.({ type: 'tool_start', toolName: event.toolName, toolCallId: event.toolCallId, args: event.args, runId, sessionId, agentId: AGENT_ID }); break;
     }
 
     case 'tool_execution_end': {
@@ -80,8 +85,9 @@ export function handleEvent(
 
       send?.({
         type: 'tool_end', toolName, toolCallId: event.toolCallId, isError,
+        result: rc,
         details: (event.result as any)?.details,
-        sessionId, agentId: AGENT_ID,
+        runId, sessionId, agentId: AGENT_ID,
       }); break;
     }
 

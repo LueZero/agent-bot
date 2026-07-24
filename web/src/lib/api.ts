@@ -2,7 +2,7 @@
 import { STORAGE_KEYS, getStorage } from './storage'
 
 const getOrchestrationBase = () => {
-  // nanoclaw-pi-web: /api/orchestration proxy → orchestrator (port 9000)
+  // /api/orchestration proxy → orchestrator (port 9000)
   return '/api/orchestration'
 }
 
@@ -25,10 +25,11 @@ async function orchReq<T>(path: string, init?: RequestInit): Promise<T> {
   }
   return res.json()
 }
-
 const orchGet = <T>(path: string) => orchReq<T>(path)
 const orchPost = <T>(path: string, body?: unknown) =>
   orchReq<T>(path, { method: 'POST', body: JSON.stringify(body ?? {}) })
+const orchPut = <T>(path: string, body?: unknown) =>
+  orchReq<T>(path, { method: 'PUT', body: body !== undefined ? JSON.stringify(body) : undefined })
 const orchDel = <T>(path: string) => orchReq<T>(path, { method: 'DELETE' })
 
 function buildQuery(params?: Record<string, unknown>): string {
@@ -39,6 +40,121 @@ function buildQuery(params?: Record<string, unknown>): string {
 }
 
 // ── Types ─────────────────────────────────────────────────
+export interface DashboardMetrics {
+  uptime: number
+  memoryUsage: { total: number; used: number; free: number }
+  diskUsage: { total: number; used: number; free: number; path: string }
+  nanoclaw: { running: boolean; pid?: number; uptime?: number }
+  containers: { running: number; total: number }
+  containerDetails?: { running: number; idle: number; stopped: number }
+  cpu?: number
+  todayContainerRuns?: number
+  activeSessions?: number
+  todayMessages?: number
+  todayTokens?: number
+  todayOutputTokens?: number
+  todayScheduledRuns?: number
+  todayScheduledTotal?: number
+}
+
+export interface RegisteredGroup {
+  name: string
+  folder: string
+  trigger: string
+  description?: string
+  platform?: string
+  jid?: string
+  lastActivity?: string
+  mediaUsage?: { totalSize: number; fileCount: number }
+  todayConversations?: number
+  todayTokens?: number
+  todayOutputTokens?: number
+  todayMessages?: number
+  currentModel?: string
+  isRunning?: boolean
+  /** If set, this group runs on a remote Worker machine via MQ */
+  workerConfig?: { workerId: string }
+}
+
+export interface GroupStats {
+  todayConversations: number
+  todayTokens: number
+  todayOutputTokens: number
+  todayMessages: number
+  todayScheduledRuns: number
+  currentModel?: string
+  isRunning: boolean
+}
+
+export interface ScheduledTask {
+  id: string
+  group_folder: string
+  chat_jid: string
+  prompt: string
+  schedule_type: string
+  schedule_value: string
+  next_run?: string
+  last_run?: string
+  last_result?: string
+  status: string
+  created_at?: string
+  context_mode?: string
+}
+
+export interface ChatInfo {
+  jid: string
+  name: string
+  unreadCount: number
+  lastMessage?: string
+}
+
+export interface BoardEntry {
+  id?: string
+  runId: string
+  group: string
+  status: string
+  prompt?: string
+  result?: string
+  startedAt?: string
+  finishedAt?: string
+  model?: string
+  source?: string
+  timestamp?: string
+}
+
+export interface ConversationListItem {
+  filename: string
+  timestamp?: string
+  createdAt?: string
+  preview?: string
+  content?: string
+}
+
+export interface ConversationFileItem {
+  filename: string
+  timestamp?: string
+  content: string
+}
+
+export interface GroupConfig {
+  containerConfig?: Record<string, unknown>
+  [key: string]: unknown
+}
+
+export interface ModelProvider {
+  provider: string
+  displayName: string
+  models: string[]
+}
+
+export interface SkillInfo { name: string; description?: string; selected?: boolean; type?: 'local' | 'global' }
+export interface McpInfo { name: string; description?: string; selected?: boolean; type?: 'local' | 'global' }
+export interface UnregisteredGroup {
+  jid: string
+  name: string
+  lastActivity: string | null
+  platform?: 'whatsapp' | 'telegram' | 'web'
+}
 
 export interface SessionListItem {
   id: string
@@ -56,6 +172,27 @@ export interface SessionListItem {
     cacheWriteTokens: number
     totalCostUsd: number
   }
+}
+
+export interface SessionContextStats {
+  sessionId: string
+  userMessages: number
+  assistantMessages: number
+  totalMessages: number
+  /** Input tokens of latest assistant turn ─X the current context window fill. null before first AI reply. */
+  latestInputTokens: number | null
+  /** Output tokens of latest assistant turn ─X the last AI response size. */
+  latestOutputTokens: number | null
+  /** Fallback estimate from char counts when opencode.db unavailable. */
+  estimatedTotalTokens: number
+  contextWindowSize: number
+  pctTotal: number
+  lastActiveAt?: string
+}
+
+export interface UserSessionGroup {
+  userId: string
+  sessions: SessionListItem[]
 }
 
 // ── Pi Orchestrator Types ─────────────────────────────────
@@ -118,12 +255,63 @@ export interface PiTaskCreateDto {
   tags?: string[]
 }
 
+export interface HistoryContentBlock {
+  id?: string
+  type: string
+  contentIndex: number
+  text?: string
+  thinking?: string
+  thinkingSignature?: string
+  toolCallId?: string
+  toolName?: string
+  arguments?: unknown
+  [key: string]: unknown
+}
+
 export interface ChatMessage {
   id: string
-  role: 'user' | 'assistant'
+  sequence?: number
+  role: 'user' | 'assistant' | 'toolResult'
   content: string
+  blocks?: HistoryContentBlock[]
   timestamp: string
   sessionId?: string
+  toolCallId?: string
+  toolName?: string
+  isError?: boolean
+  presentation?: 'commentary' | 'final' | 'execution'
+}
+
+export interface ActiveContextActivity {
+  messageCount: number
+  assistantCount: number
+  toolCallCount: number
+  toolResultCount: number
+  toolErrorCount: number
+}
+
+export interface LastPromptActivity {
+  turns: number
+  toolCalls: number
+  toolResults: number
+  toolErrors: number
+  maxTurns: number
+  maxToolCalls: number
+}
+
+export interface SessionStatsResponse {
+  sessionId: string
+  contextUsage: {
+    tokens: number | null
+    contextWindow: number
+    percent: number | null
+  } | null
+  contextBudget: {
+    reservedTokens: number
+    usableTokens: number
+  } | null
+  activeContextActivity: ActiveContextActivity | null
+  lastPromptActivity: LastPromptActivity | null
 }
 
 export interface UploadedFileMeta {
@@ -192,15 +380,23 @@ export const api = {
   /** 取得 session context token 用量（切換 session 時初始化進度條用） */
   piSessionStats: (sessionId: string, agentId?: string) => {
     const qs = agentId ? `?agentId=${encodeURIComponent(agentId)}` : ''
-    return orchGet<{ sessionId: string; contextUsage: { tokens: number | null; contextWindow: number; percent: number | null } | null }>(
+    return orchGet<SessionStatsResponse>(
       `/api/sessions/${encodeURIComponent(sessionId)}/stats${qs}`
-    ).catch(() => ({ sessionId, contextUsage: null }))
+    ).catch(() => ({
+      sessionId,
+      contextUsage: null,
+      contextBudget: null,
+      activeContextActivity: null,
+      lastPromptActivity: null,
+    }))
   },
   piMessages: (sessionId: string, agentId?: string) => {
     const qs = agentId ? `?agentId=${encodeURIComponent(agentId)}` : ''
     return orchGet<ChatMessage[]>(`/api/sessions/${encodeURIComponent(sessionId)}/messages${qs}`)
       .catch(() => [] as ChatMessage[])
   },
+  piSendMessage: (sessionId: string, content: string) =>
+    orchPost<{ success: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, { content }),
 
   /** 手動觸發 context 壓縮，回傳 SSE Response（呼叫方自行讀取串流） */
   piCompact: (sessionId: string, agentId?: string, customInstructions?: string, signal?: AbortSignal): Promise<Response> => {
@@ -264,6 +460,147 @@ export const api = {
   piWorkspaceFileDelete: (sessionId: string, relativePath: string, agentId?: string) =>
     orchDel<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/workspace/${relativePath.split('/').map(encodeURIComponent).join('/')}${agentId ? `?agentId=${encodeURIComponent(agentId)}` : ''}`),
 
+  health: () => orchGet<{ ok: boolean; uptime?: number }>('/api/health'),
+
+  // Nanoclaw-web compatible endpoints (FCS/DCB/AMS/DUTY pages)
+  dashboard: () => orchGet<DashboardMetrics>('/api/dashboard'),
+  status: () => orchGet<{ nanoclaw: { running: boolean } }>('/api/status'),
+  logs: (lines = 200) => orchGet<{ logs: string[] }>(`/api/logs?lines=${lines}`),
+  serviceToggle: (enable: boolean) => orchPost('/api/service/toggle', { enable }),
+  serviceRestart: () => orchPost('/api/service/restart'),
+
+  groups: (includeStats = false) =>
+    orchGet<RegisteredGroup[]>(`/api/groups${includeStats ? '?includeStats=true' : ''}`),
+  group: (folder: string) => orchGet<RegisteredGroup & { tasks: ScheduledTask[] }>(`/api/groups/${folder}`),
+  groupStats: (folder: string) => orchGet<GroupStats>(`/api/groups/${folder}/stats`),
+  groupConfig: (folder: string) => orchGet<GroupConfig>(`/api/groups/${folder}/config`),
+  groupConfigSave: (folder: string, data: unknown) => orchPut(`/api/groups/${folder}/config`, data),
+  groupLogs: (folder: string, lines = 200) => orchGet<{ logs: string[] }>(`/api/groups/${folder}/logs?lines=${lines}`),
+  groupRestart: (folder: string) => orchPost(`/api/groups/${folder}/restart`),
+  groupSessionDelete: (folder: string) => orchPost(`/api/groups/${folder}/session/delete`),
+  groupDelete: (folder: string) => orchDel(`/api/groups/${folder}`),
+  groupConversation: (folder: string, userId?: string, sessionId?: string, agentName?: string) =>
+    orchGet<{ content: string; filename: string }>(`/api/groups/${folder}/conversation${userId || sessionId || agentName
+      ? `?${new URLSearchParams({
+        ...(userId ? { userId } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        ...(agentName ? { agentName } : {}),
+      }).toString()}`
+      : ''
+      }`),
+  groupConversationByFilename: (folder: string, filename: string) =>
+    orchGet<ConversationFileItem>(`/api/groups/${folder}/conversations/${encodeURIComponent(filename)}`),
+  groupConversations: (folder: string) =>
+    orchGet<ConversationListItem[]>(`/api/groups/${folder}/conversations`),
+  groupSkills: (folder: string) => orchGet<SkillInfo[]>(`/api/groups/${folder}/skills`),
+  groupMcps: (folder: string) => orchGet<McpInfo[]>(`/api/groups/${folder}/mcps`),
+  skills: () => orchGet<SkillInfo[]>('/api/skills'),
+  mcps: () => orchGet<McpInfo[]>('/api/mcps'),
+  groupsUnregistered: () => orchGet<UnregisteredGroup[]>('/api/groups/unregistered'),
+  groupSendMessage: (folder: string, text: string, userId?: string, sessionId?: string, correlationId?: string) =>
+    orchPost(`/api/groups/${folder}/message`, { text, userId, ...(sessionId ? { sessionId } : {}), ...(correlationId ? { correlationId } : {}) }),
+  /**
+   * Send message with optional file attachments via multipart/form-data.
+   * Up to `files.length` files are sent; backend writes one IPC payload per file.
+   * The first IPC carries `text` (so the agent sees text + first file together);
+   * subsequent files are sent as separate payloads with no text.
+   */
+  groupSendMessageWithFiles: async (
+    folder: string,
+    text: string,
+    files: File[],
+    userId?: string,
+    sessionId?: string,
+    correlationId?: string,
+  ) => {
+    const url = `${getOrchestrationBase()}/api/groups/${folder}/message`
+    const headers = getHeaders() // no Content-Type ─X browser sets multipart boundary
+    for (let i = 0; i < files.length; i++) {
+      const fd = new FormData()
+      // Only the first payload carries the text; the rest are file-only.
+      if (i === 0 && text) fd.append('text', text)
+      if (userId) fd.append('userId', userId)
+      if (sessionId) fd.append('sessionId', sessionId)
+      if (i === 0 && correlationId) fd.append('correlationId', correlationId)
+      fd.append('file', files[i], files[i].name)
+      const res = await fetch(url, { method: 'POST', headers, body: fd })
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: res.statusText }))
+        throw new Error((err as { error?: string }).error || res.statusText)
+      }
+    }
+    return { success: true }
+  },
+  groupModel: (folder: string, model: string) =>
+    orchPost(`/api/groups/${folder}/model`, { model }),
+  groupAgentsMd: (folder: string) =>
+    orchGet<{ content: string }>(`/api/groups/${folder}/agents-md`),
+  groupAgentsMdSave: (folder: string, content: string) =>
+    orchPut<{ success: boolean }>(`/api/groups/${folder}/agents-md`, { content }),
+  globalAgentsMd: () =>
+    orchGet<{ content: string }>('/api/global/agents-md'),
+  globalAgentsMdSave: (content: string) =>
+    orchPut<{ success: boolean }>('/api/global/agents-md', { content }),
+  // Session management (per web user)
+  sessionList: (folder: string, userId: string, agentName = 'default') =>
+    orchGet<SessionListItem[]>(`/api/groups/${folder}/sessions?userId=${encodeURIComponent(userId)}&agentName=${encodeURIComponent(agentName)}`),
+  /** Structured chat history for one (folder, sessionId, userId, agentName).
+   *  Returned rows carry real DB ids ─X preferred over groupConversation() which
+   *  emits markdown that the FE has to parse. */
+  sessionMessages: (folder: string, sessionId: string, userId: string, agentName = 'default') =>
+    orchGet<Array<{
+      id: string
+      role: 'user' | 'assistant'
+      content: string
+      senderName?: string
+      timestamp: string
+      sessionId: string
+      attachments?: Array<{
+        mediaId: string
+        mediaType: 'image' | 'video' | 'audio' | 'document'
+        filename: string
+        caption?: string
+        size?: number
+        url: string
+      }>
+    }>>(`/api/groups/${folder}/sessions/${encodeURIComponent(sessionId)}/messages?userId=${encodeURIComponent(userId)}&agentName=${encodeURIComponent(agentName)}`),
+  sessionNew: (folder: string, userId: string) =>
+    orchPost<{ success: boolean; message: string }>(`/api/groups/${folder}/session/new`, { userId }),
+  sessionSwitch: (folder: string, userId: string, sessionId: string, agentName = 'default') =>
+    orchPost<{ success: boolean; message: string }>(`/api/groups/${folder}/session/switch`, { userId, sessionId, agentName }),
+  sessionDelete: (folder: string, userId: string, sessionId: string) =>
+    orchDel<{ success: boolean; message: string }>(`/api/groups/${folder}/session/${encodeURIComponent(sessionId)}?userId=${encodeURIComponent(userId)}`),
+  sessionStats: (folder: string, sessionId: string, userId: string) =>
+    orchGet<SessionContextStats>(`/api/groups/${folder}/session/${encodeURIComponent(sessionId)}/stats?userId=${encodeURIComponent(userId)}`),
+  sessionCompact: (folder: string, sessionId: string, userId: string) =>
+    orchPost<{ success: boolean; message: string }>(`/api/groups/${folder}/session/${encodeURIComponent(sessionId)}/compact`, { userId }),
+  // ── Abort / Status ─────────────────────────────────────
+  /** Abort the currently running AI prompt for a user. */
+  groupAbort: (folder: string, userId: string, sessionId?: string) =>
+    orchPost<{ success: boolean; message: string }>(`/api/groups/${folder}/abort`, { userId, ...(sessionId ? { sessionId } : {}) }),
+  /** Check if AI is currently processing for a user. */
+  groupProcessingStatus: (folder: string, userId: string) =>
+    orchGet<{ isProcessing: boolean; processingStart?: number }>(`/api/groups/${folder}/status?userId=${encodeURIComponent(userId)}`),
+  groupCreate: (body: {
+    name: string; folder: string; trigger: string; model?: string;
+    jid?: string; platform?: 'whatsapp' | 'telegram' | 'web'; selectedSkills?: string[]; selectedMcps?: string[];
+    extraTools?: { apt?: string[]; pip?: string[]; npm?: string[] };
+    ohMyOpencode?: boolean;
+  }) => orchPost<{ jobId: string }>('/api/groups/create', body),
+
+  modelProviders: () => orchGet<{ providers: ModelProvider[] }>('/api/models/providers'),
+
+  chats: () => orchGet<ChatInfo[]>('/api/chats'),
+  tasks: () => orchGet<ScheduledTask[]>('/api/tasks'),
+  taskCreate: (folder: string, body: { prompt: string; schedule_type: string; schedule_value: string; context_mode?: string }) =>
+    orchPost(`/api/groups/${folder}/tasks`, body),
+  taskUpdate: (id: string, body: { prompt?: string; schedule_type?: string; schedule_value?: string }) =>
+    orchPut(`/api/tasks/${id}`, body),
+  taskTrigger: (id: string) => orchPost(`/api/tasks/${id}/trigger`),
+  taskPause: (id: string) => orchPost(`/api/tasks/${id}/pause`),
+  taskResume: (id: string) => orchPost(`/api/tasks/${id}/resume`),
+  taskDelete: (id: string) => orchDel(`/api/tasks/${id}`),
+
   // ── Pi Orchestration 排程任務 ─────────────────────────────────────────────
   piScheduleTasks: (agentFolder?: string) =>
     orchGet<PiTask[]>(`/api/tasks${agentFolder ? `?agentFolder=${encodeURIComponent(agentFolder)}` : ''}`),
@@ -280,9 +617,41 @@ export const api = {
   piSchedulableFolders: () =>
     orchGet<string[]>('/api/tasks/me/schedulable-folders'),
 
+  userList: (folder: string, agentName = 'default') =>
+    orchGet<UserSessionGroup[]>(`/api/groups/${folder}/sessions/all${agentName !== 'default' ? `?agentName=${encodeURIComponent(agentName)}` : ''}`),
+  userDelete: (folder: string, userId: string) =>
+    orchDel<{ success: boolean; deleted: { sessions: number; messages: number }; message: string }>(`/api/groups/${folder}/users/${encodeURIComponent(userId)}`),
+
+  diagnosticDb: () => orchGet<DbDiagReport>('/api/diagnostic/db'),
+  diagnosticSession: (folder: string, sessionId: string) =>
+    orchGet<SessionDetailReport>(`/api/diagnostic/session/${encodeURIComponent(folder)}/${encodeURIComponent(sessionId)}`),
+
+  // ── System Monitor ──────────────────────────────────────
+  monitorLatest: () => orchGet<MonitorSnapshot>('/api/monitor/latest'),
+  monitorHostMetrics: (params?: { from?: string; to?: string; limit?: number }) =>
+    orchGet<MonitorHostRow[]>(`/api/monitor/host-metrics${buildQuery(params)}`),
+  monitorContainerMetrics: (params?: { group?: string; container?: string; limit?: number }) =>
+    orchGet<MonitorContainerRow[]>(`/api/monitor/container-metrics${buildQuery(params)}`),
+  monitorProcessChecks: (params?: { group?: string; name?: string; alive?: boolean; limit?: number }) =>
+    orchGet<MonitorProcessRow[]>(`/api/monitor/process-checks${buildQuery(params)}`),
+  monitorAlerts: (params?: { severity?: string; category?: string; group?: string; resolved?: boolean; limit?: number }) =>
+    orchGet<MonitorAlertRow[]>(`/api/monitor/alerts${buildQuery(params)}`),
+  monitorRestartLog: (params?: { group?: string; limit?: number }) =>
+    orchGet<MonitorRestartRow[]>(`/api/monitor/restart-log${buildQuery(params)}`),
+
   // ── Compose 控制 API（管理員限定）───────────────────────────────────────────
   composeServices: (env: ComposeEnv) =>
     orchGet<ComposeServicesResult>(`/api/compose/services?env=${env}`),
+  composeStart: (serviceId: string, env: ComposeEnv) =>
+    orchPost<ComposeActionResult>(`/api/compose/services/${encodeURIComponent(serviceId)}/start`, { env }),
+  composeStop: (serviceId: string, env: ComposeEnv) =>
+    orchPost<ComposeActionResult>(`/api/compose/services/${encodeURIComponent(serviceId)}/stop`, { env }),
+  composeDown: (serviceId: string, env: ComposeEnv) =>
+    orchPost<ComposeActionResult>(`/api/compose/services/${encodeURIComponent(serviceId)}/down`, { env }),
+  composeRestart: (serviceId: string, env: ComposeEnv) =>
+    orchPost<ComposeActionResult>(`/api/compose/services/${encodeURIComponent(serviceId)}/restart`, { env }),
+  composeBuild: (serviceId: string, env: ComposeEnv) =>
+    orchPost<ComposeActionResult>(`/api/compose/services/${encodeURIComponent(serviceId)}/build`, { env }),
 
   /**
    * SSE 串流版本：即時輸出 docker compose 操作的 stdout / stderr
@@ -376,6 +745,9 @@ export const api = {
       reader.releaseLock()
     }
   },
+  /** 取得已存在的 insight（本人可看 draft/private） */
+  piSessionInsight: (sessionId: string) =>
+    orchGet<InsightRecord>(`/api/sessions/${encodeURIComponent(sessionId)}/analyze`),
   /** 更新公開狀態：public / private */
   piSessionInsightPublish: (sessionId: string, status: 'public' | 'private') =>
     orchPost<InsightRecord>(`/api/sessions/${encodeURIComponent(sessionId)}/analyze/publish`, { status }),
@@ -431,6 +803,244 @@ export type InsightSseEvent =
   | { type: 'result'; data: InsightRecord }
   | { type: 'error'; message: string }
 
+// ── Diagnostic Types ─────────────────────────────────────
+export interface DbDiagGroupReport {
+  folder: string
+  name: string
+  platform: string
+  messagesDb: {
+    totalMessages: number
+    byPlatform: Record<string, number>
+    bySender: Record<string, number>
+    withSessionId: number
+    withoutSessionId: number
+    distinctSessionIds: string[]
+    distinctChatJids: string[]
+  }
+  opencodeDb: {
+    totalSessions: number
+    totalMessages: number
+    /** opencode.db part ───`──ơ]─t─── token─B─u──I─s─B─u─㵲─G───^ */
+    totalParts: number
+    /** part.message_id ───s─b──── message ───t──── (───`──── 0) */
+    orphanParts: number
+    sessions: Array<{
+      id: string
+      createdAt: string
+      messageCount: number
+      userMessageCount: number
+      assistantMessageCount: number
+      /** ── session ─U─Ҧ─ part ──ơ]─t───/─u─㵥─Ҧ────e───q─^ */
+      partCount: number
+      latestInputTokens: number | null
+      latestOutputTokens: number | null
+      totalInputTokens: number
+      totalOutputTokens: number
+      messagesDbCount: number | null
+      messagesDbUserCount: number | null
+      messagesDbAssistantCount: number | null
+    }>
+  } | null
+  statePointers: {
+    sessionsJson: Record<string, string>
+    runtimeSessionsByAgent: Record<string, string[]>
+  }
+  issues: Array<{
+    severity: 'error' | 'warning' | 'info'
+    code: string
+    message: string
+  }>
+}
+
+export interface DbDiagReport {
+  generatedAt: string
+  messagesDbPath: string
+  messagesDbExists: boolean
+  groups: DbDiagGroupReport[]
+  summary: {
+    totalGroups: number
+    totalIssues: number
+    errorCount: number
+    warningCount: number
+  }
+}
+
+export interface SessionDetailReport {
+  folder: string
+  sessionId: string
+  opencodeSession: Record<string, unknown> | null
+  opencodeMessages: Array<{
+    id: string
+    session_id: string
+    time_created: number
+    time_updated: number
+    data: unknown
+    parts: Array<{
+      id: string
+      message_id: string
+      session_id: string
+      time_created: number
+      time_updated: number
+      data: unknown
+    }>
+  }>
+  opencodeTodos: Array<Record<string, unknown>>
+  messagesDbRows: Array<Record<string, unknown>>
+  errors: string[]
+}
+
+// ── Group Create SSE ─────────────────────────────────────
+export function subscribeGroupCreateStream(
+  jobId: string,
+  onStep: (data: { step: string; label: string; status: string; error?: string }) => void,
+  onDone: () => void,
+  onError: (msg: string) => void,
+) {
+  const base = getOrchestrationBase()
+  const key = getStorage(STORAGE_KEYS.apiKey, '')
+  const url = `${base}/api/groups/create/${encodeURIComponent(jobId)}/stream${key ? `?apiKey=${encodeURIComponent(key)}` : ''}`
+  const es = new EventSource(url)
+  es.addEventListener('step', (e: Event) => {
+    try { onStep(JSON.parse((e as MessageEvent).data)) } catch { /* ignore */ }
+  })
+  es.addEventListener('error_step', (e: Event) => {
+    try {
+      const d = JSON.parse((e as MessageEvent).data)
+      onStep({ ...d, status: 'error' })
+      onError(d.error || '─B─J────')
+    } catch { /* ignore */ }
+    es.close()
+  })
+  es.addEventListener('done', () => { es.close(); onDone() })
+  es.onerror = () => { es.close(); onError('──y─s─u───_') }
+  return () => es.close()
+}
+
+// ── WebSocket ─────────────────────────────────────────────
+export function createWsConnection(
+  onMessage: (ev: { type: string; data?: unknown }) => void,
+  onStateChange?: (connected: boolean) => void,
+) {
+  let ws: WebSocket | null = null
+  let timer: ReturnType<typeof setTimeout> | null = null
+  let stopped = false
+
+  function connect() {
+    if (stopped) return
+    const base = getOrchestrationBase().replace(/^http/, 'ws')
+    const key = getStorage(STORAGE_KEYS.apiKey, '')
+    ws = new WebSocket(`${base}/api/ws${key ? `?apiKey=${encodeURIComponent(key)}` : ''}`)
+
+    ws.onopen = () => {
+      onStateChange?.(true)
+      ws?.send(JSON.stringify({ type: 'subscribe', channels: ['status', 'logs', 'questions', 'orch_board', 'media', 'sys_monitor'] }))
+    }
+    ws.onmessage = (e) => {
+      try { onMessage(JSON.parse(e.data)) } catch { /* ignore */ }
+    }
+    ws.onclose = () => {
+      onStateChange?.(false)
+      if (!stopped) timer = setTimeout(connect, 3000)
+    }
+    ws.onerror = () => ws?.close()
+  }
+
+  connect()
+  return {
+    send: (data: unknown) => ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify(data)),
+    close: () => { stopped = true; if (timer) clearTimeout(timer); ws?.close() },
+  }
+}
+
+// ── System Monitor Types ──────────────────────────────────
+export interface MonitorHostRow {
+  id: number
+  collected_at: string
+  cpu_percent: number
+  cpu_cores: number
+  mem_total_mb: number
+  mem_used_mb: number
+  mem_percent: number
+  disk_info: Array<{ path: string; totalGb: number; usedGb: number; percent: number }>
+  network_info: Array<{ iface: string; rxMbS: number; txMbS: number }>
+}
+
+export interface MonitorContainerRow {
+  id: number
+  collected_at: string
+  container_id: string
+  container_name: string
+  group_name: string | null
+  status: string
+  cpu_percent: number
+  mem_used_mb: number
+  mem_limit_mb: number
+  mem_percent: number
+  net_rx_mb: number
+  net_tx_mb: number
+  disk_read_mb: number
+  disk_write_mb: number
+}
+
+export interface MonitorProcessRow {
+  id: number
+  checked_at: string
+  name: string
+  type: string
+  group_name: string | null
+  is_alive: boolean
+  response_ms: number | null
+  container_name: string | null
+  details: string | null
+}
+
+export interface MonitorAlertRow {
+  id: number
+  created_at: string
+  severity: 'warn' | 'critical'
+  category: string
+  source: string
+  group_name: string | null
+  message: string
+  metric_value: number | null
+  threshold: number | null
+  is_resolved: boolean
+}
+
+export interface MonitorRestartRow {
+  id: number
+  restarted_at: string
+  container_name: string
+  group_name: string | null
+  reason: string
+  method: string
+  success: boolean
+  error_message: string | null
+}
+
+export interface MonitorSnapshot {
+  host: MonitorHostRow | null
+  containers: MonitorContainerRow[]
+  processes: MonitorProcessRow[]
+  activeAlerts: MonitorAlertRow[]
+}
+
+// ── Helpers ───────────────────────────────────────────────
+export function fmtBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KB`
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`
+  return `${(bytes / 1024 ** 3).toFixed(1)} GB`
+}
+
+export function fmtUptime(seconds: number) {
+  const h = Math.floor(seconds / 3600)
+  const m = Math.floor((seconds % 3600) / 60)
+  return h > 0 ? `${h}h ${m}m` : `${m}m`
+}
+
+// ── (FCS 已移至 fcs-api.ts，DUTY 已移至 duty-api.ts) ─────────
+
 // ── Compose 控制 API 型別 ────────────────────────────────────────────────────
 export type ComposeEnv = 'dev' | 'qas' | 'prod'
 
@@ -451,4 +1061,12 @@ export interface ComposeServicesResult {
   env: ComposeEnv
   composeFile: string
   services: ComposeServiceInfo[]
+}
+
+export interface ComposeActionResult {
+  success: boolean
+  serviceId: string
+  action: 'start' | 'stop' | 'down' | 'restart' | 'build'
+  stdout?: string
+  stderr?: string
 }

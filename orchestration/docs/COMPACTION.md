@@ -9,6 +9,8 @@
 
 設計原則：Pi 內建工具使用 SDK 原生輸出保護；自訂工具原樣回傳；對話累積再由 LLM 摘要壓縮。
 
+手動與自動壓縮都使用 Pi 原生文字 summary、cut point、`firstKeptEntryId` 與 recent messages。不掛載 `session_before_compact` 客製 summarizer／checkpoint validator；`makePublicProgressExtension()` 與 `makeFinalResponseGuardExtension()` 只處理公開進度與 final answer，並不參與本管線。
+
 ```
 工具執行完成
      ↓
@@ -278,13 +280,21 @@ prompt.routes.ts
 
 ### stats 端點（GET /sessions/:id/stats）三情境
 
-重整頁面時前台呼叫此端點取得目前 context 用量：
+重整頁面時前台呼叫此端點取得目前 context 用量、保留額度與活動統計。Token 取值仍分為三種情境：
 
 | 情境 | 判斷方式 | 取值來源 | 精確度 |
 |------|---------|----------|--------|
 | **未壓縮** | `msgs[0].role !== 'compactionSummary'` | Pi `calculateContextTokens(lastAsst.usage)` | Provider 回傳值 |
 | **已壓縮、尚無新回應** | 無 `timestamp > compactionTs` 的 assistant | `estimatePostCompactionTokens`（含 overhead 校準）| 估算；中文、圖片與工具 schema 可能使偏差變大 |
 | **已壓縮、已繼續對話** | 找到 `timestamp > compactionTs` 的 assistant | Pi `calculateContextTokens(postCompactionAsst.usage)` | Provider 回傳值 |
+
+同一 response 另外包含：
+
+- `contextBudget`：`reservedTokens`、`usableTokens`。
+- `activeContextActivity`：壓縮後 `session.messages` 中實際仍存在的訊息、Assistant、工具呼叫、工具結果與錯誤數；已被 summary 取代的舊工具不列入。
+- `lastPromptActivity`：JSONL active branch 最近一筆 user prompt 之後的回合與工具統計；沒有 user prompt 時為 `null`。
+
+這些統計由 session／JSONL 客觀計算，不從 compaction summary 解析，也不需送提示詞給模型。
 
 ### done 事件 contextInputTokens
 
@@ -301,7 +311,7 @@ prompt.routes.ts
 | 情境 | 前台行為 |
 |------|---------|
 | 自動壓縮成功 | TraceCard 立即顯示壓縮事件（tokensBefore / tokensAfter）；進度條立即更新 |
-| 手動壓縮成功 | 進度條立即更新；刷新訊息列表；TraceCard 3 秒後清除 |
+| 手動壓縮成功 | 進度條立即更新；刷新訊息列表與 session stats；TraceCard 3 秒後清除 |
 | 手動壓縮 `errorMessage` 含 "Already compacted" | 顯示提示：「對話已是壓縮後狀態，無需再次壓縮」|
 | 其他壓縮失敗 | 顯示錯誤：`壓縮失敗：<errorMessage>` |
 | Provider 掛起、`compaction_end` 未到達 | 壓縮 watchdog（預設 5 分鐘）取消壓縮並解除 SSE；正常 provider 錯誤由 `compaction_end.errorMessage` 回報 |
@@ -314,6 +324,7 @@ prompt.routes.ts
 | 檔案 | 職責 |
 |------|------|
 | `container/runner/src/session-manager.ts` | `recalcOverheadFromSession`、`applyOverheadToEntry`；建立 session 時注入 `compactionSettings` |
-| `container/runner/src/routes/prompt.routes.ts` | `estimatePostCompactionTokens`；攔截 `compaction_end` 計算 `tokensAfter`；stats 端點三情境邏輯 |
+| `container/runner/src/routes/prompt.routes.ts` | `estimatePostCompactionTokens`；攔截 `compaction_end` 計算 `tokensAfter`；組合 stats response |
+| `container/runner/src/services/session-activity.service.ts` | 從 active context 與 JSONL branch 計算工具／回合活動統計 |
 | `container/runner/src/controllers/prompt.controller.ts` | 處理 SSE 事件；`compaction_end` 只 log，send 由 route 負責 |
-| `web/src/pages/claw/ChatPage.tsx` | 接收 SSE 事件；TraceCard；截斷警告 |
+| `web/src/pages/claw/ChatPage.tsx` | 接收 SSE 事件；TraceCard；截斷警告；reload 與手動壓縮後刷新 stats |
