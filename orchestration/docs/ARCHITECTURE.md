@@ -158,13 +158,13 @@ A2A 目前是節點級信任：只要 `X-A2A-Secret` 正確，Orchestrator 會�
 | 多使用者隔離 | ✅ | ✅ | JWT / API Key / Member JWT；userId 隔離 session 與工作目錄；Rate limit 以 JWT user ID 為 key（非 IP），每人 1000 req/15min，互不干擾；WS 連線以 JWT user ID 追蹤（每人最多 6 條），/a2a 路由豁免限制 |
 | 多代理人 | ✅ | ✅ | AgentRegistry 掃描 agents/；ChatPage 支援切換代理人 |
 | 跨主機代理人 | ✅ | ✅ | 統一 session id 設計；前端 AgentsPage 顯示遠端代理人 |
-| 代理人互相協作 | ✅ | ✅ | `delegate_agent` 自動帶入 `shareFileIds`；`/a2a/call` 與 `/a2a/call/stream` 共用附件解析；A2A 傳輸層以 `[委派附件]` 附加已驗證路徑，Runner 的 `appendAttachmentHint` 作為非委派入口 fallback；A2A timeout 三層階層（RUNNER_PROMPT > DELEGATE_TIMEOUT > A2A streamTimeout）|
+| 代理人互相協作 | ✅ | ✅ | `delegate_agent` 自動帶入 `shareFileIds`；`/a2a/call` 與 `/a2a/call/stream` 共用附件解析；跨主機以經 A2A 驗證的 `X-Forwarded-User` 延續原始 userId；A2A 傳輸層以 `[委派附件]` 附加已驗證路徑，Runner 的 `appendAttachmentHint` 作為非委派入口 fallback；A2A timeout 三層階層（RUNNER_PROMPT > DELEGATE_TIMEOUT > A2A streamTimeout）|
 | 子代理人（Subagent）| ✅ | — | `pi-subagents` 套件透過 `additionalExtensionPaths` 載入；`PI_CODING_AGENT_DIR` 由 `AGENT_DIR` 派生；子代理人 `.md` 放於 `agents/<id>/agents/`；詳見 [SUBAGENT.md](./SUBAGENT.md) |
 | 會話管理 | ✅ | ✅ | 建立/刪除/列表；JSONL auto-restore；跨主機別除通知所有 participants |
 | 即時串流回應 | ✅ | ✅ | SSE pipe；TraceCard 顯示思考/工具/委派過程 |
 | 提示模板 | ✅ | ⏳ | Runner `/agent/prompts`；Orchestrator proxy；前端 `/` autocomplete 待實作 |
 | 壓縮 | ✅ | ✅ | **Context 保護**：Pi 內建工具使用 SDK 原生輸出限制／分頁；Runner 不通用截斷平台與專案自訂工具；對話歷史最後由 Pi library LLM 摘要壓縮。SSE 提供 `compaction_start/end`；壓縮設定與回應保留區依 `contextWindow` / `maxTokens` 縮放；詳見 [COMPACTION.md](./COMPACTION.md) |
-| 檔案上傳與下載 | ✅ | ✅ | session-bound 上傳（`/api/sessions/:id/files`）；跨主機先上傳遠端 FileService，再傳遠端有效 `/shared/...` 路徑；workspace 依 `?agentId=` 路由；`read_shared_file` 直接讀取訊息給定路徑；`write_workspace_file` 僅寫入呼叫者指定的相對路徑並預設禁止覆寫；`link_workspace_file` 連結既有成果；工具說明不注入 system prompt |
+| 檔案上傳與下載 | ✅ | ✅ | session-bound 上傳（`/api/sessions/:id/files`）；跨主機先上傳遠端 FileService，再傳遠端有效 `/shared/...` 路徑；workspace 依 `?agentId=` 路由；`read_shared_file` 直接讀取訊息給定路徑；各 Agent 透過 `agent.json.tools` 明確選用 `write_workspace_file`／`link_workspace_file`，Runner 不強制綁定；圖片 file-card 預設載入預覽，前台不猜測或公開容器實體路徑 |
 
 ---
 
@@ -348,6 +348,24 @@ RUNNER_LOGS_DIR/<agentId>-provider-requests-YYYY-MM-DD.jsonl
 | `/shared` | `./data/workspace/uploads` | `:ro` |
 | `/home/node/.pi/agent` | `${USERPROFILE}/.pi/agent` | 讀寫（GitHub Copilot OAuth）|
 
+每個 Runner 容器只承載一個 Agent。建立 Session 時，Runner 會建立：
+
+```text
+/workspace/<userId>/agent-config/   # 真正可寫的使用者 Agent 根
+├─ AGENTS.md -> /agent-config/AGENTS.md
+├─ skills    -> /agent-config/skills
+├─ app/src   -> /agent-config/app|src
+├─ output/                              # 使用者實體目錄
+├─ files/                               # 使用者實體目錄
+└─ temp/                                # 使用者實體目錄
+```
+
+`/agent-config` 的 bind mount 維持 `:ro`，不再以巢狀 mount 將 `app/src` 改為
+可寫。Pi SDK 的 `cwd` 與 `agentDir` 都設定為使用者的 `agent-config`，因此能
+在同一層看到完整 Agent 設定與專案；一般產出及意外建立的根目錄檔案則只存在
+使用者 workspace，不會同步回 `agents/<id>`。Agent 來源目錄保留 `app`、
+`src` 等原始名稱直接呈現，不另外建立 `project` alias。
+
 Orchestrator：
 
 | 容器路徑 | Host 路徑 | 權限 |
@@ -446,9 +464,9 @@ Orchestrator：
 |------|--------|------|
 | `PORT` | `3000`（runner 預設）/ `9999`（Docker Compose 指定） | HTTP 監聽 port |
 | `AGENT_ID` | `default` | 代理人 ID（需與 `agents/` 目錄名稱一致）|
-| `AGENT_DIR` | `./agent-config` | `agent.json` / `AGENTS.md` 目錄 |
+| `AGENT_DIR` | `./agent-config` | 唯讀 Agent 正式來源；Runner 由此建立每位使用者的 Agent view |
 | `SESSIONS_DIR` | `./sessions` | JSONL 對話檔目錄 |
-| `WORKSPACE_DIR` | `./workspace` | 工作目錄（agent 可讀寫）|
+| `WORKSPACE_DIR` | `./workspace` | 使用者工作區基底；SDK 實際使用 `<userId>/agent-config` |
 | `ORCHESTRATOR_URL` | `http://orchestrator:9000`（Docker）/ `http://localhost:9000`（本機）| A2A 回呼 Orchestrator URL；容器內偵測到 `localhost` 且在 Docker 中時自動改寫為 `host.docker.internal` |
 | `A2A_SHARED_SECRET` | `dev-a2a-secret` | A2A 鑑權密鑰（需與 Orchestrator 一致）|
 | `RUNNER_LOGS_DIR` | `/logs/agents/<agentId>` | Agent 事件日誌目錄；Docker Compose 會為每個 agent 指定獨立子資料夾 |

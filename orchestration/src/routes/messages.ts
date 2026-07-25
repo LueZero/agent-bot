@@ -16,7 +16,7 @@ import { A2A_SHARED_SECRET } from '../config.js';
 import { eventLog } from '../logger.js';
 import type { SessionStore } from '../session/session-store.js';
 import type { FileService } from '../files/file-service.js';
-import type { AgentStreamEvent } from '../types.js';
+import type { AgentStreamEvent, SessionRecord } from '../types.js';
 
 /** session 所有權檢查：userid 不存在 = 將被 init() 就路過濰的舊 session，拒絕存取（不再用 undefined=allow 遏輯） */
 function sessionBelongsTo(sessionUserId: string | undefined, requestUserId: string): boolean {
@@ -36,6 +36,7 @@ const SendMessageSchema = z.object({
 const SteerSchema = z.object({
   sessionId: z.string().min(1),
   message: z.string().min(1),
+  agentId: z.string().optional(),
 });
 
 const AbortSchema = z.object({
@@ -43,6 +44,23 @@ const AbortSchema = z.object({
   agentId: z.string().optional(),
   reason: z.string().optional(),
 });
+
+function getTargetSession(
+  sessionStore: SessionStore,
+  primarySession: SessionRecord,
+  requestAgentId?: string,
+): SessionRecord | undefined {
+  return requestAgentId && requestAgentId !== primarySession.agentId
+    ? sessionStore.getByAgent(primarySession.sessionId, requestAgentId)
+    : primarySession;
+}
+
+function getRemoteAgentId(req: import('express').Request, targetSession: SessionRecord): string {
+  const agentRegistry = (req.app as any)._agentRegistry as {
+    get(id: string): { remoteAgentId?: string } | undefined;
+  } | undefined;
+  return agentRegistry?.get(targetSession.agentId)?.remoteAgentId ?? targetSession.agentId;
+}
 
 // 從 node-fetch Response 的 SSE body 管道到 Express Response
 // 並自動注入 agentId 到每個事件
@@ -161,14 +179,13 @@ export function buildMessagesRouter(
     }
 
     // 若請求指定了 agentId，使用 getByAgent 尋找對應記錄（委派子 session 有自己的 SessionRecord）
-    const targetSession = requestAgentId && requestAgentId !== session.agentId
-      ? sessionStore.getByAgent(sessionId, requestAgentId)
-      : session;
-    if (!targetSession) {
+    const targetSession = getTargetSession(sessionStore, session, requestAgentId);
+    if (!targetSession || !sessionBelongsTo(targetSession.userId, userId)) {
       return res.status(404).json({ error: `Session participant not found: ${requestAgentId}` });
     }
-    const effectiveEndpoint = targetSession.agentEndpoint ?? session.agentEndpoint;
-    const effectiveAgentId   = targetSession.agentId ?? session.agentId;
+    const effectiveEndpoint = targetSession.agentEndpoint;
+    const effectiveAgentId = targetSession.agentId;
+    const remoteAgentId = getRemoteAgentId(req, targetSession);
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
@@ -176,7 +193,7 @@ export function buildMessagesRouter(
     res.flushHeaders();
 
     // 轉發到遠端 Orchestrator（用同一 sessionId）
-    if (session.remoteOrchestrator) {
+    if (targetSession.remoteOrchestrator) {
       const remoteAbort = new AbortController();
       const remoteConnectTimer = setTimeout(() => remoteAbort.abort(), 45_000);
       try {
@@ -186,9 +203,10 @@ export function buildMessagesRouter(
           message,
           attachmentIds: (attachmentIds && attachmentIds.length > 0) ? attachmentIds : undefined,
           modelOverride,
+          agentId: remoteAgentId,
         });
         const remoteHeaders = { 'Content-Type': 'application/json', 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId };
-        let resp = await fetch(`${session.remoteOrchestrator}/api/messages/send`, {
+        let resp = await fetch(`${targetSession.remoteOrchestrator}/api/messages/send`, {
           method: 'POST',
           headers: remoteHeaders,
           body: sendBody,
@@ -198,21 +216,21 @@ export function buildMessagesRouter(
         // Auto-heal：遠端 Orchestrator 重啟後 session 可能從 sessions.json 遺失
         // 嘗試在遠端重建 session 後重試
         if (resp.status === 404) {
-          const recoverResp = await fetch(`${session.remoteOrchestrator}/api/sessions`, {
+          const recoverResp = await fetch(`${targetSession.remoteOrchestrator}/api/sessions`, {
             method: 'POST',
             headers: remoteHeaders,
-            body: JSON.stringify({ agentId: session.agentId, sessionId }),
+            body: JSON.stringify({ agentId: remoteAgentId, sessionId }),
           });
           if (recoverResp.ok || recoverResp.status === 201) {
             eventLog.heal(sessionId, 'remote');
-            resp = await fetch(`${session.remoteOrchestrator}/api/messages/send`, {
+            resp = await fetch(`${targetSession.remoteOrchestrator}/api/messages/send`, {
               method: 'POST',
               headers: remoteHeaders,
               body: sendBody,
             });
           }
         }
-        return pipeSSE(resp, sessionId, res, sessionStore, req, session.agentId);
+        return pipeSSE(resp, sessionId, res, sessionStore, req, effectiveAgentId);
       } catch (err: any) {
         clearTimeout(remoteConnectTimer);
         const errMsg: string = (err as Error).message ?? String(err);
@@ -221,7 +239,7 @@ export function buildMessagesRouter(
         const friendlyMsg = isTimeout
           ? '遠端 Orchestrator 連線逾時，請確認服務是否正在執行'
           : isConnRefused
-            ? `遠端 Orchestrator 無法連線（${session.remoteOrchestrator}），請確認服務是否已啟動`
+            ? `遠端 Orchestrator 無法連線（${targetSession.remoteOrchestrator}），請確認服務是否已啟動`
             : errMsg;
         res.write(`data: ${JSON.stringify({ type: 'error', message: friendlyMsg, sessionId })}\n\n`);
         return res.end();
@@ -307,12 +325,18 @@ export function buildMessagesRouter(
     const session = sessionStore.get(sessionId);
     if (!session || !sessionBelongsTo(session.userId, userId)) return res.status(404).json({ error: 'Session not found' });
 
-    if (session.remoteOrchestrator) {
+    const targetSession = getTargetSession(sessionStore, session, requestAgentId);
+    if (!targetSession || !sessionBelongsTo(targetSession.userId, userId)) {
+      return res.status(404).json({ error: `Session participant not found: ${requestAgentId}` });
+    }
+
+    if (targetSession.remoteOrchestrator) {
       try {
-        const resp = await fetch(`${session.remoteOrchestrator}/api/messages/abort`, {
+        const remoteAgentId = getRemoteAgentId(req, targetSession);
+        const resp = await fetch(`${targetSession.remoteOrchestrator}/api/messages/abort`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId },
-          body: JSON.stringify({ sessionId, agentId: requestAgentId, reason }),
+          body: JSON.stringify({ sessionId, agentId: remoteAgentId, reason }),
         });
         if (!resp.ok) return res.status(resp.status).json({ error: await resp.text() });
         return res.json(await resp.json());
@@ -321,12 +345,7 @@ export function buildMessagesRouter(
       }
     }
 
-    const targetSession = requestAgentId && requestAgentId !== session.agentId
-      ? sessionStore.getByAgent(sessionId, requestAgentId)
-      : session;
-    if (!targetSession) return res.status(404).json({ error: `Session participant not found: ${requestAgentId}` });
-
-    const endpoint = targetSession.agentEndpoint ?? session.agentEndpoint;
+    const endpoint = targetSession.agentEndpoint;
     if (!endpoint) return res.status(400).json({ error: 'No agent endpoint configured for this session' });
 
     try {
@@ -350,16 +369,22 @@ export function buildMessagesRouter(
     const parsed = SteerSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.message });
 
-    const { sessionId, message } = parsed.data;
+    const { sessionId, message, agentId: requestAgentId } = parsed.data;
     const session = sessionStore.get(sessionId);
     if (!session || !sessionBelongsTo(session.userId, userId)) return res.status(404).json({ error: 'Session not found' });
 
-    if (session.remoteOrchestrator) {
+    const targetSession = getTargetSession(sessionStore, session, requestAgentId);
+    if (!targetSession || !sessionBelongsTo(targetSession.userId, userId)) {
+      return res.status(404).json({ error: `Session participant not found: ${requestAgentId}` });
+    }
+
+    if (targetSession.remoteOrchestrator) {
       try {
-        const resp = await fetch(`${session.remoteOrchestrator}/api/messages/steer`, {
+        const remoteAgentId = getRemoteAgentId(req, targetSession);
+        const resp = await fetch(`${targetSession.remoteOrchestrator}/api/messages/steer`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId },
-          body: JSON.stringify({ sessionId, message }),
+          body: JSON.stringify({ sessionId, message, agentId: remoteAgentId }),
         });
         return res.json({ ok: resp.ok });
       } catch (err: any) {
@@ -367,9 +392,9 @@ export function buildMessagesRouter(
       }
     }
 
-    if (session.agentEndpoint) {
+    if (targetSession.agentEndpoint) {
       try {
-        const resp = await fetch(`${session.agentEndpoint}/sessions/${sessionId}/steer`, {
+        const resp = await fetch(`${targetSession.agentEndpoint}/sessions/${sessionId}/steer`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ message }),
@@ -391,16 +416,22 @@ export function buildMessagesRouter(
     const parsed = SteerSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.message });
 
-    const { sessionId, message } = parsed.data;
+    const { sessionId, message, agentId: requestAgentId } = parsed.data;
     const session = sessionStore.get(sessionId);
     if (!session || !sessionBelongsTo(session.userId, userId)) return res.status(404).json({ error: 'Session not found' });
 
-    if (session.remoteOrchestrator) {
+    const targetSession = getTargetSession(sessionStore, session, requestAgentId);
+    if (!targetSession || !sessionBelongsTo(targetSession.userId, userId)) {
+      return res.status(404).json({ error: `Session participant not found: ${requestAgentId}` });
+    }
+
+    if (targetSession.remoteOrchestrator) {
       try {
-        const resp = await fetch(`${session.remoteOrchestrator}/api/messages/follow-up`, {
+        const remoteAgentId = getRemoteAgentId(req, targetSession);
+        const resp = await fetch(`${targetSession.remoteOrchestrator}/api/messages/follow-up`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId },
-          body: JSON.stringify({ sessionId, message }),
+          body: JSON.stringify({ sessionId, message, agentId: remoteAgentId }),
         });
         return res.json({ ok: resp.ok });
       } catch (err: any) {
@@ -408,9 +439,9 @@ export function buildMessagesRouter(
       }
     }
 
-    if (session.agentEndpoint) {
+    if (targetSession.agentEndpoint) {
       try {
-        const resp = await fetch(`${session.agentEndpoint}/sessions/${sessionId}/follow-up`, {
+        const resp = await fetch(`${targetSession.agentEndpoint}/sessions/${sessionId}/follow-up`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ message }),
@@ -441,6 +472,11 @@ export function buildMessagesRouter(
     const session = sessionStore.get(sessionId);
     if (!session || !sessionBelongsTo(session.userId, userId)) return res.status(404).json({ error: 'Session not found' });
 
+    const targetSession = getTargetSession(sessionStore, session, requestAgentId);
+    if (!targetSession || !sessionBelongsTo(targetSession.userId, userId)) {
+      return res.status(404).json({ error: `Session participant not found: ${requestAgentId}` });
+    }
+
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
@@ -451,26 +487,21 @@ export function buildMessagesRouter(
       res.end();
     };
 
-    if (session.remoteOrchestrator) {
+    if (targetSession.remoteOrchestrator) {
       try {
-        const resp = await fetch(`${session.remoteOrchestrator}/api/messages/compact`, {
+        const remoteAgentId = getRemoteAgentId(req, targetSession);
+        const resp = await fetch(`${targetSession.remoteOrchestrator}/api/messages/compact`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId },
-          body: JSON.stringify({ sessionId, customInstructions }),
+          body: JSON.stringify({ sessionId, agentId: remoteAgentId, customInstructions }),
         });
-        return pipeSSE(resp, sessionId, res, sessionStore, req, session.agentId);
+        return pipeSSE(resp, sessionId, res, sessionStore, req, targetSession.agentId);
       } catch (err: any) {
         return sendErr(err.message);
       }
     }
 
-    const targetSession = requestAgentId && requestAgentId !== session.agentId
-      ? sessionStore.getByAgent(sessionId, requestAgentId)
-      : session;
-    if (!targetSession) {
-      return sendErr(`Session participant not found: ${requestAgentId}`);
-    }
-    const effectiveEndpoint = targetSession.agentEndpoint ?? session.agentEndpoint;
+    const effectiveEndpoint = targetSession.agentEndpoint;
 
     if (effectiveEndpoint) {
       try {
@@ -479,7 +510,7 @@ export function buildMessagesRouter(
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ customInstructions }),
         });
-        return pipeSSE(resp, sessionId, res, sessionStore, req, targetSession.agentId ?? session.agentId);
+        return pipeSSE(resp, sessionId, res, sessionStore, req, targetSession.agentId);
       } catch (err: any) {
         return sendErr(err.message);
       }

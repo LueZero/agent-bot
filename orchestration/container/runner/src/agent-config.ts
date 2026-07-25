@@ -82,8 +82,8 @@ export interface AgentConfig {
   noTools?: 'all' | 'builtin';
 }
 
-export async function loadAgentConfig(): Promise<AgentConfig> {
-  const configPath = path.join(AGENT_DIR, 'agent.json');
+export async function loadAgentConfig(agentDir = AGENT_DIR): Promise<AgentConfig> {
+  const configPath = path.join(agentDir, 'agent.json');
   let raw: string;
   try {
     raw = await fs.readFile(configPath, 'utf-8');

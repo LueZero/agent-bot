@@ -10,9 +10,10 @@ import express from 'express';
 import fs from 'fs/promises';
 import path from 'path';
 
-import { WORKSPACE_BASE } from '../config.js';
+import { SESSIONS_DIR } from '../config.js';
 import { agentLog } from '../logger.js';
-import { getSession, userWorkspaceDir } from '../session-manager.js';
+import { getSession } from '../session-manager.js';
+import { userAgentDir } from '../workspace-layout.js';
 
 // ── 內部工具函式 ──────────────────────────────────────────────────────────────
 
@@ -24,7 +25,10 @@ async function listFilesRecursive(
   try {
     for (const e of await fs.readdir(dir, { withFileTypes: true })) {
       const rel = prefix ? `${prefix}/${e.name}` : e.name;
-      if (e.isDirectory()) {
+      // Canonical Agent source links are context, not user-created artifacts.
+      if (e.isSymbolicLink()) {
+        continue;
+      } else if (e.isDirectory()) {
         result.push(...await listFilesRecursive(path.join(dir, e.name), rel));
       } else {
         const stat = await fs.stat(path.join(dir, e.name)).catch(() => null);
@@ -40,6 +44,34 @@ function isPathInside(parentDir: string, childPath: string): boolean {
   return rel === '' || (!!rel && !rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
+async function resolveWorkspaceFile(workspaceDir: string, relPath: string): Promise<string | null> {
+  const lexicalPath = path.resolve(workspaceDir, relPath);
+  if (!isPathInside(workspaceDir, lexicalPath) || lexicalPath === workspaceDir) return null;
+
+  const [realWorkspaceDir, realPath] = await Promise.all([
+    fs.realpath(workspaceDir).catch(() => null),
+    fs.realpath(lexicalPath).catch(() => null),
+  ]);
+  if (!realWorkspaceDir || !realPath || !isPathInside(realWorkspaceDir, realPath)) return null;
+  return lexicalPath;
+}
+
+async function resolveSessionWorkspaceDir(sessionId: string): Promise<string | null> {
+  const entry = getSession(sessionId);
+  if (entry) return userAgentDir(entry.userId);
+  if (!/^[a-zA-Z0-9_-]+$/.test(sessionId)) return null;
+
+  const metaPath = path.join(SESSIONS_DIR, sessionId, `${sessionId}.meta.json`);
+  try {
+    const meta = JSON.parse(await fs.readFile(metaPath, 'utf8')) as { userId?: unknown };
+    return typeof meta.userId === 'string' && meta.userId
+      ? userAgentDir(meta.userId)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 // ── Router factory ────────────────────────────────────────────────────────────
 
 export function createWorkspaceRouter(): express.Router {
@@ -48,8 +80,8 @@ export function createWorkspaceRouter(): express.Router {
   // GET /sessions/:id/workspace
   router.get('/sessions/:sessionId/workspace', async (req, res) => {
     const { sessionId } = req.params;
-    const entry = getSession(sessionId);
-    const wsDir = entry ? userWorkspaceDir(entry.userId) : WORKSPACE_BASE;
+    const wsDir = await resolveSessionWorkspaceDir(sessionId);
+    if (!wsDir) return res.status(404).json({ error: 'Session not found' });
     const files = await listFilesRecursive(wsDir);
     res.json(files.map(f => ({
       name: path.basename(f.rel),
@@ -63,11 +95,11 @@ export function createWorkspaceRouter(): express.Router {
   router.get('/sessions/:sessionId/workspace/*', async (req, res) => {
     const { sessionId } = req.params;
     const relPath = (req.params as any)[0] as string ?? '';
-    const entry = getSession(sessionId);
-    const wsDir = entry ? path.resolve(userWorkspaceDir(entry.userId)) : path.resolve(WORKSPACE_BASE);
-    const absPath = path.resolve(wsDir, relPath);
-    if (!isPathInside(wsDir, absPath))
-      return res.status(403).json({ error: 'Access denied' });
+    const resolvedWsDir = await resolveSessionWorkspaceDir(sessionId);
+    if (!resolvedWsDir) return res.status(404).json({ error: 'Session not found' });
+    const wsDir = path.resolve(resolvedWsDir);
+    const absPath = await resolveWorkspaceFile(wsDir, relPath);
+    if (!absPath) return res.status(403).json({ error: 'Access denied' });
     try {
       res.download(absPath, path.basename(absPath));
     } catch {
@@ -79,14 +111,15 @@ export function createWorkspaceRouter(): express.Router {
   router.delete('/sessions/:sessionId/workspace/*', async (req, res) => {
     const { sessionId } = req.params;
     const relPath = (req.params as any)[0] as string ?? '';
-    const entry = getSession(sessionId);
-    const wsDir = entry ? path.resolve(userWorkspaceDir(entry.userId)) : path.resolve(WORKSPACE_BASE);
-    const absPath = path.resolve(wsDir, relPath);
-    if (!isPathInside(wsDir, absPath))
-      return res.status(403).json({ error: 'Access denied' });
+    const resolvedWsDir = await resolveSessionWorkspaceDir(sessionId);
+    if (!resolvedWsDir) return res.status(404).json({ error: 'Session not found' });
+    const wsDir = path.resolve(resolvedWsDir);
+    const absPath = await resolveWorkspaceFile(wsDir, relPath);
+    if (!absPath) return res.status(403).json({ error: 'Access denied' });
     try {
-      const stat = await fs.stat(absPath).catch(() => null);
+      const stat = await fs.lstat(absPath).catch(() => null);
       if (!stat) return res.status(404).json({ error: 'Not found' });
+      if (stat.isSymbolicLink()) return res.status(403).json({ error: 'Agent source links cannot be deleted' });
       await fs.rm(absPath, { recursive: stat.isDirectory(), force: true });
       agentLog('INFO', sessionId, `workspace:delete ${relPath}`);
       res.json({ ok: true });

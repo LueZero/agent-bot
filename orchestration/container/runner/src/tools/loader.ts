@@ -9,8 +9,8 @@ import path from 'path';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { AGENT_DIR } from '../config.js';
 
-export async function loadCustomTools(): Promise<ToolDefinition[]> {
-  const toolsDir = path.join(AGENT_DIR, 'tools');
+export async function loadCustomTools(agentDir = AGENT_DIR): Promise<ToolDefinition[]> {
+  const toolsDir = path.join(agentDir, 'tools');
   const tools: ToolDefinition[] = [];
 
   try {

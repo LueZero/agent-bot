@@ -2,10 +2,6 @@
 
 本文說明如何在 `agents/<id>/` 目錄下完整配置一個 pi 代理人，涵蓋模型設定、系統提示、技能、自訂工具與容器擴充。
 
-> 檔案工具設計摘要：平台提供 `write_workspace_file` 作為未定義專用產檔流程時的通用後備能力，但工具不選擇或暗示輸出目錄；呼叫者必須依使用者要求、skill、`AGENTS.md` 或專案規範提供確切的 workspace 相對路徑。`read_shared_file` 直接讀取訊息所附的確切 `/shared/...` 路徑，平台不再提供 `list_shared_files`。各工具的 schema、label、描述與結果訊息統一使用英文，且不再透過全域 system prompt 補充工具操作方式。
-
----
-
 ## 平台政策與代理人文件的分界（現行設計）
 
 `AGENTS.md` 只描述該代理人的領域職責、允許範圍、專案知識與交付規格。安全邊界、平台回答職責、Skill 啟用、agent loop 限制、sampling 與觀測日誌都由 Runner 統一提供，不應複製到各代理人的 `AGENTS.md`。工具特有操作方式由英文工具定義表達；代理人有額外領域需求時再自行補充。
@@ -165,9 +161,12 @@ agent.json 有 "baseUrl"？
 
 ## AGENTS.md — 系統提示
 
-`AGENTS.md` 是代理人的系統提示內容，由 SDK 的 `DefaultResourceLoader` 自動從 `agentDir`（`/agent-config`）載入，**附加在 pi 預設系統提示之後**。
+`AGENTS.md` 是代理人的系統提示內容。容器內的唯讀來源位於 `/agent-config`；
+Runner 會將來源項目連結至目前使用者的 `agentDir`，再由 SDK 的
+`DefaultResourceLoader` 載入並**附加在 pi 預設系統提示之後**。
 
-- SDK 同時掃描 `cwd`（`/workspace`）及其父目錄下的 `AGENTS.md`，全部依路徑順序拼接
+- SDK 的 `cwd` 與 `agentDir` 都是 `/workspace/<userId>/agent-config`
+- SDK 同時掃描 `cwd` 及其父目錄下的 `AGENTS.md`，全部依路徑順序拼接
 - 不同於 `~/.pi/agent/SYSTEM.md`（完整取代預設提示），`AGENTS.md` 是**追加**
 - 支援 Markdown，包含任意指引、工作目錄說明、程式碼規範等
 
@@ -180,7 +179,7 @@ agent.json 有 "baseUrl"？
 - ...
 
 ## 工作目錄
-工作目錄 `/workspace` 是你的沙箱...
+工作目錄是目前使用者的隔離 workspace；Agent 原始目錄會保留名稱直接呈現，例如 AMS 使用 `app/`、PHM 使用 `src/`...
 
 ## 程式碼規範
 1. ...
@@ -667,6 +666,7 @@ agent-my-agent:
     - A2A_SHARED_SECRET=${A2A_SHARED_SECRET:-}
     - RUNNER_LOGS_DIR=/logs/agents
   volumes:
+    # 唯讀的 Agent 正式來源；不要再將 app/src 以巢狀 volume 改成可寫
     - ./agents/my-agent:/agent-config:ro
     - ./data/workspace/agents/my-agent:/workspace
     - ./data/sessions/agents/my-agent:/sessions
@@ -676,6 +676,18 @@ agent-my-agent:
   networks:
     - pi-net
 ```
+
+Runner 建立或還原 Session 時，會建立真正可寫的
+`/workspace/<userId>/agent-config`，並將 `/agent-config` 的第一層內容逐一以
+symlink 保留原名呈現在其中，例如 AMS 是 `app -> /agent-config/app`，PHM 是
+`src -> /agent-config/src`。`output/`、`files/`、`temp/` 是使用者自己的
+實體目錄。Pi SDK 的 `cwd` 與 `agentDir` 都指向這個使用者目錄。
+
+來源 volume 維持 `:ro`，所以 `app/src`、skills 與設定可讀但不能回寫；
+即使模型在 cwd 根目錄產生其他檔案，也只會留在該使用者的目錄。保留名稱已有
+普通檔案、普通目錄或指向其他來源的 symlink 時，Runner 會回報衝突而不覆蓋。
+舊版由 Runner 建立且指回正式來源的 `project` symlink，會在初始化時移除；
+一般同名檔案或目錄不會被刪除。
 
 > **Docker 模式 endpoint 自動改寫**：容器內偵測到 `/.dockerenv` 時，`localhost:8003` 自動改寫為 `http://agent-my:9999`（Bridge 網路內部名稱）。
 

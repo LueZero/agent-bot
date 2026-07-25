@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
+import { memo, useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react'
 import {
   api,
   type ActiveContextActivity,
@@ -51,6 +51,8 @@ export interface FileCardMeta {
   sizeBytes: number
   /** 由 link_workspace_file 工具產生的直接下載路徑（含 sessionId + agentId） */
   downloadPath?: string
+  /** 圖片類型由工具設為 true，前台收到後直接載入預覽。 */
+  previewByDefault?: boolean
 }
 
 // ── Component ─────────────────────────────────────────────────────────────────
@@ -75,6 +77,14 @@ async function downloadWithAuth(url: string, filename: string) {
   a.download = filename
   a.click()
   URL.revokeObjectURL(a.href)
+}
+
+function fetchWorkspaceWithAuth(url: string, signal?: AbortSignal) {
+  const token = getStorage(STORAGE_KEYS.memberToken) || getStorage(STORAGE_KEYS.apiKey, 'dev-key')
+  return fetch(url, {
+    ...(token ? { headers: { Authorization: `Bearer ${token}` } } : {}),
+    ...(signal ? { signal } : {}),
+  })
 }
 
 function formatBytes(bytes: number): string {
@@ -393,7 +403,7 @@ export default function ChatPage() {
   }, [activeSession?.id])
 
   // Textarea 自動增高
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = textareaRef.current
     if (!el) return
     el.style.height = 'auto'
@@ -1808,6 +1818,11 @@ function AssistantTextBubble({
   usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; totalCostUsd: number }
   streaming?: boolean
 }) {
+  const markdownComponents = useMemo(
+    () => makeAiMarkdownComponents(sessionId, agentId),
+    [sessionId, agentId],
+  )
+
   return (
     <div className="max-w-[82%] min-w-0 rounded-2xl rounded-tl-sm bg-th-surface border border-th-border-2 px-4 py-2.5 text-sm text-th-text shadow-card-md ring-1 ring-white/40 dark:ring-white/5">
       {presentation === 'commentary' && (
@@ -1817,7 +1832,7 @@ function AssistantTextBubble({
         <ReactMarkdown
           remarkPlugins={[remarkGfm]}
           rehypePlugins={[rehypeHighlight]}
-          components={makeAiMarkdownComponents(sessionId, agentId)}
+          components={markdownComponents}
         >{text}</ReactMarkdown>
       </div>
       {(timestamp || streaming) && (
@@ -1841,7 +1856,7 @@ function AssistantTextBubble({
   )
 }
 
-function MessageBubble({ msg, displayName, usage, sessionId, agentId }: {
+const MessageBubble = memo(function MessageBubble({ msg, displayName, usage, sessionId, agentId }: {
   msg: ChatMessage
   displayName: string
   usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; totalCostUsd: number }
@@ -1888,7 +1903,7 @@ function MessageBubble({ msg, displayName, usage, sessionId, agentId }: {
       </div>
     </div>
   )
-}
+})
 
 function FileCard({
   card,
@@ -1899,7 +1914,7 @@ function FileCard({
   sessionId: string
   agentId: string
 }) {
-  const [preview, setPreview] = useState(false)
+  const [preview, setPreview] = useState(card.previewByDefault === true)
   const [textContent, setTextContent] = useState<string | null>(null)
   const [imageBlobUrl, setImageBlobUrl] = useState<string | null>(null)
   const [loadingPreview, setLoadingPreview] = useState(false)
@@ -1917,18 +1932,13 @@ function FileCard({
   // SVG 特例：可直接 inline 顯示
   const isSvg = card.mimeType === 'image/svg+xml'
 
-  const fetchWithAuth = async (url: string) => {
-    const token = getStorage(STORAGE_KEYS.memberToken) || getStorage(STORAGE_KEYS.apiKey, 'dev-key')
-    return fetch(url, token ? { headers: { Authorization: `Bearer ${token}` } } : {})
-  }
-
   const handlePreview = async () => {
     if (preview) { setPreview(false); return }
 
     if (isImage && !imageBlobUrl) {
       setLoadingPreview(true)
       try {
-        const res = await fetchWithAuth(downloadUrl)
+        const res = await fetchWorkspaceWithAuth(downloadUrl)
         if (res.ok) {
           const blob = await res.blob()
           setImageBlobUrl(URL.createObjectURL(blob))
@@ -1940,7 +1950,7 @@ function FileCard({
     if (isText && !textContent) {
       setLoadingPreview(true)
       try {
-        const res = await fetchWithAuth(downloadUrl)
+        const res = await fetchWorkspaceWithAuth(downloadUrl)
         const txt = await res.text()
         setTextContent(txt)
       } catch { setTextContent('（無法載入預覽）') }
@@ -1949,6 +1959,28 @@ function FileCard({
 
     setPreview(true)
   }
+
+  useEffect(() => {
+    if (!card.previewByDefault || !isImage) return
+    const controller = new AbortController()
+    let createdUrl: string | null = null
+    setPreview(true)
+    setLoadingPreview(true)
+    fetchWorkspaceWithAuth(downloadUrl, controller.signal)
+      .then(async res => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        createdUrl = URL.createObjectURL(await res.blob())
+        setImageBlobUrl(createdUrl)
+      })
+      .catch(error => {
+        if (error instanceof DOMException && error.name === 'AbortError') return
+      })
+      .finally(() => setLoadingPreview(false))
+    return () => {
+      controller.abort()
+      if (createdUrl) URL.revokeObjectURL(createdUrl)
+    }
+  }, [card.previewByDefault, downloadUrl, isImage])
 
   // 清理 blob URL（元件卸載時）
   const blobRef = useRef<string | null>(null)
@@ -1994,10 +2026,12 @@ function FileCard({
 
       {/* Preview area */}
       {preview && isImage && (
-        <div className="p-2 bg-th-bg flex justify-center">
+        <div className="min-h-24 p-2 bg-th-bg flex items-center justify-center">
           {imageBlobUrl
             ? <img src={imageBlobUrl} alt={card.name} className="max-w-full max-h-96 rounded object-contain" />
-            : <span className="text-xs text-th-text-3 py-4">圖片載入失敗</span>
+            : loadingPreview
+              ? <Loader2 size={16} className="animate-spin text-th-text-3" />
+              : <span className="text-xs text-th-text-3 py-4">圖片載入失敗</span>
           }
         </div>
       )}

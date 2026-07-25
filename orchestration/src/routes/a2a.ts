@@ -46,6 +46,17 @@ function verifyA2ASecret(req: import('express').Request): boolean {
 export function buildA2ARouter(a2aRouter: A2ARouter, sessionStore?: SessionStore, fileService?: FileService) {
   const router = Router();
 
+  /** Resolve the authenticated user identity once and carry it across A2A hops. */
+  const resolveForwardedUserId = (
+    data: z.infer<typeof A2ACallSchema>,
+    req: import('express').Request,
+  ): string | undefined => {
+    const headerUserId = req.headers['x-forwarded-user'];
+    return (typeof headerUserId === 'string' && headerUserId)
+      || sessionStore?.get(data.fromSessionId)?.userId
+      || undefined;
+  };
+
   /** Resolve file IDs independently from the task prompt for both sync and SSE delegation. */
   const resolveCallAttachments = async (
     data: z.infer<typeof A2ACallSchema>,
@@ -134,7 +145,10 @@ export function buildA2ARouter(a2aRouter: A2ARouter, sessionStore?: SessionStore
     }
 
     try {
-      const callReq = await resolveCallAttachments(parsed.data, req);
+      const callReq = {
+        ...await resolveCallAttachments(parsed.data, req),
+        forwardedUserId: resolveForwardedUserId(parsed.data, req),
+      };
       const result = await a2aRouter.call(callReq);
       console.log(`[A2A] call ${parsed.data.fromAgentId} → ${parsed.data.toAgentId} status=${result.status}`);
       res.json(result);
@@ -180,7 +194,10 @@ export function buildA2ARouter(a2aRouter: A2ARouter, sessionStore?: SessionStore
     req.on('close', onClientClose);
 
     try {
-      const callReq = await resolveCallAttachments(parsed.data, req);
+      const callReq = {
+        ...await resolveCallAttachments(parsed.data, req),
+        forwardedUserId: resolveForwardedUserId(parsed.data, req),
+      };
       await a2aRouter.callStream(callReq, (evt) => send(evt), abortCtrl.signal);
     } catch (err: any) {
       send({ type: 'error', message: err.message });

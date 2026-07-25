@@ -4,12 +4,12 @@ import { constants as fsConstants } from 'fs';
 import path from 'path';
 import { Type } from '@earendil-works/pi-ai';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
-import { userWorkspaceDir } from '../session-manager.js';
+import { userAgentDir } from '../workspace-layout.js';
 
 const MAX_WRITE_BYTES = 10 * 1024 * 1024;
 
 export function makeWriteWorkspaceFileTool(userId: string): ToolDefinition {
-  const workspaceDir = path.resolve(userWorkspaceDir(userId));
+  const workspaceDir = path.resolve(userAgentDir(userId));
 
   return {
     name: 'write_workspace_file',
@@ -70,8 +70,28 @@ export function makeWriteWorkspaceFileTool(userId: string): ToolDefinition {
         };
       }
 
-      await fs.mkdir(path.dirname(absolutePath), { recursive: true });
       const realWorkspaceDir = await fs.realpath(workspaceDir);
+      let existingAncestor = path.dirname(absolutePath);
+      while (existingAncestor !== workspaceDir) {
+        const exists = await fs.lstat(existingAncestor).then(() => true).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === 'ENOENT') return false;
+          throw error;
+        });
+        if (exists) break;
+        existingAncestor = path.dirname(existingAncestor);
+      }
+      const realExistingAncestor = await fs.realpath(existingAncestor);
+      if (
+        realExistingAncestor !== realWorkspaceDir
+        && !realExistingAncestor.startsWith(realWorkspaceDir + path.sep)
+      ) {
+        return {
+          content: [{ type: 'text' as const, text: 'Path traverses a symbolic link outside the workspace.' }],
+          details: { isError: true },
+        };
+      }
+
+      await fs.mkdir(path.dirname(absolutePath), { recursive: true });
       const realParentDir = await fs.realpath(path.dirname(absolutePath));
       if (realParentDir !== realWorkspaceDir && !realParentDir.startsWith(realWorkspaceDir + path.sep)) {
         return {

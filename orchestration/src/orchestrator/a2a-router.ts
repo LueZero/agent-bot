@@ -87,7 +87,9 @@ export class A2ARouter {
     const sessionId = req.fromSessionId;
 
     // 從 sessionStore 取得原始 userId，讓目標 runner 的工作目錄和 shared 路徑正確
-    const realUserId = this.sessionStore?.get(req.fromSessionId)?.userId ?? `a2a:${req.fromAgentId}`;
+    const realUserId = req.forwardedUserId
+      ?? this.sessionStore?.get(req.fromSessionId)?.userId
+      ?? `a2a:${req.fromAgentId}`;
 
     try {
       // 1. 在目標 agent runner 建立/接續 session
@@ -110,7 +112,7 @@ export class A2ARouter {
           userId: realUserId,
           agentId: req.toAgentId,
           agentEndpoint,
-          // 若目標代理人同時有 remoteOrchestrator（如 xxx），也一併記錄
+          // 若目標代理人同時有 remoteOrchestrator（如 odt），也一併記錄
           // 讓前台 ?agentId=xxx 可路由訊息，刪除時也能通知遠端清理
           ...(agentDef?.remoteOrchestrator ? { remoteOrchestrator: agentDef.remoteOrchestrator } : {}),
         }).catch(() => {});
@@ -255,7 +257,9 @@ export class A2ARouter {
 
     // 使用 fromSessionId 共用同一個 session（與 _callLocal 一致）
     const sessionId = req.fromSessionId;
-    const realUserId = this.sessionStore?.get(req.fromSessionId)?.userId ?? `a2a:${req.fromAgentId}`;
+    const realUserId = req.forwardedUserId
+      ?? this.sessionStore?.get(req.fromSessionId)?.userId
+      ?? `a2a:${req.fromAgentId}`;
 
     // ── 建立內部 AbortController ──────────────────────────────────────────────
     // 宣告在 try 之外，確保 catch 區塊也能清除計時器
@@ -444,6 +448,9 @@ export class A2ARouter {
     externalSignal?: AbortSignal,
   ): Promise<A2AResult> {
     result.status = 'running';
+    const realUserId = req.forwardedUserId
+      ?? this.sessionStore?.get(req.fromSessionId)?.userId
+      ?? `a2a:${req.fromAgentId}`;
 
     const remoteUrls = REMOTE_ORCHESTRATORS;
     if (remoteUrls.length === 0) {
@@ -483,6 +490,7 @@ export class A2ARouter {
               'Content-Type': 'application/json',
               'X-A2A-Secret': A2A_SHARED_SECRET,
               'X-A2A-Origin': ORCHESTRATOR_BASE_URL,
+              'X-Forwarded-User': realUserId,
             },
             body: JSON.stringify({ ...req, waitForResult: true }),
             signal: remoteAbortCtrl.signal,
@@ -502,7 +510,6 @@ export class A2ARouter {
 
           // 為跨主機委派代理人建立獨立 SessionRecord（供前台 ?agentId= 查詢與 getByAgent 路由）
           if (this.sessionStore && !this.sessionStore.getByAgent(req.fromSessionId, req.toAgentId)) {
-            const realUserId = this.sessionStore.get(req.fromSessionId)?.userId ?? `a2a:${req.fromAgentId}`;
             const agentDef = this.agentRegistry.get(req.toAgentId);
             this.sessionStore.create({
               sessionId: req.fromSessionId,

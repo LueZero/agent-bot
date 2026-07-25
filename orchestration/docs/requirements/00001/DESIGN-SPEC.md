@@ -17,18 +17,22 @@
 
 1. `SessionStore.create({ userId, agentId, agentEndpoint })` 生成 `sessionId`（nanoid 16 碼）
 2. 將 `agentEndpoint`（如 `http://localhost:8001`）寫入 SessionRecord
-3. `POST runner:8001/sessions { sessionId, userId }` — runner 建立 JSONL 對話檔與 workspace 目錄
+3. `POST runner:8001/sessions { sessionId, userId }` — runner 建立 JSONL 對話檔與 `/workspace/<userId>/agent-config` 使用者 Agent 目錄
 
 #### userId 隔離
 
 Runner 側（`container/runner/src/session-manager.ts`）：
 
 ```typescript
-function userWorkspaceDir(userId: string): string {
+function userAgentDir(userId: string): string {
   const safe = userId.replace(/[^a-zA-Z0-9_-]/g, '_') || 'anonymous';
-  return path.join(WORKSPACE_BASE, safe);  // workspace/<userId>/
+  return path.join(WORKSPACE_BASE, safe, 'agent-config');
 }
 ```
+
+此目錄同時作為 Pi SDK 的 `cwd` 與 `agentDir`。`AGENT_DIR` 的第一層內容以
+symlink 呈現，Docker 將正式來源掛載為唯讀；`output/`、`files/`、`temp/`
+及其他使用者產出則是真正位於這個目錄內的檔案，不會回寫 `agents/<id>`。
 
 `read_shared_file` 工具（`container/runner/src/tools/read-shared-file.ts`）以 userId 限定存取範圍，並只接受訊息或 `[委派附件]` 已提供的確切路徑；平台不提供共享目錄列舉工具：
 
@@ -52,7 +56,7 @@ if (!absPath.startsWith(path.resolve(userWsDir) + path.sep) && absPath !== path.
 
 每位使用者的 workspace 和上傳檔案**完全隔離**，不同使用者無法互相存取。
 
-Runner 註冊 `write_workspace_file` 作為通用後備產檔工具，但不注入固定產出目錄或工具操作 system prompt。代理人先依使用者要求、skill、`AGENTS.md` 或專案規範決定是否產檔及確切位置，再把該 workspace 相對路徑傳給工具。工具預設 `overwrite: false`，拒絕絕對路徑與 parent traversal，也不得為了下載而搬移或複製既有成果。`link_workspace_file` 只為同一路徑的既有檔案產生 `file-card`。工具 schema、label、描述與結果訊息均使用英文；領域特有規則由各代理人自行補充。前端直接從訊息歷史還原檔案卡，不依賴額外的檔案建立 SSE 事件或 localStorage 副本。
+Runner 註冊 `write_workspace_file` 作為通用後備產檔工具，但不注入固定產出目錄或工具操作 system prompt。代理人先依使用者要求、skill、`AGENTS.md` 或專案規範決定是否產檔及確切位置，再把該 workspace 相對路徑傳給工具。工具預設 `overwrite: false`，拒絕絕對路徑與 parent traversal，也不得為了下載而搬移或複製既有成果。`link_workspace_file` 只為同一路徑的既有檔案產生 `file-card`。工具 schema、label、描述與結果訊息均使用英文；領域特有規則由各代理人自行補充。前端直接從訊息歷史還原檔案卡，圖片卡預設載入預覽；前台不猜測容器實體路徑，也不依賴額外 SSE 事件或 localStorage 副本。Markdown renderer 依 session／agent memoize，避免使用者輸入或串流更新時讓既有檔案卡反覆掛載。
 
 #### 後續訊息路由
 
@@ -476,7 +480,8 @@ const session = agentId
   ? (sessionStore.getByAgent(req.params.id, agentId) ?? sessionStore.get(req.params.id))
   : sessionStore.get(req.params.id);
 // getByAgent 找到 coder 的 SessionRecord → agentEndpoint 指向 coder runner
-// 代理到 coder runner /sessions/:id/workspace → 列出 coder 的 WORKSPACE_BASE
+// 代理到 coder runner /sessions/:id/workspace
+// → 列出 coder 的 /workspace/<userId>/agent-config 使用者產出
 ```
 
 #### Runner workspace endpoint（`container/runner/src/index.ts`）
@@ -484,10 +489,17 @@ const session = agentId
 ```typescript
 // 不依賴 session 在記憶體（runner 重啟後也能用）
 app.get('/sessions/:sessionId/workspace', async (req, res) => {
-  const files = await listFilesRecursive(WORKSPACE_BASE);
+  const userId = getSession(req.params.sessionId)?.userId
+    ?? await readSessionMeta(req.params.sessionId);
+  const files = await listFilesRecursive(userAgentDir(userId));
   res.json(files.map(f => ({ name, relativePath, size, modifiedAt })));
 });
 ```
+
+列舉時略過正式來源 symlink；下載、刪除、`write_workspace_file` 與
+`link_workspace_file` 都會以 `realpath` 檢查，禁止穿越來源連結操作
+`agents/<id>`。Runner 重啟後由 `<sessionId>.meta.json` 還原 `userId`，
+不會退回列舉整個 `WORKSPACE_BASE`。
 
 #### 前台呼叫（`pi/web/src/lib/api.ts` + `ChatPage.tsx`）
 
@@ -590,4 +602,4 @@ async function getOrRestoreSession(sessionId: string): Promise<SessionEntry | nu
 | B12 | `sessions.ts` + `messages.ts` + `pi/web api.ts` + `ChatPage.tsx` | `GET /api/sessions/:id/messages` 沒有代理人篩選，永遠打主記錄（default runner），切換到 coder session 看到的是 default 的歷史訊息 | 加入 `?agentId=` query param；後端用 `getByAgent()` 找正確 runner；前台兩處 `piMessages()` 呼叫都傳入 `activeSession.agentId` |
 | B13 | `container/runner/src/index.ts` 同步 `/prompt` 端點 | 只訂閱 `text_delta` 事件，缺少 `turn:start`/`tool:*`/`agent:end` logging，且不回傳 `usage` → 委派代理人（coder）日誌靜默，`delegate:done` 顯示 `in=- out=- cost=-` | 改用與 `/prompt/stream` 相同的完整 `session.subscribe()` switch 處理；response 加入 `usage` 欄位 |
 | G1 | `pi/web ChatPage.tsx` + `api.ts` | `handleFileSelect` 永遠呼叫 `api.piFileUpload()` 存 Pi 本機，跨主機 session 附件 遠端站點 讀不到 | 有 activeSession 時改用 `api.piSessionFileUpload(sessionId, file)` |
-| B14 | `sessions.ts` + `api.ts` + `ChatPage.tsx` | files 端點（POST/GET/DELETE）一律用 `sessionStore.get(id)` 取第一筆，delegation 場景下拿到的是 `default`（Pi 本機）而非 `remote-agent`（跨主機） → 上傳/下載/列表全打錯主機 | 四個 files 端點加入 `?agentId=` query param，使用 `getByAgent()` 精確查找；`api.ts` 四個 function 加 `agentId?` 參數；`ChatPage.tsx` 所有 files 呼叫帶入 `activeSession.agentId` |
+| B14 | `sessions.ts` + `messages.ts` + `api.ts` + `ChatPage.tsx` | files 與訊息控制端點若只用 `sessionStore.get(id)` 取第一筆，delegation 場景會把跨主機 participant 的上傳、訊息、停止、steer、follow-up 或壓縮送到主 Agent | files/workspace 端點以 `?agentId=`、訊息控制端點以 body `agentId` 搭配 `getByAgent()` 精確查找；遠端判斷、端點與 Agent ID 映射一律取自 target participant，前台呼叫帶入目前 `activeSession.agentId` |

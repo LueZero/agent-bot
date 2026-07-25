@@ -12,7 +12,7 @@
 
 - `POST /api/sessions { agentId }` → SessionStore 生成 `sessionId`（nanoid 16碼），帶 `userId` 隔離
 - `agentEndpoint` 存入 SessionRecord，後續訊息全部代理到此 runner
-- 每個使用者的上傳路徑 `/data/workspace/uploads/<userId>/`，Runner workspace `/workspace/<userId>/`
+- 每個使用者的上傳路徑 `/data/workspace/uploads/<userId>/`，Runner 的 Pi `cwd`／`agentDir` 為 `/workspace/<userId>/agent-config/`
 
 ### 狀態：✅ 符合
 

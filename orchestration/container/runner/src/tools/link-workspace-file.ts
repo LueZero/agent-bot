@@ -18,7 +18,7 @@ import path from 'path';
 import { Type } from '@earendil-works/pi-ai';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { AGENT_ID } from '../config.js';
-import { userWorkspaceDir } from '../session-manager.js';
+import { userAgentDir } from '../workspace-layout.js';
 
 const MIME_MAP: Record<string, string> = {
   '.txt':   'text/plain',
@@ -61,7 +61,7 @@ const MIME_MAP: Record<string, string> = {
 };
 
 export function makeLinkWorkspaceFileTool(userId: string, sessionId: string): ToolDefinition {
-  const userWsDir = userWorkspaceDir(userId);
+  const userWsDir = userAgentDir(userId);
 
   return {
     name: 'link_workspace_file',
@@ -79,18 +79,42 @@ export function makeLinkWorkspaceFileTool(userId: string, sessionId: string): To
 
     async execute(_id, params, _signal, _onUpdate) {
       const p = params as { path: string };
-      const relPath = p.path.replace(/\\/g, '/').replace(/^\/+/, '');
+      const requestedPath = p.path?.trim();
+      if (!requestedPath) {
+        return {
+          content: [{ type: 'text' as const, text: 'Path is required.' }],
+          details: { isError: true },
+        };
+      }
 
       // 路徑安全
-      if (relPath.includes('..') || path.isAbsolute(relPath)) {
+      const workspaceRoot = path.resolve(userWsDir);
+      const normalizedInput = requestedPath.replace(/\\/g, '/');
+      let relPath: string;
+      if (path.isAbsolute(normalizedInput)) {
+        const requestedAbsolutePath = path.resolve(normalizedInput);
+        if (
+          requestedAbsolutePath !== workspaceRoot
+          && !requestedAbsolutePath.startsWith(workspaceRoot + path.sep)
+        ) {
+          return {
+            content: [{ type: 'text' as const, text: 'Absolute path is outside the current user workspace.' }],
+            details: { isError: true },
+          };
+        }
+        relPath = path.relative(workspaceRoot, requestedAbsolutePath).split(path.sep).join('/');
+      } else {
+        relPath = normalizedInput.replace(/^\/+/, '');
+      }
+      if (!relPath || relPath.split('/').some(segment => segment === '..')) {
         return {
           content: [{ type: 'text' as const, text: 'Path must be workspace-relative and must not contain parent traversal.' }],
           details: { isError: true },
         };
       }
 
-      const absPath = path.resolve(userWsDir, relPath);
-      if (!absPath.startsWith(path.resolve(userWsDir) + path.sep) && absPath !== path.resolve(userWsDir)) {
+      const absPath = path.resolve(workspaceRoot, relPath);
+      if (!absPath.startsWith(workspaceRoot + path.sep) && absPath !== workspaceRoot) {
         return {
           content: [{ type: 'text' as const, text: 'Path resolves outside the workspace.' }],
           details: { isError: true },
@@ -104,6 +128,25 @@ export function makeLinkWorkspaceFileTool(userId: string, sessionId: string): To
       } catch {
         return {
           content: [{ type: 'text' as const, text: `File not found: ${relPath}. Confirm that the responsible workflow wrote it to this workspace path.` }],
+          details: { isError: true },
+        };
+      }
+      const [realWorkspaceDir, realFilePath] = await Promise.all([
+        fs.realpath(userWsDir),
+        fs.realpath(absPath),
+      ]);
+      if (
+        realFilePath !== realWorkspaceDir
+        && !realFilePath.startsWith(realWorkspaceDir + path.sep)
+      ) {
+        return {
+          content: [{ type: 'text' as const, text: 'Agent source links cannot be published as workspace artifacts.' }],
+          details: { isError: true },
+        };
+      }
+      if (!stat.isFile()) {
+        return {
+          content: [{ type: 'text' as const, text: `Path is not a file: ${relPath}.` }],
           details: { isError: true },
         };
       }
@@ -123,6 +166,7 @@ export function makeLinkWorkspaceFileTool(userId: string, sessionId: string): To
         mimeType,
         sizeBytes: stat.size,
         downloadPath,   // 前台 FileCard 可直接用此路徑下載
+        previewByDefault: mimeType.startsWith('image/'),
       });
 
       const marker = `\`\`\`file-card\n${cardJson}\n\`\`\``;

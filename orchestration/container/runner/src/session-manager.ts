@@ -33,7 +33,8 @@ import { SecureResourceLoader } from './secure-resource-loader.js';
 import { OperationalResourceLoader } from './operational-resource-loader.js';
 import { buildAuthStorage, buildModelRegistry, loadModel } from './model-loader.js';
 import { loadCustomTools } from './tools/loader.js';
-import { AGENT_ID, SESSIONS_DIR, WORKSPACE_BASE } from './config.js';
+import { AGENT_ID, SESSIONS_DIR } from './config.js';
+import { ensureUserAgentDir, userAgentDir } from './workspace-layout.js';
 import { agentLog, logFullProviderRequest } from './logger.js';
 import {
   LOOP_POLICY,
@@ -88,7 +89,8 @@ interface SessionDeps {
   model?: any;
   authStorage: AuthStorage;
   modelRegistry: ModelRegistry;
-  agentDir: string;
+  /** Canonical deployment source. Per-user SDK agentDir values are mirrored from here. */
+  sourceAgentDir: string;
   /** 工廠函式：為每個 session 建立專屬工具組（含 delegate_agent + read_shared_file） */
   makeToolsForSession: (sessionId: string, userId: string) => ToolDefinition[];
 }
@@ -267,13 +269,6 @@ function makePromptLoopGuardExtension(
   };
 }
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-export function userWorkspaceDir(userId: string): string {
-  const safe = userId.replace(/[^a-zA-Z0-9_-]/g, '_') || 'anonymous';
-  return path.join(WORKSPACE_BASE, safe);
-}
-
 /**
  * 更新 entry.toolsAndSysOverhead，供監控與壓縮後 context 估算使用。
  *
@@ -368,16 +363,16 @@ export async function createSession(sessionId: string, userId: string): Promise<
   const sessionDir   = path.join(SESSIONS_DIR, sessionId);
   const sessionFile  = path.join(sessionDir, `${sessionId}.jsonl`);
   const metaFile     = path.join(sessionDir, `${sessionId}.meta.json`);
-  const workspaceDir = userWorkspaceDir(userId);
+  const agentDir = userAgentDir(userId);
 
   await fs.mkdir(sessionDir,    { recursive: true });
-  await fs.mkdir(workspaceDir,  { recursive: true });
+  await ensureUserAgentDir(userId, _deps.sourceAgentDir);
   await fs.writeFile(metaFile, JSON.stringify({ userId, sessionId }), 'utf-8').catch(() => {});
 
   // Load the allowlist before composing operational hints. A model must never be
   // instructed to call a tool that this agent does not actually expose.
-  const agentConfig = await loadAgentConfig();
-  const freshTools = await loadCustomTools();
+  const agentConfig = await loadAgentConfig(agentDir);
+  const freshTools = await loadCustomTools(agentDir);
   const customTools = [..._deps.makeToolsForSession(sessionId, userId), ...freshTools];
   let entryRef: SessionEntry | undefined;
   const loopGuardExtension = makePromptLoopGuardExtension(
@@ -393,8 +388,8 @@ export async function createSession(sessionId: string, userId: string): Promise<
     () => entryRef?.promptRun,
   );
   const loader = new SecureResourceLoader(new OperationalResourceLoader(new DefaultResourceLoader({
-    cwd: workspaceDir,
-    agentDir: _deps.agentDir,
+    cwd: agentDir,
+    agentDir,
     extensionFactories: [
       loopGuardExtension,
       publicProgressExtension,
@@ -469,8 +464,8 @@ export async function createSession(sessionId: string, userId: string): Promise<
     sm.setDefaultThinkingLevel(agentConfig.thinkingLevel as any);
 
   const { session } = await createAgentSession({
-    cwd:             workspaceDir,
-    agentDir:        _deps.agentDir,
+    cwd:             agentDir,
+    agentDir,
     resourceLoader:  loader,
     sessionManager,
     authStorage,

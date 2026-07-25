@@ -16,7 +16,9 @@ server {
 
     # ── Orchestration (WebSocket + REST) ─────────────────────────────────────
     # 對應 vite.config.ts proxy: /api/orchestration → target:19000, rewrite 去掉前綴
-    location /api/orchestration/ {
+    # ^~ prevents the static-extension regex below from intercepting workspace
+    # downloads such as /api/orchestration/.../smiley.svg.
+    location ^~ /api/orchestration/ {
         proxy_pass $ORCH_URL/;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
@@ -30,9 +32,9 @@ server {
         proxy_cache off;
     }
 
-    # ── API (members, auth ...) ─────────────────────────
+    # ── API (members, auth, ams, dcb, duty, fcs ...) ─────────────────────────
     # 對應 vite.config.ts proxy: /api → target:18000（保留 /api 前綴，API 本身有 /api/* 路由）
-    location /api/ {
+    location ^~ /api/ {
         proxy_pass $API_URL;
         proxy_http_version 1.1;
         proxy_set_header Host $host;

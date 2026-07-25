@@ -99,7 +99,7 @@ initSessionManager({
   model,
   authStorage,
   modelRegistry,
-  agentDir: AGENT_DIR,
+  sourceAgentDir: AGENT_DIR,
   makeToolsForSession: (sessionId, userId) => [
     makeDelegateAgentTool(sessionId),
     makeDelegateStatusTool(),

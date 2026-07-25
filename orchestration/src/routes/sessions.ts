@@ -30,6 +30,11 @@ function getRequestedSession(sessionStore: SessionStore, sessionId: string, agen
   return agentId ? sessionStore.getByAgent(sessionId, agentId) : sessionStore.get(sessionId);
 }
 
+function getRemoteAgentId(req: import('express').Request, agentId: string): string {
+  const agentRegistry = (req.app as any)._agentRegistry as AgentRegistry | undefined;
+  return agentRegistry?.get(agentId)?.remoteAgentId ?? agentId;
+}
+
 const CreateSessionSchema = z.object({
   agentId: z.string().min(1),
   sessionId: z.string().optional(), // 跨主機時可由呼叫方指定（統一 ID）
@@ -326,8 +331,9 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     // 跨主機 session：remoteOrchestrator 優先（委派/直連皆有可能同時有 agentEndpoint）
     if (session.remoteOrchestrator) {
       try {
+        const remoteAgentId = getRemoteAgentId(req, session.agentId);
         const r = await fetch(
-          `${session.remoteOrchestrator}/api/sessions/${req.params.id}/workspace`,
+          `${session.remoteOrchestrator}/api/sessions/${req.params.id}/workspace?agentId=${encodeURIComponent(remoteAgentId)}`,
           { headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId }, signal: AbortSignal.timeout(8_000) },
         );
         if (!r.ok) return res.json([]);
@@ -367,8 +373,9 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
       const ac = new AbortController();
       const connectTimer = setTimeout(() => ac.abort(), 15_000);
       try {
+        const remoteAgentId = getRemoteAgentId(req, session.agentId);
         const r = await fetch(
-          `${session.remoteOrchestrator}/api/sessions/${req.params.id}/workspace/${relPath}`,
+          `${session.remoteOrchestrator}/api/sessions/${req.params.id}/workspace/${relPath}?agentId=${encodeURIComponent(remoteAgentId)}`,
           { headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId }, signal: ac.signal },
         );
         clearTimeout(connectTimer);
@@ -590,8 +597,9 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     // 跨主機 session：remoteOrchestrator 優先
     if (session.remoteOrchestrator) {
       try {
+        const remoteAgentId = getRemoteAgentId(req, session.agentId);
         const r = await fetch(
-          `${session.remoteOrchestrator}/api/sessions/${req.params.id}/workspace/${relPath}${agentId ? `?agentId=${encodeURIComponent(agentId)}` : ''}`,
+          `${session.remoteOrchestrator}/api/sessions/${req.params.id}/workspace/${relPath}?agentId=${encodeURIComponent(remoteAgentId)}`,
           { method: 'DELETE', headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId }, signal: AbortSignal.timeout(8_000) },
         );
         if (!r.ok) return res.status(r.status).json({ error: 'Delete failed' });

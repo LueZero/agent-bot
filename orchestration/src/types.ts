@@ -260,6 +260,11 @@ export interface A2ARequest {
   /** 任務提示 */
   prompt: string;
   /**
+   * 經 A2A 驗證後由接收端路由填入的原始使用者 ID。
+   * 不接受模型或一般 API 呼叫方直接決定此值。
+   */
+  forwardedUserId?: string;
+  /**
    * 委派時要同步給目標代理人的附件 fileId 陣列（Pi 端的 localFileId）。
    * A2ARouter 會自動上傳到目標代理人的 session 後再發起委派。
    */
