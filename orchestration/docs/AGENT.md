@@ -6,9 +6,9 @@
 
 ## 平台政策與代理人文件的分界（現行設計）
 
-`AGENTS.md` 只描述該代理人的領域職責、允許範圍、專案知識與交付規格。安全邊界、平台回答職責、Skill 啟用、agent loop 限制、sampling 與觀測日誌都由 Runner 統一提供，不應複製到各代理人的 `AGENTS.md`。工具特有操作方式由英文工具定義表達；代理人有額外領域需求時再自行補充。
+`AGENTS.md` 只描述該代理人的領域職責、允許範圍、專案知識與交付規格。安全邊界、專業作業與確認規範、Skill 啟用、agent loop 限制、sampling 與觀測日誌都由 Runner 統一提供，不應複製到各代理人的 `AGENTS.md`。工具特有操作方式由英文工具定義表達；代理人有額外領域需求時再自行補充。
 
-Runner 建立 session 時依序使用：Pi `DefaultResourceLoader` 載入代理人資源；`OperationalResourceLoader` 對所有代理人加入 `PLATFORM_RESPONSIBILITY_HINT`，並只在具有 `read` 時加入 `SKILL_ACTIVATION_HINT`；不注入 Workspace／共享檔案工具提示；最後由 `SecureResourceLoader` 加入安全邊界。
+Runner 建立 session 時以 `SecureResourceLoader(OperationalResourceLoader(DefaultResourceLoader))` 組裝資源。`SecureResourceLoader` 將 `SECURITY_BOUNDARY` 放在附加提示詞第一項；其後才是原有附加內容、`PLATFORM_RESPONSIBILITY_HINT`，以及僅在具有 `read` 時加入的 `SKILL_ACTIVATION_HINT`。平台不注入 Workspace／共享檔案工具的具體呼叫提示。
 
 Skill 仍由開發該代理人的團隊維護，平台不修改 Skill。新增代理人時應專注填寫職責與工具 allowlist，避免把平台規則重複寫入代理人描述。
 
@@ -187,6 +187,8 @@ Runner 會將來源項目連結至目前使用者的 `agentDir`，再由 SDK 的
 1. ...
 ```
 
+此處的「隔離 workspace」是指 session 的 `cwd`、`agentDir` 與平台工具依 `userId` 分流；不是完整的 filesystem sandbox 保證。目前同一 Agent Runner 仍可能掛載多個使用者資料，built-in shell／檔案工具也可能繞過 user path helper。`SecureResourceLoader` 會在模型政策層禁止跨使用者存取，但真正的強制隔離仍須由工具、掛載、容器與 Orchestrator ownership 驗證共同完成。詳見 [SECURITY.md](SECURITY.md) 與 [ARCHITECTURE.md](ARCHITECTURE.md#volume-缺陷)。
+
 > `agent.json` 的 `description` 欄位是給**其他代理人看的**（顯示於前台 + `delegate_agent` 工具說明），不會進入自己的 context。
 
 ---
@@ -349,9 +351,11 @@ defaultContext: fork
 
 ### 多使用者兼容性
 
-- 父 session 的 `userId` / workspace 隔離**不受影響**
-- `defaultContext: fork` 時子進程繼承父 session 的 `cwd`（含 userId 分隔），workspace 隔離維持
+- 父 session 的 `userId` 與 workspace 路徑分流不受影響，子代理同樣受平台跨使用者存取政策約束
+- `defaultContext: fork` 時子進程繼承父 session 的 `cwd`（含 userId 分隔），不會因 fork 自動取得其他使用者路徑的授權
 - 子 session JSONL 存於 `/home/node/.pi/agent/sessions/`（不依 userId 分組），對 Orchestrator 不可見
+
+> 上述為路徑配置與模型政策，不代表子進程已具備作業系統層硬隔離；built-in 工具與容器掛載的已知缺口仍適用。
 
 > 完整說明，請參閱 [SUBAGENT.md](./SUBAGENT.md)。
 
