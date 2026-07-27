@@ -1,6 +1,8 @@
 ﻿# 子代理人
 
-官方套件：[pi-subagents v0.30.0](https://github.com/nicobailon/pi-subagents)
+> 本文件保留為 `pi-subagents` 操作參考。設計符合度分別見 [Ch.08 Subagents](pi-agent-design/08-sub-agents.md)、[Ch.09 Fork Agents](pi-agent-design/09-fork-agents.md)、[Ch.10 Coordination](pi-agent-design/10-coordination.md)。
+
+套件版本：`pi-subagents 0.34.0`（以 [`container/runner/package.json`](../container/runner/package.json) 為執行基準）
 
 ---
 
@@ -22,11 +24,11 @@
 
 官方 `pi install npm:pi-subagents` 是給 pi CLI 使用者用的。嵌入的是 pi **SDK**，安裝等效做法：
 
-1. `runner/package.json` 加入 `"pi-subagents": "latest"` ✅
+1. `runner/package.json` 鎖定 `"pi-subagents": "0.34.0"` ✅
 2. `session-manager.ts` 用 `additionalExtensionPaths` 在每次建立 session 時動態載入 ✅
 3. `agent.json` 的 `tools` 陣列加入 `"subagent"` ✅
 4. `entrypoint.sh` 設定 `PI_CODING_AGENT_DIR` ✅
-5. `agents/main/models.json` 提供子進程解析 baseUrl ✅
+5. `agents/<coordinator-id>/models.json` 提供子進程解析 baseUrl ✅
 
 不需要任何額外配置，`pi-subagents` 開箱即用。
 
@@ -203,7 +205,7 @@ agent 呼叫 `subagent({ action: "status" })`，顯示所有 runId、進度、�
 
 容器外直接看檔案：
 ```
-orchestration/data/sessions/agents/main/<sessionId>/subagent-artifacts/
+orchestration/data/sessions/agents/<coordinator-id>/<sessionId>/subagent-artifacts/
   <runId>_scout_0_input.md    ← 傳入子代理人的完整 context
   <runId>_scout_0_output.md   ← 子代理人回傳的完整輸出
   <runId>_scout_0_meta.json   ← timing、token 用量、exitCode、model
@@ -231,6 +233,6 @@ data/sessions/agents/<agentId>/<sessionId>/
 
 ## models.json
 
-子代理人子進程需要從 `$PI_CODING_AGENT_DIR/models.json` 讀取 provider 的 `baseUrl`。已在 `agents/main/models.json` 設定 endpoint。
+子代理人子進程需要從 `$PI_CODING_AGENT_DIR/models.json` 讀取 provider 的 `baseUrl`。應在啟用 subagent 的 coordinator profile 中提供 `models.json` endpoint。
 
 其他容器若需要子代理人功能，同樣在對應目錄建立 `models.json`。

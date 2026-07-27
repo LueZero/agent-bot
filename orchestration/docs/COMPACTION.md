@@ -1,5 +1,7 @@
 ﻿# 壓縮
 
+> 本文件保留為壓縮參數、事件與操作參考。Agent loop 的符合度與生命週期見 [`pi-agent-design/05-agent-loop.md`](pi-agent-design/05-agent-loop.md)，Context／成本預算見 [`pi-agent-design/17-performance.md`](pi-agent-design/17-performance.md)。壓縮不能替代工具結果預算，也不能解決 Session 競態。
+
 本文件說明 Runner 對 pi-coding-agent 壓縮（Compaction）功能的整合策略、各模型適配方式，以及前台互動行為。
 
 官方文件：[earendil-works/pi compaction.md](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/compaction.md)  
@@ -41,7 +43,7 @@
 
 Pi 內建 `read` 會保留開頭並提示下一個 `offset`；`bash` 保留結尾，完整輸出另存暫存檔。Runner 不再對 Pi 內建工具進行第二次 tool-result 截斷，避免丟失 Pi 提供的接續資訊。
 
-Runner 目前不對平台／專案自訂工具施加通用截斷，也不另存完整工具輸出；結果原樣進入 Pi 對話。這可避免在尚未有實測數據前，因通用頭尾截斷而遺失工具特有的重要資訊。Pi 內建 `read` / `bash` 仍使用 SDK 本身的輸出管理。詳細行為見 [ARCHITECTURE.md](./ARCHITECTURE.md#工具輸出處理)。
+Runner 目前不對平台／專案自訂工具施加通用截斷，也不另存完整工具輸出；結果原樣進入 Pi 對話。這可避免在尚未有實測數據前，因通用頭尾截斷而遺失工具特有的重要資訊。Pi 內建 `read` / `bash` 仍使用 SDK 本身的輸出管理。設計缺口與目標預算見 [Ch.06 Tools](pi-agent-design/06-tools.md) 與 [Ch.17 Performance](pi-agent-design/17-performance.md)。
 
 ### LLM 摘要壓縮（pi library 內建）
 

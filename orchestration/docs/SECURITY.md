@@ -1,5 +1,7 @@
 # 資訊安全政策
 
+> 本文件保留為現行政策入口；程式實作符合度及已知缺口以 [Ch.06 Tools](pi-agent-design/06-tools.md)、[Ch.07 Concurrency](pi-agent-design/07-concurrency.md)、[Ch.16 Remote](pi-agent-design/16-remote.md) 為準。Prompt Guard 與 System Prompt 邊界是輔助防禦，不是 authorization、filesystem sandbox 或 approval gate。
+
 本文件說明 AI Agent 平台的資安防禦架構，涵蓋 Prompt Injection 防禦、鑑權機制、速率限制及生產部署安全要求。
 
 > 相關實作路徑：  
@@ -183,7 +185,7 @@ CORS_ORIGINS=https://your-domain.com,https://your-other-domain.com
 
 未設定時預設為 `http://localhost:4173`（開發模式）。
 
-> **注意**：目前 CORS 尚未套用白名單，需搭配 [ARCHITECTURE.md](ARCHITECTURE.md) P2 補強項目完成後才生效。
+> **注意**：目前 CORS 尚未套用白名單；Web/API 邊界見 [ARCHITECTURE.md](ARCHITECTURE.md)，遠端信任缺口見 [Ch.16 Remote](pi-agent-design/16-remote.md)。
 
 ### Agent Runner 網路隔離
 

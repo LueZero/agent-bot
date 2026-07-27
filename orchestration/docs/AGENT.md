@@ -1,5 +1,7 @@
 # 代理人
 
+> 本文件保留為 Agent 建立與 `agent.json`／AGENTS／Skills／Tools 的操作參考。設計符合度、缺陷與後續契約以 [`pi-agent-design/README.md`](pi-agent-design/README.md) 為索引，主要對應 [Ch.01](pi-agent-design/01-architecture.md)、[Ch.02](pi-agent-design/02-bootstrap.md)、[Ch.06](pi-agent-design/06-tools.md)、[Ch.08](pi-agent-design/08-sub-agents.md)、[Ch.12](pi-agent-design/12-extensibility.md)。本文範例不代表已具備 permission、sandbox 或 approval enforcement。
+
 本文說明如何在 `agents/<id>/` 目錄下完整配置一個 pi 代理人，涵蓋模型設定、系統提示、技能、自訂工具與容器擴充。
 
 ## 平台政策與代理人文件的分界（現行設計）
@@ -30,7 +32,7 @@ Skill 仍由開發該代理人的團隊維護，平台不修改 Skill。新增�
 1. 建立 `agents/<id>/`，加入 `agent.json`（`endpoint` 填實際 Agent Runner URL）
 2. 建立 `agents/<id>/AGENTS.md`（系統提示）
 3. 建立 `agents/<id>/Dockerfile`（`FROM agent-base:latest` + 自訂擴充）
-4. `docker-compose.yml` 新增服務（複製 `agent-main` 區塊，修改 `AGENT_ID` 與 host port）
+4. `docker-compose.yml` 新增 `agent-<id>` 服務，設定 `AGENT_ID`、image/build 與選用的 host port
 5. 重啟 Orchestrator（自動掃描新代理人，無需其他設定）
 
 ---
@@ -179,7 +181,7 @@ Runner 會將來源項目連結至目前使用者的 `agentDir`，再由 SDK 的
 - ...
 
 ## 工作目錄
-工作目錄是目前使用者的隔離 workspace；Agent 原始目錄會保留名稱直接呈現，例如 AMS 使用 `app/`、PHM 使用 `src/`...
+工作目錄是目前使用者的隔離 workspace；Agent profile 的第一層原始目錄會保留名稱直接呈現，例如 `app/`、`src/` 或自訂的 domain directory。
 
 ## 程式碼規範
 1. ...
@@ -581,7 +583,7 @@ Runner 對每一則使用者 prompt 建立獨立的執行安全狀態；不設�
 
 上表三種重複條件首次觸發時只會阻擋當下呼叫，要求 Agent 反思後改用其他工具或實質不同參數，同一 prompt 可繼續。若 Agent 連續 2 次忽略介入、再送出已被阻擋的呼叫，才升級為政策暫停。
 
-政策型停止以 `done.paused=true` 回傳，並附 `continuation`。Session 歷史、工具結果與工作區修改不會清除；使用者確認後以同一 Session 接續，並取得新的回合／工具安全額度。委派 Agent 政策暫停時會形成 `needs_confirmation` 交接，下一輪可再次委派同一 Agent 沿用歷史。完整事件契約見 [ARCHITECTURE.md](./ARCHITECTURE.md#暫停與接續契約)。
+政策型停止以 `done.paused=true` 回傳，並附 `continuation`。Session 歷史、工具結果與工作區修改不會清除；使用者確認後以同一 Session 接續，並取得新的回合／工具安全額度。委派 Agent 政策暫停時會形成 `needs_confirmation` 交接，下一輪可再次委派同一 Agent 沿用歷史。Agent loop 與交接設計見 [Ch.05 Agent Loop](pi-agent-design/05-agent-loop.md) 與 [Ch.10 Coordination](pi-agent-design/10-coordination.md)。
 
 ---
 
@@ -643,7 +645,7 @@ keepRecentTokens = max(4096, floor(contextWindow * 0.10))
 }
 ```
 
-`docker-compose.yml` 新增服務（複製 `agent-main` 區塊修改）：
+`docker-compose.yml` 新增通用 `agent-<id>` 服務：
 
 ```yaml
 agent-my-agent:
@@ -679,7 +681,7 @@ agent-my-agent:
 
 Runner 建立或還原 Session 時，會建立真正可寫的
 `/workspace/<userId>/agent-config`，並將 `/agent-config` 的第一層內容逐一以
-symlink 保留原名呈現在其中，例如 AMS 是 `app -> /agent-config/app`，PHM 是
+symlink 保留原名呈現在其中，例如 `app -> /agent-config/app` 或
 `src -> /agent-config/src`。`output/`、`files/`、`temp/` 是使用者自己的
 實體目錄。Pi SDK 的 `cwd` 與 `agentDir` 都指向這個使用者目錄。
 

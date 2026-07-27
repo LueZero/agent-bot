@@ -1,482 +1,420 @@
-﻿# 架構文件
+# Pi Agent Orchestration 開源參考架構
 
-## 主需求
+本文件描述 Web／API Orchestrator／Agent Container 三層的關係，以及 Docker Compose 如何組成、啟動與維護這些服務。它是平台拓樸與責任邊界，不限定 Web 必須使用哪一種框架，也不把目前的 Compose 寫法視為不可變規格。
 
-- **多使用者**：多人可同時登入，每人只看到自己的對話記錄，互不干擾。
-  
-- **多代理人**：系統內可同時存在多個不同 Docker 容器 AI 代理人（如通用助手、程式專家），各自獨立運行、可個別擴充。
+Agent loop、Tools、Permission、Subagent、Memory、Context 等 Agent 內部設計統一放在 [`pi-agent-design/README.md`](pi-agent-design/README.md)。本文件只在跨層流程需要時引用，不重複維護同一份規則。
 
-- **跨主機代理人**：代理人可部署在不同機器上，使用者感受不到差異，前端統一透過協調者存取。
+## 架構範圍
 
-- **代理人互相協作**：代理人在處理任務時可以把子任務交給另一個代理人，等結果回來再繼續，本機或跨主機皆可。
+| 本文件負責 | 其他文件負責 |
+|---|---|
+| Web 如何呼叫平台 API 與接收串流 | Web component、畫面與互動細節由實際前端專案負責 |
+| Orchestrator API/control plane 的角色 | Agent 內部 loop 與工具政策見 `pi-agent-design/` |
+| Agent Container execution plane 的組成 | 各領域操作手冊見 `agents/<id>/AGENTS.md`、Skills |
+| Compose service、network、port、volume、health、lifecycle | 個別功能操作方式見 AGENT/COMPACTION/SUBAGENT 等文件 |
 
-- **會話管理**：使用者可自由建立、刪除、切換與不同代理人的對話，重新整理後歷史仍在，包含跨主機也可以管理。
+## 開源核心與 Reference Deployment
 
-- **檔案上傳與下載**：使用者可上傳檔案給本機代理人或是跨主機代理人參考，代理人產生的檔案也可直接下載。委派給其他代理人時，上傳的檔案同樣可被讀取。
+開源核心只要求下列契約：
 
-- **即時串流回應**：AI 回應邊生成邊顯示，包含思考過程和工具使用情形，不需等全部完成才看到內容。
+- 一個公開的 Orchestrator control plane；
+- 一個可重用的 Agent Runner image/runtime；
+- `agents/<id>/agent.json`、AGENTS、Skills、Tools 等 profile contract；
+- Session、Prompt/SSE、File reference 與 A2A 的版本化 API；
+- 0..N 個由 AgentRegistry 發現的 Agent profiles。
 
-## 整體架構
+以下皆為可選 extension，不是核心固定名稱：
 
+- Web UI 或其他 API consumer；
+- coordinator profile；
+- local subagent、scheduler、Compose admin；
+- database、message queue、device、media、knowledge 或 remote adapters；
+- 任何特定領域的 Agent、sidecar、port 與 host mount。
+
+核心不保留任何特殊 Agent ID。是否需要 coordinator、有哪些 workers、使用哪些 ports，都由 deployment manifest/Compose 決定。新的下游專案應能只替換 `agents/`、Compose override 與必要 adapters，而不修改 Runner 核心。
+
+## 三層邏輯架構
+
+```text
+┌──────────────────────────────────────────────────────────────┐
+│ Layer 1 — Web / API Consumer                                 │
+│ Browser、管理介面、其他 API Client                             │
+│ 建立 Session、上傳檔案、送出 Prompt、接收 SSE/WebSocket         │
+└──────────────────────────────┬───────────────────────────────┘
+                               │ HTTP / SSE / WebSocket
+                               ▼
+┌──────────────────────────────────────────────────────────────┐
+│ Layer 2 — API Orchestrator / Control Plane                   │
+│ Auth、Session metadata、File、Agent Registry、A2A、Task       │
+│ 驗證 user/agent/session、選擇 Runner、代理串流、管理服務        │
+└──────────────────────────────┬───────────────────────────────┘
+                               │ Internal HTTP / SSE / A2A
+                               ▼
+┌──────────────────────────────────────────────────────────────┐
+│ Layer 3 — Agent Containers / Execution Plane                 │
+│ coordinator（選用）+ worker agents（0..N）+ domain adapters    │
+│ Runner + pi AgentSession + Agent config + domain services    │
+│ 執行 model/tool、保存 JSONL、操作 workspace／授權外部系統       │
+└──────────────────────────────────────────────────────────────┘
 ```
-pi/web  (${WEB_PORT:-15174} Vite dev / Docker: 80)
+
+這是邏輯三層，不代表一定要部署為三台主機。現況由一個 Orchestrator service 與多個 Agent services 組成；Web 可以由 Orchestrator static hosting、反向代理或另一個前端服務提供。
+
+## Layer 1 — Web / API Consumer
+
+Web 層只面向 Orchestrator，不應直接知道或呼叫任何 `agent-<id>:<port>` Runner 位址。
+
+主要責任：
+
+- 取得登入 Token，對 `/api/*` 請求帶入使用者身分。
+- 顯示可用 Agent、Skills、Prompt templates 與服務狀態。
+- 建立／選擇 Session，送出 Prompt、Steer、Follow-up、Abort、Compact。
+- 上傳附件並只傳遞 Orchestrator 核發的 file/session reference。
+- 消費 SSE，依 `type` 處理 progress、tool、usage、compaction、done、error。
+- 使用 WebSocket 接收 Session／背景工作的主動通知。
+- 未來 approval 上線後，顯示 preview 並提交結構化 allow/deny action。
+
+Web 層不負責：
+
+- 判斷工具是否安全；
+- 保管 Agent 長效憑證；
+- 自行組裝 Runner URL；
+- 用隱藏按鈕或前端狀態取代伺服器 authorization。
+
+目前 orchestration repository 沒有正式產品 Web 實作，因此本層描述的是 API consumer contract。UI/Input 的缺口分別記錄在 [Ch.13](pi-agent-design/13-terminal-ui.md) 與 [Ch.14](pi-agent-design/14-input-interaction.md)。
+
+## Layer 2 — API Orchestrator / Control Plane
+
+Orchestrator 是 Web 與 Agent Containers 之間的唯一公開控制面。入口位於 [`src/index.ts`](../src/index.ts)。
+
+### 組成
+
+| 元件 | 責任 | 主要路徑 |
+|---|---|---|
+| Auth middleware | 驗證會員 JWT/API key、建立 user identity | `/auth`、`src/middleware/auth.ts` |
+| AgentRegistry | 發現 local/remote Agents、提供 endpoint 與 metadata | `/api/agents` |
+| SessionStore | 保存 user/agent/session metadata 與 usage | `/api/sessions` |
+| Messages proxy | Prompt SSE、Abort、Steer、Follow-up、Compact | `/api/messages` |
+| FileService | 上傳、ownership、分享與 attachment reference | `/api/files` |
+| A2ARouter | local/remote Agent 委派、串流、retry、abort | `/a2a` |
+| TaskScheduler | one-shot/cron task 與 run 狀態 | `/api/tasks` |
+| Compose control | 管理允許的服務 start/stop/build/log stream | `/api/compose` |
+| WebSocket hub | 依 user/session/agent 推送通知 | `/api/ws` |
+
+Orchestrator 保存的是 control-plane metadata；模型對話、工具執行與領域程序仍在 Runner。它不應直接實作某個領域 Agent 的判斷規則。
+
+### Orchestrator 邊界
+
+- 公開 API 先通過 authentication、authorization、rate limit 與 schema validation。
+- `userId`、`sessionId`、`agentId` 的 ownership 必須在此建立，並以可信 claim 傳給 Runner。
+- Orchestrator 可以選擇 Runner、代理串流與管理 lifecycle，但不能替工具 Policy Engine 猜測安全性。
+- `/api/compose` 是管理面，必須保持 admin-only；Docker socket 不可暴露給一般 Agent。
+- `/a2a` 是 service/Agent transport，不是給任意 Web Client 使用的替代 Prompt API。
+
+## Layer 3 — Agent Container / Execution Plane
+
+每個 Agent service 包含相同的 Runner 核心，再依領域加入不同的 Agent config、Skills、Tools、依賴與背景服務。
+
+### 通用 Runner 組成
+
+| 元件 | 責任 |
+|---|---|
+| `agent-config.ts` | 讀取 provider/model/tools/context/sampling |
+| `model-loader.ts` | 建立 pi AuthStorage、ModelRegistry 與 Model |
+| `session-manager.ts` | 建立／還原 AgentSession、JSONL、resources |
+| ResourceLoaders | 載入 AGENTS、Skills、Prompts 與平台附加提示 |
+| Tool loader/factory | built-ins、Runner tools、Agent custom tools |
+| Prompt routes | sync/SSE prompt、steer、follow-up、compact |
+| Session routes | create/read/history/stats/abort/delete |
+| Runtime policies | loop guard、public progress、final response guard |
+
+Runner 入口位於 [`container/runner/src/index.ts`](../container/runner/src/index.ts)。Agent 內部設計及符合度見 [Pi Agent SDK 逐章索引](pi-agent-design/README.md)。
+
+### 可插拔容器 Profile
+
+核心架構不定義固定 Agent 名稱或數量。部署者可依需求組合：
+
+| Profile | Runner 外可加入的組成 |
+|---|---|
+| coordinator | routing、local subagents、A2A delegation |
+| read-only worker | 搜尋、分析、驗證工具 |
+| data connector | DB、MQ、HTTP 或其他資料來源 adapter |
+| monitoring worker | health、事件與通知程序 |
+| action worker | 外部系統 mutation；必須有 approval/idempotency |
+| media/device adapter | FastAPI、streaming、device gateway 等 sidecar |
+| knowledge worker | indexing、retrieval、graph 或 domain library |
+| remote integration | SSH、remote orchestrator、host mount；預設最小權限 |
+
+這些服務的能力與安全等級不同，不代表都應取得相同 shell、filesystem、network 或 secret 權限。具體缺口見 [Ch.06 Tools](pi-agent-design/06-tools.md) 與 [Ch.08 Subagents](pi-agent-design/08-sub-agents.md)。
+
+## 主要跨層流程
+
+### 一般 Prompt 與串流
+
+```text
+Web
+  ├─ POST /api/sessions
+  ├─ POST /api/messages/send
+  │        │
+  │        ▼
+  │   Orchestrator 驗證 ownership、解析 Agent endpoint
+  │        │
+  │        ▼
+  │   Runner /sessions/:id/prompt/stream
+  │        │
+  │        ▼
+  └─ SSE ← progress/tool/usage/done/error
+```
+
+Orchestrator 應保有 Web 連線與 Runner 連線的取消傳播；Web 斷線不一定代表應刪除 Session，但必須有明確的 abort/background policy。
+
+### 檔案與附件
+
+```text
+Web upload
+  → Orchestrator FileService（owner/fileId）
+  → Session attachment reference
+  → Runner 取得已解析且授權的附件
+  → Agent tool 只讀／連結到 user workspace
+```
+
+Runner 不應信任 Web 傳入的任意 host/container path；任何跨 A2A 分享也要由接收端重新驗證 owner/session。
+
+### Agent-to-Agent 委派
+
+```text
+Parent Agent delegate_agent
+  → Orchestrator /a2a/call/stream
+  → AgentRegistry 選 local/remote target
+  → Target Runner Session
+  → SSE progress + structured delegate_status
+  → Parent Agent 合成回覆
+```
+
+委派 transport 與 parent/child lifecycle 見 [Ch.08](pi-agent-design/08-sub-agents.md)、[Ch.10](pi-agent-design/10-coordination.md)、[Ch.16](pi-agent-design/16-remote.md)。
+
+### 排程工作
+
+```text
+Web/API 建立 Task
+  → PgTaskStore
+  → TaskScheduler 到期觸發
+  → Target Runner 建立 Session 並執行 Prompt
+  → Run result/status 持久化
+```
+
+Scheduler 是 Orchestrator control-plane 元件，不是新的 Agent 類型。
+
+## 跨層責任與資料邊界
+
+| 資料／能力 | Web | Orchestrator | Runner/Container |
+|---|---|---|---|
+| 使用者登入憑證 | 短效 client token | 驗證／換發 | 不接收原始登入憑證 |
+| Session ownership | 選擇 reference | 唯一權威 | 接收簽章後的 user/session claim |
+| Agent registry | 顯示 | 唯一權威 | 回報自身 metadata |
+| Prompt/attachments | 提交 | 驗證、代理 | 執行 |
+| Model/API secret | 不可見 | 原則上不轉存 | 透過最小範圍 broker 取得 |
+| Tool approval | 顯示與決定 | 簽發 approval | 驗證後執行 |
+| JSONL/tool output | 不直接掛載 | 經授權代理 | 儲存與產生 |
+| Docker control | 無 | admin-only | 無 |
+
+現況尚未完全達到此目標邊界，尤其 Runner authentication、Session path、built-in shell 隔離與長效 secrets；這些屬已知缺口，不應從圖表推論為已完成。
+
+## Compose 變體
+
+| 檔案 | 用途 | `DEPLOY_ENV` |
+|---|---|---|
+| [`docker-compose.yml`](../docker-compose.yml) | 開發／預設 | `dev` |
+| [`docker-compose-qas.yml`](../docker-compose-qas.yml) | QAS | `qas` |
+| [`docker-compose-prod.yml`](../docker-compose-prod.yml) | Production | `prod` |
+| [`docker-compose-rtsp.yml`](../docker-compose-rtsp.yml) | 選用的 media/RTSP extension | 不適用 |
+
+dev、qas、prod 主服務拓樸相同，主要差異是 `DEPLOY_ENV` 與環境檔／部署值。任何結構修改都應同步三份 Compose，或後續改成 base file + override 以避免漂移。
+
+## 服務階段
+
+```text
+Phase 1 — Build base
+  agent-base（profile: build）
         │
-        ├─ /api/*                  → pi/api  (${API_PORT:-8000})    [會員/JWT]
-        └─ /api/orchestration/*    → Orchestrator                   [代理人/會話]
-               Vite proxy / nginx proxy: strip /api/orchestration prefix
-                        │
-                        ▼
-         Orchestrator  (本機: ${PORT:-9000} / Docker host: ${PORT:-9000} / container: 9999)
-          ├── AgentRegistry     ← 掃描 agents/ 目錄，載入 agent.json
-          ├── SessionStore      ← data/sessions/sessions.json（metadata only）
-          ├── FileService       ← data/workspace/uploads/<userId>/
-          └── A2ARouter         ← 本機 + 遠端跨主機
-
-                        │  HTTP proxy（依 SessionRecord.agentEndpoint）
-                        ▼
-                   agent-main
-           endpoint: agents/main/agent.json
-           （本機 dev port: 9999 / Docker host: 10001 / container: 9999）
-              └─ pi SDK AgentSession（多 session 共存）
+        ├──────────────┐
+        ▼              ▼
+Phase 2 — Build/start Agent runners
+  coordinator（選用）  worker agents（0..N）
+        │              │
+        └──────┬───────┘
+               ▼
+Phase 3 — Readiness
+  各 Runner :9999 healthcheck
+               │
+               ▼
+Phase 4 — Start Orchestrator
+  orchestrator :9999（host 預設 19000）
+               │
+               ▼
+Phase 5 — Runtime
+  Client → Orchestrator → internal Agent/A2A
 ```
 
-> **Docker 模式 endpoint 自動改寫**：AgentRegistry 在偵測到 `/.dockerenv` 時，
-> 將 `localhost` endpoint 自動改寫為 `http://agent-{id}:9999`（Bridge 網路內部名稱）。
+注意：reference Compose 現況只宣告部分啟動依賴，而且沒有完整使用 `condition: service_healthy`。因此圖中的完整 readiness 是目標語意，不是目前已被 Compose 強制的保證。
 
----
+## 服務角色
 
-## PORT 對照
+| 邏輯 Service | 數量 | Image/build | 公開性 | 額外程序 |
+|---|---:|---|---|---|
+| `agent-base` | 1 build target | `container/Dockerfile.base` | 不運行 | build profile only |
+| `agent-<id>` | 0..N | base image 或 `agents/<id>/Dockerfile` | internal only | 依 profile 加入 sidecar/process |
+| `orchestrator` | 1..N | `Dockerfile.orchestrator` | 對 Web/API 公開 | HTTP、SSE、WebSocket、Scheduler |
+| extension services | 0..N | upstream/custom image | 依需求 | media、database proxy、device gateway 等 |
 
-| 服務 | 本機開發 port | Docker host port | 容器內 port |
-|------|-------------|-----------------|------------|
-| web | `${WEB_PORT:-15174}`（Vite dev server）| `${WEB_PORT:-15174}:80`（nginx）| `80` |
-| api | `${API_PORT:-18000}` | `${API_PORT:-8000}` | 同左 |
-| orchestrator | `${PORT:-9000}` | `${PORT:-9000}` | `9999` |
-| agent-main | `agent.json → endpoint` | `10001` | `9999` |
-| agent-example-a | `agent.json → endpoint` | `10002` | `9999` |
-| agent-example-b | `agent.json → endpoint` | `10003` | `9999` |
-| agent-remote | `agent.json → endpoint` | 依遠端部署決定 | `9999` |
+實際 reference deployment 的 service IDs、ports 與 build paths 以 Compose 檔為準，可使用 `docker compose config --services` 取得；它們不是開源架構的固定清單。
 
-> **本機開發**：Orchestrator 讀取 `PORT` env，預設 `9000`。  
-> **Docker 部署**：orchestrator host port 由 `${PORT:-19000}` 決定，容器內固定 `9999`。  
-> **Agent endpoint**：從 `agents/<id>/agent.json` 的 `endpoint` 欄位讀取，本機開發可自訂，Docker 模式下自動改寫為 `http://agent-{id}:9999`。
+### 安全差異
 
----
+Reference Compose 目前會發布多個 Runner host ports，但 Runner 沒有 authentication middleware。Production 目標應改用 internal `expose` 或完全不宣告連接埠，只允許 Orchestrator 所在 Docker network 連入。詳見 [`pi-agent-design/16-remote.md`](pi-agent-design/16-remote.md)。
 
-## 呼叫模式與 Session 邊界
+## Build 階段
 
-系統支援三種呼叫模式：
+### Base image
 
-| 模式 | 入口 | Session / userId 控制 | 適用情境 |
-|------|------|----------------------|----------|
-| 前端受控呼叫 | `pi/web → Orchestrator /api/* → Agent Runner` | Orchestrator 驗證 JWT，使用 `SessionStore.userId` 控制 session、檔案與 workspace | 一般多使用者 UI |
-| 本機直接呼叫代理人 | `client → Agent Runner :10001~10008` | 呼叫方需自行帶入/管理 `sessionId` 與 `userId`；不經 Orchestrator 的會員 JWT 檢查 | 本機工具、維運腳本、開發測試 |
-| 代理人委派 / 跨主機 | `Agent Runner → Orchestrator /a2a/* → local/remote Agent` | 使用 `A2A_SHARED_SECRET` 識別節點，並透過 `X-Forwarded-User` 傳遞原始 userId | agent-to-agent delegation |
-| 子代理人（Subagent）| `Agent Runner 內部 → spawn child pi CLI`（同容器）| 子進程綁定父 session 的一次 tool call；父 session userId/workspace 隔離不受影響；子 session 不受 Orchestrator 管理 | 任務內角色分工（規劃師、偵察員）|
+`agent-base` 由 [`container/Dockerfile.base`](../container/Dockerfile.base) 建立，提供：
 
-「本機直接呼叫代理人」是刻意保留的便利設計，可以獨立使用 runner；但它和「Orchestrator 精準控管多使用者 session」是不同安全邊界。若 agent runner 的 host port 對外開放，外部呼叫可以繞過 Orchestrator 的 JWT、角色、session owner 檢查，直接建立或恢復 runner session。因此生產環境若需要開放 direct runner，應額外加上 runner 專用 secret、反向代理白名單、內網限制，或確保呼叫方本身就是可信任的內部服務。
+- Node runtime；
+- Runner dependencies/build output；
+- 通用 entrypoint；
+- pi SDK runtime。
 
-Orchestrator 管理的 session 仍以 `SessionStore` 為準；前端、檔案、workspace 下載/刪除與跨主機 proxy 都應先確認 request userId 與 session owner 相符。若 API 明確指定 `agentId`，建議找不到該 participant 時回傳 `404`，不要 fallback 到主 session，避免訊息送到錯誤代理人。
+它使用 Compose `build` profile，不是常駐服務：
 
----
-
-## 多使用者連線管理
-
-### Rate Limiting
-
-| 範疇 | 策略 | 上限 |
-|------|------|------|
-| `/api/*` 一般 API | **JWT user ID** 為 key（個人獨立配額，辦公室 NAT 不互干擾）| 1000 req / 15 min |
-| `/auth/token` | IP 為 key（防暴力破解 API Key）| 30 req / 15 min |
-| `/a2a/*` 代理人內部呼叫 | **完全豁免**（A2A 已由 `A2A_SHARED_SECRET` 保護） | — |
-| `/health` | **完全豁免** | — |
-
-### WebSocket 連線管理
-
-- 每個連線以 URL query `token` 解析出 JWT user ID 追蹤（fallback 到 IP）
-- 每位使用者最多 6 條 WS（多分頁合理使用）；無 token 時 IP fallback 上限 30
-- 頁面重整時超出限額 → 淘汰最舊連線（LIFO），防止殭屍連線累積
-- 使用 native WebSocket `ping` / `pong`（協定層），搭配 `isAlive` 旗標：
-  - 每 20 秒送出 native ping
-  - 若上次 ping 無 pong 回應 → `ws.terminate()` 主動切斷死連線
-  - 避免應用層 `ws.send({ type: 'ping' })` 在 Vite dev proxy 觸發 ECONNABORTED
-
-### SSE 串流穩定性
-
-- 所有 `res.write()` 統一透過 `safeSend()` 包裝（`writableEnded` 檢查 + try-catch）
-- `pipeSSE()` 同時監聽 `req.on('close')` 與 `res.socket?.on('error')`
-  - client 斷線立即 `nodeStream.destroy()` → 釋放上游 runner 的 SSE 連線
-- HTTP server 設定：`keepAliveTimeout = 65s`、`headersTimeout = 66s`（SSE 長連線過 nginx 反向代理不提前切斷）
-
-### A2A 委派超時階層
-
-```
-RUNNER_PROMPT_TIMEOUT_MS（Docker 預設 30 min，每次 prompt 總預算）
-  └─ DELEGATE_TIMEOUT_MS（Docker 預設 29 min，delegate tool 單次委派上限）
-       └─ A2A streamTimeoutMs（= req.timeoutMs，fallback 270s）
-            └─ individual fetch timeout（120s，每次 HTTP 呼叫）
+```powershell
+docker compose --profile build build agent-base
 ```
 
-**逾時後的資源清理**：
-1. `innerAbortCtrl.abort()` → nodeStream 銷毀 → Promise resolve
-2. catch 區塊：`POST /sessions/:id/abort` 到下游 runner（5s timeout）
-3. 下游 runner `promptProcessingLock.delete(sessionId)` → SESSION_BUSY 鎖釋放
-4. 後續委派/重試可正常進行（不再 409 卡住）
+### Agent images
 
----
+- 不需額外依賴的 Agent 可直接使用 base image。
+- 需要 adapter、sidecar 或額外 dependency 的 Agent 以自己的 Dockerfile 繼承／擴充 base image。
+- 各 Dockerfile 安裝的 Python/npm/system 依賴應鎖 exact version；目前仍有 `latest` 或未鎖定安裝，屬供應鏈缺口。
+- Agent source 在 runtime 由 bind mount 提供，不應將 secret bake 進 image。
 
-## 鑑權機制
+## Start 階段
 
-Orchestrator `/api/*` 依以下順序判斷（`src/middleware/auth.ts`）：
+建議操作順序：
 
-| 優先順序 | 方式 | Header | 備註 |
-|---------|------|--------|------|
-| 1 | A2A 服務呼叫 | `X-A2A-Secret: <A2A_SHARED_SECRET>` | 跨代理人/跨主機呼叫，可附帶 `X-Forwarded-User` 傳遞原始 userId |
-| 2 | API Key 直通 | `Authorization: Bearer <API_KEY>` | userId 固定為 `api-user`；`API_KEY` 為空時停用 |
-| 3 | Orchestrator JWT | `Authorization: Bearer <JWT>` | `POST /auth/token` 以 API Key 換取，HS256，30 天有效 |
-| 4 | Member JWT | `Authorization: Bearer <JWT>` | pi/api 簽發，以 `MEMBER_JWT_SECRET` 驗簽 |
+1. 建立／更新 `agent-base`。
+2. build 所有有專用 Dockerfile 的 Agent。
+3. 啟動 Agents。
+4. 等待必要 Agents healthcheck 為 healthy。
+5. 啟動 Orchestrator。
+6. 從 Orchestrator `/health` 及 Agent registry 驗證整體 readiness。
 
-JWT 使用 **Node.js 內建 `crypto` HMAC-SHA256** 實作（非 jsonwebtoken 套件）。
+目前 `docker compose up` 可以自動處理基本建立順序，但沒有完整健康依賴。正式環境應加：
 
-### A2A 信任模型
-
-A2A 目前是節點級信任：只要 `X-A2A-Secret` 正確，Orchestrator 會接受 `X-Forwarded-User` 作為原始 userId。這不會影響既有本機/跨主機委派流程，但生產環境應把 `A2A_SHARED_SECRET` 視為高權限密鑰，並只在可信 orchestrator/runner 之間使用。
-
-建議後續強化方向：
-
-- `A2A_SHARED_SECRET` 不使用預設值，且每個環境獨立。
-- A2A payload 加入 `fromAgentId`、`toAgentId`、`sessionId`、`userId`、`exp` 簽名，接收端驗證 session owner 或 participant。
-- 遠端節點只接受允許清單內的 orchestrator URL。
-- 不讓一般使用者直接指定任意 `X-Forwarded-User`。
-
----
-
-## 實作現況
-
-| 需求 | 後端 | 前端 | 備註 |
-|------|------|------|------|
-| 多使用者隔離 | ✅ | ✅ | JWT / API Key / Member JWT；userId 隔離 session 與工作目錄；Rate limit 以 JWT user ID 為 key（非 IP），每人 1000 req/15min，互不干擾；WS 連線以 JWT user ID 追蹤（每人最多 6 條），/a2a 路由豁免限制 |
-| 多代理人 | ✅ | ✅ | AgentRegistry 掃描 agents/；ChatPage 支援切換代理人 |
-| 跨主機代理人 | ✅ | ✅ | 統一 session id 設計；前端 AgentsPage 顯示遠端代理人 |
-| 代理人互相協作 | ✅ | ✅ | `delegate_agent` 自動帶入 `shareFileIds`；`/a2a/call` 與 `/a2a/call/stream` 共用附件解析；跨主機以經 A2A 驗證的 `X-Forwarded-User` 延續原始 userId；A2A 傳輸層以 `[委派附件]` 附加已驗證路徑，Runner 的 `appendAttachmentHint` 作為非委派入口 fallback；A2A timeout 三層階層（RUNNER_PROMPT > DELEGATE_TIMEOUT > A2A streamTimeout）|
-| 子代理人（Subagent）| ✅ | — | `pi-subagents` 套件透過 `additionalExtensionPaths` 載入；`PI_CODING_AGENT_DIR` 由 `AGENT_DIR` 派生；子代理人 `.md` 放於 `agents/<id>/agents/`；詳見 [SUBAGENT.md](./SUBAGENT.md) |
-| 會話管理 | ✅ | ✅ | 建立/刪除/列表；JSONL auto-restore；跨主機別除通知所有 participants |
-| 即時串流回應 | ✅ | ✅ | SSE pipe；TraceCard 顯示思考/工具/委派過程 |
-| 提示模板 | ✅ | ⏳ | Runner `/agent/prompts`；Orchestrator proxy；前端 `/` autocomplete 待實作 |
-| 壓縮 | ✅ | ✅ | **Context 保護**：Pi 內建工具使用 SDK 原生輸出限制／分頁；Runner 不通用截斷平台與專案自訂工具；對話歷史最後由 Pi library LLM 摘要壓縮。SSE 提供 `compaction_start/end`；壓縮設定與回應保留區依 `contextWindow` / `maxTokens` 縮放；詳見 [COMPACTION.md](./COMPACTION.md) |
-| 檔案上傳與下載 | ✅ | ✅ | session-bound 上傳（`/api/sessions/:id/files`）；跨主機先上傳遠端 FileService，再傳遠端有效 `/shared/...` 路徑；workspace 依 `?agentId=` 路由；`read_shared_file` 直接讀取訊息給定路徑；各 Agent 透過 `agent.json.tools` 明確選用 `write_workspace_file`／`link_workspace_file`，Runner 不強制綁定；圖片 file-card 預設載入預覽，前台不猜測或公開容器實體路徑 |
-
----
-
-## API 路由總覽
-
-### Orchestrator
-
-| 方法 | 路徑 | 鑑權 | 說明 |
-|------|------|------|------|
-| GET | `/health` | 無 | 健康檢查 |
-| POST | `/auth/token` | 無 | 以 API Key 換取 JWT（30 天）|
-| GET | `/api/agents` | JWT/ApiKey | 列出所有代理人 |
-| GET | `/api/agents/:id/prompts` | JWT/ApiKey | 取得代理人提示詞模板清單（proxy 到 Agent Runner）|
-| POST | `/api/sessions` | JWT/ApiKey | 建立 Session |
-| GET | `/api/sessions` | JWT/ApiKey | 列出使用者 Session |
-| GET | `/api/sessions/:id` | JWT/ApiKey | Session 詳細 |
-| DELETE | `/api/sessions/:id` | JWT/ApiKey | 封存 Session（同步通知所有 participants）|
-| POST | `/api/sessions/:id/files` | JWT/ApiKey | Session-bound 上傳（`?agentId=` 路由到正確主機）|
-| GET | `/api/sessions/:id/files` | JWT/ApiKey | Session-bound 檔案列表（`?agentId=`；跨主機 proxy）|
-| GET | `/api/sessions/:id/files/:fileId` | JWT/ApiKey | Session-bound 下載（`?agentId=`；跨主機 proxy）|
-| DELETE | `/api/sessions/:id/files/:fileId` | JWT/ApiKey | Session-bound 刪除（`?agentId=`；跨主機 proxy）|
-| GET | `/api/sessions/:id/workspace` | JWT/ApiKey | 工作區檔案列表（`?agentId=` 路由到正確 runner）|
-| GET | `/api/sessions/:id/workspace/*` | JWT/ApiKey | 工作區單一檔案下載（`?agentId=`）|
-| DELETE | `/api/sessions/:id/workspace/*` | JWT/ApiKey | 工作區單一檔案刪除（`?agentId=`）|
-| POST | `/api/messages/send` | JWT/ApiKey | 發送訊息（SSE 串流）|
-| POST | `/api/messages/abort` | JWT/ApiKey | 中止指定 session 目前正在執行的 prompt（proxy 到 runner 或遠端 orchestrator）|
-| POST | `/api/messages/steer` | JWT/ApiKey | Steering（同步）|
-| POST | `/api/messages/follow-up` | JWT/ApiKey | Follow-up |
-| GET | `/api/files` | JWT/ApiKey | 檔案列表 |
-| POST | `/api/files/upload` | JWT/ApiKey | 一般檔案上傳；可帶 `sessionId` 建立 session-bound 存取 |
-| GET/DELETE | `/api/files/:id` | JWT/ApiKey | 檔案下載/刪除 |
-| POST | `/a2a/call` | A2A Secret | 代理人互相委派 |
-
-### Agent Runner（`container/runner/src/index.ts`）
-
-| 方法 | 路徑 | 說明 |
-|------|------|------|
-| GET | `/health` | 健康檢查（agentId, sessions 數, uptime）|
-| POST | `/sessions` | 建立 Session |
-| GET | `/sessions/:id` | Session 狀態 |
-| DELETE | `/sessions/:id` | 關閉 Session |
-| GET | `/sessions/:id/messages` | 歷史訊息（JSONL 讀取）|
-| GET | `/agent/prompts` | 提示詞模板清單（掃描 AGENT_DIR/prompts/*.md）|
-| GET | `/sessions/:id/workspace` | 列出工作區檔案（不依賴 session 在記憶體）|
-| GET | `/sessions/:id/workspace/*` | 下載工作區單一檔案 |
-| DELETE | `/sessions/:id/workspace/*` | 刪除工作區單一檔案 |
-| POST | `/sessions/:id/prompt/stream` | 發送訊息（SSE 串流）|
-| POST | `/sessions/:id/prompt` | 同步呼叫（A2A 使用）|
-| POST | `/sessions/:id/compact/stream` | 手動壓縮對話（SSE 串流）|
-| GET | `/sessions/:id/stats` | 取得 context token／保留額度、active context 活動與最近 prompt 統計（供前台 reload 還原）|
-| POST | `/sessions/:id/abort` | 中止目前 prompt；會呼叫 pi AgentSession `abort()` |
-| POST | `/sessions/:id/steer` | Steering |
-| POST | `/sessions/:id/follow-up` | Follow-up |
-
-### Runner Agent Loop 執行政策
-
-Runner 透過 `container/runner/src/runtime-policy.ts` 與 `session-manager.ts` 集中控制每次 prompt 的 agent loop。政策屬於平台執行層，不寫入各代理人的 `AGENTS.md` 或 Skill。
-
-每次 prompt 都建立全新的 `PromptRunState`，不累計到後續對話：
-
-| 限制 | 預設值 | 行為 |
-|------|-------:|------|
-| Soft turn 提醒 | 80 | 以 `steer` 在下一個模型回合前要求停止擴張搜尋並以現有證據收斂 |
-| 最大模型 turn | 100 | 到達上限後中止本次 prompt；下一則使用者訊息建立新預算 |
-| 最大工具呼叫 | 140 | 最終安全硬上限；正常循環應先由模式偵測攔截 |
-| 連續相同工具與參數 | 3 次 | 阻擋當下重複呼叫，要求 Agent 反思並改用其他工具或參數；不立即停止 prompt |
-| 短工具循環 | 長度 2–4 的模式連續 3 次 | 阻擋觸發循環的當下呼叫，允許 Agent 換方式繼續 |
-| 相同連續錯誤 | 3 次 | 進入可恢復狀態；下一次需改用其他工具或實質不同參數 |
-| 忽略恢復指示 | 2 次 | 連續再送出被阻擋的相同呼叫才暫停本次 prompt |
-
-重複偵測先進入「可恢復介入」：只阻擋當下問題呼叫，Agent 改用其他工具或實質不同參數後立即解除，同一 prompt 繼續執行。Soft turn 提醒使用 `steer`，會在目前工具批次完成後、下一個模型呼叫前送達；不使用只能等待整個 agent run 結束的 `followUp`。只有忽略指示持續送出同一呼叫，或碰到 turn／tool 硬上限，才設定 `abortReason` 並暫停。Web UI 會提供「確認繼續」；下一則 prompt 建立全新狀態，不會永久鎖住 session。
-
-#### 工具輸出處理
-
-Pi 內建工具輸出由 SDK 原生工具層保護，避免單次讀檔或命令輸出填滿 context：
-
-| 層級 | `read` | `bash` | 行為 |
-|------|--------|--------|------|
-| Pi 內建工具 | 最多 2,000 行或 50KB，保留開頭 | 最多 2,000 行或 50KB，保留結尾；完整輸出另存暫存檔 | 回傳可接續資訊；`read` 可用 `offset` / `limit` 分頁 |
-
-Runner 不對 Pi 已處理的內建工具結果做第二次截斷。`read` 使用 `offset` / `limit` 接續；`bash` 可依結果中的完整輸出暫存路徑再讀取。
-
-Runner 也不再對平台工具（例如 `delegate_agent`、`read_shared_file`）或 `agents/<id>/tools/*` 載入的專案自訂工具施加通用截斷，也不另存。工具結果原樣交給 Pi；若未來實測需要限制，應依各工具的輸出型態分別設計。
-
-Context 壓縮門檻、回應保留區與 `keepRecentTokens` 會在 Session 建立時依模型 `contextWindow` / `maxTokens` 計算；之後不逐輪改寫。
-
-#### 專案查證補救
-
-`expectsProjectVerification()` 只辨識明確要求確認目前專案、設定、流程、程式碼或路徑的問題。若第一個 turn 完全沒有工具呼叫，Runner 只排入一次 follow-up 查證提醒。一般知識、寫作及不需要專案證據的問題不觸發；這不是全域 `tool_choice: required`。
-
-#### 公開進度與 Final Guard
-
-Agent Runner 透過兩個 session-scoped Pi ExtensionFactory 分開處理：
-
-- `makePublicProgressExtension()`：只在一般 `before_agent_start` 加入精簡、公開的 commentary guidance；短問答不強制固定進度階段。
-- `makeFinalResponseGuardExtension()`：在 `agent_end` 依事件順序檢查最後一次 toolCall／toolResult 之後是否有非空白 Assistant text；沒有時只排入一次隱藏 finalization，並在該補答回合的 `tool_call` 阻擋新工具。
-
-工具前的 Assistant text 是 commentary，不能單獨滿足 final。補答仍沒有可顯示文字時，Runner 回傳 `EMPTY_FINAL_RESPONSE`。兩個 extension 都不使用 `session_before_compact`、`session_compact`、`firstKeptEntryId` 或 compaction summary，詳見 [需求 00002 設計規格](./requirements/00002/DESIGN-SPEC.md#6-需求-3final-answer-保證)。
-
-#### 完整執行紀錄與重播
-
-每個 Agent 的 Pi session JSONL 是唯一紀錄來源。`GET /sessions/:id/messages` 保留 Assistant `thinking`、`text`、`toolCall` 與 `toolResult`，並回傳 entry ID、`entryId:contentIndex` block ID、sequence 與 `toolCallId`。Web 的即時 SSE 與歷史資料都交給 `AgentExecutionBlocks`，依 block 原順序呈現；thinking 與大型工具結果可收合，但內容不會從 History API 移除。Main 只保留既有精簡委派進度，Target Agent 的完整紀錄仍位於自己的 `sessionId + agentId`。
-
-#### Sampling
-
-Runner 在 Pi SDK 的 `before_provider_request` hook 顯式加入 sampling：execution 使用 temperature `0.1`、analysis 使用 `0.2`、design 使用 `0.3`，`top_p` 均為 `1`。單次輸出上限為 execution/design `12288`、analysis `8192` tokens，且不會高於 `agent.json.maxTokens` 或 provider payload 原值。`agent.json` 的 `temperature`、`topP` 可覆寫 sampling，但不改變 Skill 或代理人職責。
-
-Provider hook 只改寫 adapter 原本已產生的欄位：輸出上限支援 `max_tokens`、`max_completion_tokens`、`max_output_tokens`；sampling 只在 payload 已有 `temperature`、`top_p` 或 `topP` 時調整。Runner 不把 OpenAI 欄位硬塞進 Anthropic、Google、Responses 或 Copilot payload；未出現的欄位交由 Pi provider adapter 管理。
-
-單次輸出限制只約束一個 provider request，不代表整個任務只能輸出 4K／8K。工具型任務可跨多個 turn 繼續；平台不另設任務累積 GEN TOKENS 硬上限。Design 使用 8K，避免完整架構／規格在單次最終回覆中過早截斷。
-
-#### 暫停與接續契約
-
-若重複循環／錯誤在可恢復介入後仍連續忽略指示，或達最大 turn／工具硬上限，Runner 才將本次 prompt 標記為 `paused`，在 `done` 事件回傳 `continuation.canContinue=true`、停止原因與接續指示。Session 訊息、工具結果及工作區變更都保留；使用者確認後以同一 session 開始下一個 prompt，取得新的回合／工具安全額度。
-
-委派沿用主 session ID。委派結束以 `delegate_status` 的 `success`／`needs_confirmation` 兩種狀態交接；有效狀態工具結果帶有 `terminate: true`，Pi SDK 會立即結束該次委派，避免模型在下一回合重複回報。若被委派 Agent 因執行政策暫停且來不及提交狀態，`delegate_agent` 會合成 `needs_confirmation`，記錄停止原因及剩餘工作，禁止主 Agent 在同一回合跳到下一位代理人；下一則使用者確認後可再次委派同一 Agent，從其既有 session 歷史接續。
-
-#### Context 使用量
-
-Runner 的 `done` 事件分開回傳 `contextBudget` 與 `taskBudget`。`contextBudget.usedTokens` 是最後一次模型請求的實際 context fill，不是歷史 input token 累計；`reservedTokens` 與壓縮策略使用同一公式。
-
-`GET /sessions/:id/stats` 供頁面 reload／Session 或 Agent 切換時還原：
-
-- `contextUsage`：目前 token fill。
-- `contextBudget`：`reservedTokens` 與 `usableTokens`。
-- `activeContextActivity`：`session.messages` 中的訊息、Assistant、toolCall、toolResult 與工具錯誤數。
-- `lastPromptActivity`：JSONL active branch 最後一筆 user message 之後的回合、工具、結果與錯誤數；沒有 user prompt 時為 `null`。
-
-Web 不需送新提示詞即可還原上述資訊。進度條以完整 context window 為分母，斜線區域表示預留回應空間；「目前上下文」與「上一輪」分開顯示，避免把 active context 累計與單輪 runtime budget 混為一談。
-
-#### 結構化觀測事件
-
-Runner agent log 額外輸出單行 JSON：`prompt_start`、`provider_request`、`tool_call`、`turn_end`、`verification_retry`、`agent_end`。事件用於分析證據取得與工具迴圈；不得記錄 API key 或完整 system prompt。
-
-#### 完整 Provider Request 除錯日誌
-
-需要確認 Pi SDK 實際送出的 system prompt、歷史訊息、工具 Schema 與 sampling 時，可暫時設定：
-
-```env
-RUNNER_LOG_FULL_PROVIDER_REQUESTS=true
+```yaml
+depends_on:
+  <required-agent-service>:
+    condition: service_healthy
 ```
 
-Runner 會在 `before_provider_request` hook 完成 sampling 注入後，將最終 payload 寫入獨立的每日 JSONL：
+若所有領域 Agent 都是啟動必要條件，逐一加入；若允許 degraded startup，Orchestrator readiness 應回報哪些 Agent unavailable。
 
-```text
-RUNNER_LOGS_DIR/<agentId>-provider-requests-YYYY-MM-DD.jsonl
-```
+## Runtime 網路
 
-每筆紀錄包含 `timestamp`、`agentId`、`sessionId`、`turn` 與完整 `payload`。此檔案不使用 LM Studio 的顯示截斷，因此可直接搜尋 `PLATFORM_RESPONSIBILITY_HINT`、`SKILL_ACTIVATION_HINT`、`SECURITY_BOUNDARY` 或實際 workspace 路徑。
+- 主 Compose 未自訂 network，使用專案 default bridge network。
+- 一般 Agent 的 `ORCHESTRATOR_URL` 預設為 `http://orchestrator:9999`。
+- Remote integration profile 可指向另一個 Orchestrator 或 host gateway，但必須明確配置 trust 與 egress policy。
+- Client 應只連 Orchestrator host port。
+- Runner 之間的 A2A 由 Orchestrator 路由，不應讓 Client 直接呼叫 Runner。
 
-常見 Authorization、API key、token、password、secret 與 cookie 欄位會遞迴替換為 `[REDACTED]`。除遮蔽敏感欄位外，payload 文字不截斷；寫檔失敗只記錄 `provider_request_log:failed`，不阻擋模型請求。
+建議拆成：
 
-開關接受 `1/true/yes/on` 與 `0/false/no/off`（不分大小寫）。無效值會在 Runner 啟動時寫入明確警告並採用 `false`；啟動訊息也會顯示功能是 `enabled` 或 `disabled` 及實際目錄。修改 Compose `.env` 後必須重新建立 Runner container 才會套用。
+- `edge` network：只包含 reverse proxy／Orchestrator；
+- `agent-internal` network：Orchestrator 與 Runners；
+- 依領域配置 egress allowlist；
+- DB/MQ/設備 network 只連需要的 Agent。
 
-這是高資料量除錯功能，預設及生產環境必須保持 `false`。完成觀察後應關閉開關並重新建立 Runner container。
+## Volume 階段
 
----
+各 Runner 的共同掛載概念：
 
-## Docker Compose 服務
+| Mount | 用途 | 目標權限 |
+|---|---|---|
+| `agents/<id>` → agent config/source | AGENTS、Skills、Tools、manifest | read-only |
+| `data/workspace/agents/<id>` → `/workspace` | 使用者工作目錄 | read-write |
+| `data/workspace/uploads` → `/shared` | 上傳附件 | read-only |
+| `data/sessions/agents/<id>` → `/sessions` | JSONL、meta、artifacts、logs | read-write |
+| `${USERPROFILE}/.pi/agent` → `/home/node/.pi/agent` | pi auth/model 設定 | 目前 read-write |
 
-| 服務 | 容器名稱 | Host Port | 容器 Port | 薄註 |
-|------|---------|-----------|---------|------|
-| `agent-base` | —（build only）| — | — | |
-| `agent-main` | `agent-main` | `10001` | `9999` | |
-| `agent-example-a` | `agent-example-a` | `10002` | `9999` | 範例專業代理人 |
-| `agent-example-b` | `agent-example-b` | `10003` | `9999` | 範例專業代理人 |
-| `agent-remote` | 依遠端部署命名 | 依環境決定 | `9999` | 跨主機選用 |
-| `orchestrator` | `orchestrator` | `${PORT:-9000}` | `9999` | |
-| `api` | `api` | `${API_PORT:-8000}` | `${API_PORT:-8000}` | 独立 compose |
-| `web` | `web` | `${WEB_PORT:-15174}` | `80` | 独立 compose |
+Orchestrator 主要掛載：
 
-### Volume Bind-Mount
+| Mount | 用途 |
+|---|---|
+| `/var/run/docker.sock` | Compose 管理 |
+| project host dir | Compose/Agent 設定讀取 |
+| `data/sessions` | Session metadata |
+| `data/workspace` | workspace/uploads |
+| `agents` | Agent registry |
 
-每個 agent 容器（以 `main` 為例）：
+### Volume 缺陷
 
-| 容器路徑 | Host 路徑 | 權限 |
-|---------|---------|------|
-| `/agent-config` | `./agents/main` | `:ro` |
-| `/workspace` | `./data/workspace/agents/main` | 讀寫 |
-| `/sessions` | `./data/sessions/agents/main` | 讀寫 |
-| `/shared` | `./data/workspace/uploads` | `:ro` |
-| `/home/node/.pi/agent` | `${USERPROFILE}/.pi/agent` | 讀寫（GitHub Copilot OAuth）|
+- 同一 Agent Runner 可看到該 Agent 的全部使用者 workspace/session；built-in bash 會繞過 user path helper。
+- pi auth directory 對 Agent shell 可讀，且目前不是唯讀。
+- Docker socket 讓 Orchestrator 具主機級管理能力；必須只限 admin API，最好改用受限 socket proxy。
+- 任何 remote integration 或外部 host mount 都需要獨立 allowlist、read-only 預設及 approval。
 
-每個 Runner 容器只承載一個 Agent。建立 Session 時，Runner 會建立：
+## Health 與 Restart 階段
 
-```text
-/workspace/<userId>/agent-config/   # 真正可寫的使用者 Agent 根
-├─ AGENTS.md -> /agent-config/AGENTS.md
-├─ skills    -> /agent-config/skills
-├─ app/src   -> /agent-config/app|src
-├─ output/                              # 使用者實體目錄
-├─ files/                               # 使用者實體目錄
-└─ temp/                                # 使用者實體目錄
-```
+- 所有長駐服務使用 `restart: unless-stopped`。
+- Runner healthcheck 呼叫容器內 `:9999/health`。
+- Orchestrator healthcheck 呼叫 `http://localhost:9999/health`。
+- Healthcheck 應區分：
+  - liveness：process/event loop 尚存活；
+  - readiness：config/schema/model/required service 已可用；
+  - degraded：非必要 Agent 或外部 dependency 不可用。
 
-`/agent-config` 的 bind mount 維持 `:ro`，不再以巢狀 mount 將 `app/src` 改為
-可寫。Pi SDK 的 `cwd` 與 `agentDir` 都設定為使用者的 `agent-config`，因此能
-在同一層看到完整 Agent 設定與專案；一般產出及意外建立的根目錄檔案則只存在
-使用者 workspace，不會同步回 `agents/<id>`。Agent 來源目錄保留 `app`、
-`src` 等原始名稱直接呈現，不另外建立 `project` alias。
+目前 health 主要檢查 HTTP 存活，未完整涵蓋 model、DB/MQ、A2A auth 與專業背景程序。
 
-Orchestrator：
+## Stop 與清理階段
 
-| 容器路徑 | Host 路徑 | 權限 |
-|---------|---------|------|
-| `/app/data/sessions` | `./data/sessions` | 讀寫 |
-| `/app/data/uploads` | `./data/workspace/uploads` | 讀寫 |
-| `/app/agents` | `./agents` | `:ro` |
+停止時應按下列順序：
 
----
+1. Orchestrator readiness 轉 false，不再接受新 Prompt/Task。
+2. 停止 Scheduler 建立新 run。
+3. 等待或取消進行中的 Prompt/A2A/background subagent。
+4. flush Session metadata、Insight 與 Task 狀態。
+5. 關閉 WebSocket/SSE。
+6. dispose Runner AgentSession、child process、timer。
+7. 停止專業背景服務及容器。
 
-## 代理人設計與配置
+目前尚未形成統一 graceful shutdown/drain contract；`restart: unless-stopped` 只能重啟 process，不能保證工作狀態一致。
 
-> 詳細說明請參閱 [AGENT.md](./AGENT.md)，涵蓋：
-> - 新增代理人快速流程
-> - `agent.json` 完整欄位參考
-> - 模型配置（雲端 / 地端、Provider 一覽、apiKey 寫法）
-> - `AGENTS.md` 系統提示機制
-> - 技能（Skills）正確格式與新增方式
-> - 自訂工具（Custom Tools）開發
-> - Dockerfile 容器擴充
-> - Thinking / Reasoning 思考模式
-> - 本機代理人 docker-compose 範例
-> - 跨主機代理人 `remoteOrchestrator` + `isSelf` 判斷邏輯
+## 環境必要條件
 
-## 壓縮策略
+Production Compose 強制：
 
-自動 / 手動壓縮、模型適配、截斷偵，請參閱 [COMPACTION.md](./COMPACTION.md)。
+- `JWT_SECRET`
+- `A2A_SHARED_SECRET`
 
----
+可選／依部署：
 
-## 子代理人
+- `MEMBER_JWT_SECRET`
+- `API_KEY`
+- `ORCHESTRATOR_BASE_URL`
+- `ORCHESTRATION_HOST_DIR`
+- `<PROFILE>_ORCHESTRATOR_URL`（選用 remote integration）
+- Agent 的 model/provider 設定由各 `agent.json` 提供。
 
-子代理人是在**同一容器內**以子進程方式執行的角色代理人，與跨容器的 `delegate_agent` 互補：
+Secret 不應提交在 Agent `.env`、Compose 明文或長效共享掛載；應改為 Docker secrets 或短效 credential broker。
 
-| 維度 | `delegate_agent` | `subagent` |
-|------|-----------------|------|
-| 通訊方式 | HTTP RPC（A2A）| 容器內 spawn 子 `pi` 進程 |
-| 通訊對象 | 其他容器 | 同容器定義的角色（規劃師、偵察員…）|
-| Orchestrator 可見 | ✅ | ❌（子 session 對前台透明）|
-| userId 隔離 | ✅（A2A 傳遞 X-Forwarded-User）| ⚠️ 父 session workspace 繼承，但子 session 存放路徑不分 userId |
+## Compose 驗收清單
 
----
-
-## 會話洞察與排行榜
-
-功能讓使用者在完成一段 AI 對話後，觸發 AI 對整段對話（包含所有參與的多代理人）進行分析，產生結構化洞察，請參閱 [LEADERBOARD.md](./LEADERBOARD.md)。
-
----
-
-## 資訊安全政策
-
-資安防禦架構，涵蓋 Prompt Injection 防禦、鑑權機制、速率限制及生產部署安全要求，請參閱 [SECURITY.md](./SECURITY.md)。
-
----
-
-### 多使用者兼容性摘要
-
-- **父 session 層級完全隔離**：runner `sessions` Map 以 `sessionId` 為鍵，每個 `SessionEntry` 綁定 `userId`，不受子代理人影響
-- **子進程功能隔離**：並發呼叫各有唯一 sessionId，不互相干擾執行結果
-- **子 session 資料路徑共享**：子進程 JSONL 存於 `/home/node/.pi/agent/sessions/`（host bind-mount），不依 userId 分組
-- **workspace 繼承**：`defaultContext: fork` 時子代理人繼承父 session 的 `cwd`（已含 userId 分隔）
-
-### 壓縮機制
-
-子代理人進程有獨立 context window，與父 session 完全解耦：
-- 父 session 只收到子代理人的**純文字工具結果**，不膨脹父 session context
-- 子代理人壓縮設定由其 `.md` frontmatter 的 `model:` 欄位或 host `~/.pi/agent/settings.json` 決定
-- **不繼承**父代理人 `agent.json` 的 `contextWindow` / `maxTokens`
-
-> 詳細說明、完整 `.md` 格式與範例，請參閱 [SUBAGENT.md](./SUBAGENT.md)。
-
----
-
-## 環境變數參考
-
-### Orchestrator（`src/config.ts`）
-
-| 變數 | 預設值 | 說明 |
-|------|--------|------|
-| `PORT` | `9000` | 本機 HTTP 監聽 port |
-| `HOST` | `0.0.0.0` | 監聽位址 |
-| `JWT_SECRET` | `dev-secret-change-me` | Orchestrator JWT 簽名密鑰（**生產必填**）|
-| `MEMBER_JWT_SECRET` | 同 `JWT_SECRET` | 驗證 pi/api 會員 JWT 用（secret 不同時另設）|
-| `API_KEY` | —（空字串）| API Key 直通鑑權（空字串=停用）|
-| `A2A_SHARED_SECRET` | `dev-a2a-secret` | A2A 呼叫共享密鑰（**生產必填**）|
-| `UPLOAD_ROOT` | `data/workspace/uploads` | 檔案上傳根目錄（相對於專案根）|
-| `MAX_FILE_SIZE_MB` | `10` | 單檔上傳大小限制（MB）|
-| `SESSION_ROOT` | `data/sessions` | Session metadata 目錄 |
-| `SESSION_MAX_AGE_DAYS` | `30` | Session 自動清除天數 |
-| `ORCHESTRATOR_BASE_URL` | `http://localhost:${PORT}` | 對外 URL（A2A 回呼用）|
-| `REMOTE_ORCHESTRATORS` | —（空字串）| 遠端節點 URL，逗號分隔 |
-
-### Agent Runner（`container/runner/src/index.ts`）
-
-| 變數 | 預設值 | 說明 |
-|------|--------|------|
-| `PORT` | `3000`（runner 預設）/ `9999`（Docker Compose 指定） | HTTP 監聽 port |
-| `AGENT_ID` | `default` | 代理人 ID（需與 `agents/` 目錄名稱一致）|
-| `AGENT_DIR` | `./agent-config` | 唯讀 Agent 正式來源；Runner 由此建立每位使用者的 Agent view |
-| `SESSIONS_DIR` | `./sessions` | JSONL 對話檔目錄 |
-| `WORKSPACE_DIR` | `./workspace` | 使用者工作區基底；SDK 實際使用 `<userId>/agent-config` |
-| `ORCHESTRATOR_URL` | `http://orchestrator:9000`（Docker）/ `http://localhost:9000`（本機）| A2A 回呼 Orchestrator URL；容器內偵測到 `localhost` 且在 Docker 中時自動改寫為 `host.docker.internal` |
-| `A2A_SHARED_SECRET` | `dev-a2a-secret` | A2A 鑑權密鑰（需與 Orchestrator 一致）|
-| `RUNNER_LOGS_DIR` | `/logs/agents/<agentId>` | Agent 事件日誌目錄；Docker Compose 會為每個 agent 指定獨立子資料夾 |
-| `RUNNER_LOG_FULL_PROVIDER_REQUESTS` | `false` | 除錯開關；開啟後將送往模型前的完整 payload 寫入獨立 JSONL。包含完整 system prompt、messages、tools 與 sampling；常見密鑰欄位會遮蔽。生產環境應保持關閉 |
-| `RUNNER_PROMPT_TIMEOUT_MS` | 程式 `300000`；Docker `1800000` | 單次 prompt 最長執行時間（5／30 分鐘）；逾時會取消 compaction 並呼叫 AgentSession `abort()`，設為 `0` 可停用 |
-| `RUNNER_COMPACTION_TIMEOUT_MS` | `300000` | 自動／手動壓縮獨立 watchdog（5 分鐘）；只在 `compaction_start` 後計時，設為 `0` 可停用 |
-| `DELEGATE_TIMEOUT_MS` | 程式 `270000`；Docker `1740000` | `delegate_agent` HTTP timeout（4.5／29 分鐘）；略小於 Runner prompt timeout，避免委派層長時間占住上游 |
-
-> **模型 / Provider 設定**：所有模型相關設定（provider, model, apiKey, baseUrl, compat...)全部放入 `agents/<id>/agent.json`，Runner **不讀取任何模型 env**。  
-> API Key 若要從 env 引用，在 `agent.json` 使用 `"apiKey": "env:VAR_NAME"` 語法。
-> Sampling 可選填 `temperature` 與 `topP`；省略時由 Runner 依 execution / analysis / design 任務分類套用平台預設值。
-
-> **Runner 建置說明**：`container/runner` 的依賴與型別以容器建置流程為準；本機若未在 runner 目錄獨立 `npm install`，直接執行 runner build 可能會因 package declaration 不完整而失敗。Orchestrator 的本機 typecheck 仍以專案根目錄 `npm run typecheck` 為準。
+- [ ] dev/qas/prod 結構由共同 base/override 管理或 CI diff 驗證。
+- [ ] Runner 不發布 host ports。
+- [ ] Orchestrator 等待必要 Agent healthy，或明確進入 degraded mode。
+- [ ] Runner、專業背景程序全部使用非 root UID 與 restrictive umask。
+- [ ] Agent source read-only，auth/secrets 不對 shell 暴露。
+- [ ] 每個 mount 有 owner、read/write 理由與備份／清除政策。
+- [ ] Docker socket 經受限 proxy 或移除。
+- [ ] liveness/readiness/degraded 狀態可區分。
+- [ ] graceful drain、cancel、dispose 已測試。
+- [ ] images 與 dependencies 使用 exact version/digest。
