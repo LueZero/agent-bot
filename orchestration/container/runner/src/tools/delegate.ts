@@ -2,8 +2,6 @@
  * 自訂工具：delegate_agent
  *
  * 將任務委派給其他代理人（A2A）。
- * 透過 setAvailableAgents() 在啟動時注入可委派列表，
- * makeDelegateAgentTool(fromSessionId) 為每個 session 建立帶 closure 的工具實例。
  */
 import { nanoid } from 'nanoid';
 import { Type } from '@earendil-works/pi-ai';
@@ -20,33 +18,6 @@ export function beginDelegationTurn(sessionId: string): void {
   _delegationTurnGates.delete(sessionId);
 }
 
-// ── 可委派代理人清單快取（避免每次 delegate 前都呼叫 /a2a/agents）─────────────
-let _agentListCache: Array<{ id: string }> = [];
-let _agentListCachedAt = 0;
-const AGENT_CACHE_TTL_MS = 60_000;
-
-async function _fetchKnownAgents(): Promise<Array<{ id: string }>> {
-  const now = Date.now();
-  if (now - _agentListCachedAt < AGENT_CACHE_TTL_MS) return _agentListCache;
-  try {
-    const resp = await fetch(`${ORCHESTRATOR_URL}/a2a/agents`, {
-      headers: A2A_SHARED_SECRET ? { 'X-A2A-Secret': A2A_SHARED_SECRET } : {},
-      signal: AbortSignal.timeout(5000),
-    });
-    if (resp.ok) {
-      _agentListCache = (await resp.json()) as Array<{ id: string }>;
-      _agentListCachedAt = now;
-    }
-  } catch { /* network blip — keep stale cache */ }
-  return _agentListCache;
-}
-
-export interface DelegateAgentInfo {
-  id: string;
-  name: string;
-  description?: string;
-}
-
 function buildDelegationPrompt(toAgentId: string, taskPrompt: string): string {
   return `${taskPrompt}\n\n` +
     `[Delegation handoff protocol]\n` +
@@ -56,27 +27,14 @@ function buildDelegationPrompt(toAgentId: string, taskPrompt: string): string {
     `Do not report status only in ordinary response text, and do not emit more output or call another tool after delegate_status.`;
 }
 
-let _agents: DelegateAgentInfo[] = [];
-
-/** 啟動時由 index.ts 呼叫，注入可委派代理人列表 */
-export function setAvailableAgents(agents: DelegateAgentInfo[]): void {
-  _agents = agents;
-}
-
 export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
-  const listDesc = _agents.length > 0
-    ? `\n\nAvailable agents:\n${_agents.map(a =>
-        `  - ${a.id}${a.name !== a.id ? ` (${a.name})` : ''}${a.description ? `: ${a.description}` : ''}`
-      ).join('\n')}`
-    : '\n\nNo agents are currently available for delegation.';
-
   return {
     name: 'delegate_agent',
     label: 'Delegate to agent',
-    description: `Delegates a task to a selected specialist agent and waits for its result.${listDesc}`,
+    description: 'Delegate a task to a selected specialist and wait for its result. Use list_agents to discover current targets when available.',
     parameters: Type.Object({
       toAgentId: Type.String({
-        description: `Target agent ID${_agents.length > 0 ? ` (${_agents.map(a => a.id).join('/')})` : ''}.`,
+        description: 'Exact target agent ID, including any project prefix returned by list_agents.',
       }),
       prompt: Type.String({ description: 'Self-contained task instructions for the target agent.' }),
       shareFileIds: Type.Optional(Type.Array(Type.String(), {
@@ -105,11 +63,8 @@ export function makeDelegateAgentTool(fromSessionId: string): ToolDefinition {
         };
       }
 
-      // ── Health pre-check：確認 Orchestrator 可達且目標代理人已註冊 ──────────
-      const knownAgents = await _fetchKnownAgents();
-      if (knownAgents.length > 0 && !knownAgents.some(a => a.id === p.toAgentId)) {
-        agentLog('WARN', fromSessionId, `delegate:agent_not_found id=${p.toAgentId} known=[${knownAgents.map(a => a.id).join(',')}]`);
-        return { content: text(`Delegation failed: agent "${p.toAgentId}" is unavailable or not registered.`), details: { isError: true } };
+      if (p.toAgentId.toLowerCase() === AGENT_ID.toLowerCase()) {
+        return { content: text('Delegation failed: cannot delegate to yourself.'), details: { isError: true } };
       }
 
       // 每次委派生成唯一 traceId，串接 orchestrator 全鏈 log

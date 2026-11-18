@@ -12,7 +12,7 @@ import { z } from 'zod';
 import multer from 'multer';
 import fetch from 'node-fetch';
 import { getUserId } from '../middleware/auth.js';
-import { A2A_SHARED_SECRET, PORT, ORCHESTRATOR_BASE_URL, MAX_FILE_SIZE_BYTES } from '../config.js';
+import { A2A_SHARED_SECRET, MAX_FILE_SIZE_BYTES } from '../config.js';
 import { eventLog } from '../logger.js';
 import type { SessionStore } from '../session/session-store.js';
 import type { FileService } from '../files/file-service.js';
@@ -59,15 +59,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
       return res.status(404).json({ error: `Agent "${agentId}" not found` });
     }
 
-    // 若有遠端 Orchestrator（且不是指向自己，避免迴圈）
-    const isSelf = (url: string) => {
-      try {
-        const u = new URL(url);
-        const selfPort = new URL(ORCHESTRATOR_BASE_URL).port || String(PORT);
-        return (u.hostname === 'localhost' || u.hostname === '127.0.0.1') && u.port === selfPort;
-      } catch { return false; }
-    };
-    if (agentDef.remoteOrchestrator && !isSelf(agentDef.remoteOrchestrator)) {
+    if (agentDef.remoteOrchestrator) {
       try {
         const remoteAgentId = agentDef.remoteAgentId ?? agentId;
         // Pi 先建立 session（取得 sessionId），再帶給 ODT 使用（統一 ID）

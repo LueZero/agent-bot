@@ -160,7 +160,7 @@ async function bootstrap() {
   app.use('/api/messages', authMiddleware, buildMessagesRouter(sessionStore, fileService));
   app.use('/api/files', authMiddleware, buildFilesRouter(fileService));
   // A2A 路由（不使用 JWT，使用 X-A2A-Secret）
-  app.use('/a2a', buildA2ARouter(a2aRouter, sessionStore, fileService));
+  app.use('/a2a', buildA2ARouter(a2aRouter, agentRegistry, sessionStore, fileService));
   (app as any)._a2aRouter = a2aRouter;
   // Compose 控制 API（管理員限定）
   app.use('/api/compose', authMiddleware, adminOnlyMiddleware, buildComposeRouter());
@@ -316,6 +316,7 @@ async function bootstrap() {
   const shutdown = () => {
     console.log('[ORCHESTRATION] Shutting down...');
     taskScheduler?.stop();
+    agentRegistry.stopWatch();
     taskStore?.close().catch(() => {});
     httpServer.close();
     process.exit(0);

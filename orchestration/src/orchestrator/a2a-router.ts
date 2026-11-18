@@ -47,20 +47,6 @@ export class A2ARouter {
   }
 
   /**
-   * 判斷 URL 是否指向本機 Orchestrator，防止委派迴圈。
-   * 與 sessions.ts 的 isSelf() 邏輯保持一致。
-   */
-  private _isSelf(url: string): boolean {
-    try {
-      const u = new URL(url);
-      const self = new URL(ORCHESTRATOR_BASE_URL);
-      const selfPort = self.port || (self.protocol === 'https:' ? '443' : '80');
-      const targetPort = u.port || (u.protocol === 'https:' ? '443' : '80');
-      return u.hostname === self.hostname && targetPort === selfPort;
-    } catch { return false; }
-  }
-
-  /**
    * 發起 A2A 呼叫（同步等待結果）
    *
    * 1. 先查本機是否有該 agentId（且有 HTTP endpoint）
@@ -79,12 +65,12 @@ export class A2ARouter {
     };
     this._setResult(callId, result);
 
-    const localAgent = this.agentRegistry.get(req.toAgentId);
+    const localAgent = this.agentRegistry.getA2A(req.toAgentId);
     console.log(`[A2ARouter:call] to=${req.toAgentId} found=${!!localAgent} remoteOrchestrator=${localAgent?.remoteOrchestrator ?? 'none'} endpoint=${localAgent?.endpoint ?? 'none'}`);
 
     // 若代理人設有 remoteOrchestrator（且非自身），跳過直連 runner，透過遠端 orchestrator 呼叫。
     // 修正：endpoint（localhost）在跨主機環境中指向遠端機器，主機無法解析 → fetch failed。
-    if (localAgent?.remoteOrchestrator && !this._isSelf(localAgent.remoteOrchestrator)) {
+    if (localAgent?.remoteOrchestrator) {
       const effectiveAgentId = localAgent.remoteAgentId ?? req.toAgentId;
       const effectiveReq = effectiveAgentId !== req.toAgentId ? { ...req, toAgentId: effectiveAgentId } : req;
       console.log(`[A2ARouter:call] → remoteOrchestrator path: ${localAgent.remoteOrchestrator} effectiveAgentId=${effectiveAgentId}`);
@@ -136,39 +122,12 @@ export class A2ARouter {
 
       // 為委派代理人建立獨立 SessionRecord（若已存在則跳過，確保冪等）
       if (this.sessionStore && !this.sessionStore.getByAgent(sessionId, req.toAgentId)) {
-        const agentDef = this.agentRegistry.get(req.toAgentId);
         this.sessionStore.create({
           sessionId,
           userId: realUserId,
           agentId: req.toAgentId,
           agentEndpoint,
-          // 若目標代理人同時有 remoteOrchestrator（如 odt），也一併記錄
-          // 讓前台 ?agentId=xxx 可路由訊息，刪除時也能通知遠端清理
-          ...(agentDef?.remoteOrchestrator ? { remoteOrchestrator: agentDef.remoteOrchestrator } : {}),
         }).catch(() => {});
-      }
-
-      // 若目標代理人有 remoteOrchestrator（跨主機代理人，但走直連 runner）
-      // 需額外在遠端 Orchestrator 建立 session，讓遠端有路由記錄
-      {
-        const agentDef = this.agentRegistry.get(req.toAgentId);
-        if (agentDef?.remoteOrchestrator) {
-          fetch(`${agentDef.remoteOrchestrator}/api/sessions`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-A2A-Secret': A2A_SHARED_SECRET,
-              'X-Forwarded-User': realUserId,
-            },
-            body: JSON.stringify({
-              agentId: agentDef.remoteAgentId ?? req.toAgentId,
-              sessionId,
-            }),
-            signal: AbortSignal.timeout(10000),
-          }).catch((err) => {
-            console.warn(`[A2ARouter] Remote session create failed (${agentDef.remoteOrchestrator}): ${err.message}`);
-          });
-        }
       }
 
       // 2. 發送 prompt（同步模式，等待完整結果）
@@ -260,13 +219,13 @@ export class A2ARouter {
 
     if (!req.traceId) req.traceId = nanoid(8);
 
-    const localAgent = this.agentRegistry.get(req.toAgentId);
-    console.log(`[A2ARouter:callStream] to=${req.toAgentId} found=${!!localAgent} remoteOrchestrator=${localAgent?.remoteOrchestrator ?? 'none'} endpoint=${localAgent?.endpoint ?? 'none'} isSelf=${localAgent?.remoteOrchestrator ? this._isSelf(localAgent.remoteOrchestrator) : 'n/a'}`);
+    const localAgent = this.agentRegistry.getA2A(req.toAgentId);
+    console.log(`[A2ARouter:callStream] to=${req.toAgentId} found=${!!localAgent} remoteOrchestrator=${localAgent?.remoteOrchestrator ?? 'none'} endpoint=${localAgent?.endpoint ?? 'none'}`);
 
     // 若代理人設有 remoteOrchestrator（且非自身），透過遠端 orchestrator 代理 SSE 串流。
     // 修正：endpoint（localhost）在跨主機環境中指向遠端機器，主機無法解析 → fetch failed。
     // 與 call() 和 sessions.ts 保持一致的路由邏輯。
-    if (localAgent?.remoteOrchestrator && !this._isSelf(localAgent.remoteOrchestrator)) {
+    if (localAgent?.remoteOrchestrator) {
       if (signal?.aborted) {
         result.status = 'error';
         result.errorMessage = 'Cancelled before start';
@@ -385,6 +344,7 @@ export class A2ARouter {
         });
       }
 
+      if (innerAbortCtrl.signal.aborted) throw innerAbortCtrl.signal.reason;
       if (!sseResp.ok || !sseResp.body) {
         throw new Error(`SSE request failed: HTTP ${sseResp.status}`);
       }

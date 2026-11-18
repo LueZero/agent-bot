@@ -13,6 +13,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { A2A_SHARED_SECRET } from '../config.js';
 import type { A2ARouter } from '../orchestrator/a2a-router.js';
+import type { AgentRegistry } from '../orchestrator/agent-registry.js';
 import type { SessionStore } from '../session/session-store.js';
 import type { FileService } from '../files/file-service.js';
 
@@ -43,8 +44,17 @@ function verifyA2ASecret(req: import('express').Request): boolean {
   return secret === A2A_SHARED_SECRET;
 }
 
-export function buildA2ARouter(a2aRouter: A2ARouter, sessionStore?: SessionStore, fileService?: FileService) {
+export function buildA2ARouter(a2aRouter: A2ARouter, registry: AgentRegistry, sessionStore?: SessionStore, fileService?: FileService) {
   const router = Router();
+
+  type CallData = z.infer<typeof A2ACallSchema>;
+  function validateTarget(data: CallData, res: import('express').Response): boolean {
+    if (!registry.getA2A(data.toAgentId)) {
+      res.status(404).json({ error: `Agent "${data.toAgentId}" is not callable on this node` });
+      return false;
+    }
+    return true;
+  }
 
   /** Resolve the authenticated user identity once and carry it across A2A hops. */
   const resolveForwardedUserId = (
@@ -81,7 +91,7 @@ export function buildA2ARouter(a2aRouter: A2ARouter, sessionStore?: SessionStore
     for (const fileId of data.shareFileIds) {
       try {
         const { buffer, record } = await fileService.readFile(fileId, userId, data.fromSessionId);
-        const agentDef = (req.app as any)._agentRegistry?.get(data.toAgentId);
+        const agentDef = registry.get(data.toAgentId);
         const targetOrchestrator = agentDef?.remoteOrchestrator;
         if (targetOrchestrator) {
           const form = new FormData();
@@ -139,15 +149,13 @@ export function buildA2ARouter(a2aRouter: A2ARouter, sessionStore?: SessionStore
       return res.status(400).json({ error: parsed.error.message });
     }
 
-    const registry = (req.app as any)._agentRegistry;
-    if (registry && !registry.get(parsed.data.toAgentId)) {
-      return res.status(404).json({ error: `Agent "${parsed.data.toAgentId}" not found on this node` });
-    }
+    const data = parsed.data;
+    if (!validateTarget(data, res)) return;
 
     try {
       const callReq = {
-        ...await resolveCallAttachments(parsed.data, req),
-        forwardedUserId: resolveForwardedUserId(parsed.data, req),
+        ...await resolveCallAttachments(data, req),
+        forwardedUserId: resolveForwardedUserId(data, req),
       };
       const result = await a2aRouter.call(callReq);
       console.log(`[A2A] call ${parsed.data.fromAgentId} → ${parsed.data.toAgentId} status=${result.status}`);
@@ -161,7 +169,6 @@ export function buildA2ARouter(a2aRouter: A2ARouter, sessionStore?: SessionStore
    * POST /a2a/call/stream
    * SSE 串流委派——返回子代理人的完整事件流
    *
-   * 關鍵修復：綁定 req.on('close') 以偵測 client 斷線（delegate.ts abort）。
    * 斷線時立即取消 callStream 下游的 agent fetch 與 nodeStream，
    * 防止 zombie connection 堆積耗盡 orchestrator 的 file descriptor。
    */
@@ -171,10 +178,8 @@ export function buildA2ARouter(a2aRouter: A2ARouter, sessionStore?: SessionStore
       return res.status(400).json({ error: parsed.error.message });
     }
 
-    const registry = (req.app as any)._agentRegistry;
-    if (registry && !registry.get(parsed.data.toAgentId)) {
-      return res.status(404).json({ error: `Agent "${parsed.data.toAgentId}" not found` });
-    }
+    const data = parsed.data;
+    if (!validateTarget(data, res)) return;
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
@@ -189,20 +194,20 @@ export function buildA2ARouter(a2aRouter: A2ARouter, sessionStore?: SessionStore
     // 建立外部取消控制器：client 斷線（delegate.ts abort/timeout）時立即中止 callStream
     const abortCtrl = new AbortController();
     const onClientClose = () => {
-      if (!abortCtrl.signal.aborted) abortCtrl.abort(new Error('client disconnected'));
+      if (!res.writableEnded) abortCtrl.abort(new Error('client disconnected'));
     };
-    req.on('close', onClientClose);
+    res.on('close', onClientClose);
 
     try {
       const callReq = {
-        ...await resolveCallAttachments(parsed.data, req),
-        forwardedUserId: resolveForwardedUserId(parsed.data, req),
+        ...await resolveCallAttachments(data, req),
+        forwardedUserId: resolveForwardedUserId(data, req),
       };
       await a2aRouter.callStream(callReq, (evt) => send(evt), abortCtrl.signal);
     } catch (err: any) {
       send({ type: 'error', message: err.message });
     } finally {
-      req.off('close', onClientClose);
+      res.off('close', onClientClose);
       if (!res.writableEnded) res.end();
     }
   });
@@ -223,13 +228,11 @@ export function buildA2ARouter(a2aRouter: A2ARouter, sessionStore?: SessionStore
    * GET /a2a/agents
    * 宣告本機可被 A2A 呼叫的代理人列表（供節點發現）
    */
-  router.get('/agents', (req, res) => {
-    const registry = (req.app as any)._agentRegistry;
-    if (!registry) return res.json([]);
-    const agents = registry
-      .list()
-      .filter((a: any) => a.a2aEnabled !== false)
-      .map((a: any) => ({ id: a.id, name: a.name, description: a.description, endpoint: a.endpoint }));
+  router.get('/agents', (_req, res) => {
+    const agents = registry.listA2A().map(a => ({
+      id: a.id, name: a.name, description: a.description,
+      endpoint: a.endpoint, remote: !!a.remoteOrchestrator,
+    }));
     res.json(agents);
   });
 

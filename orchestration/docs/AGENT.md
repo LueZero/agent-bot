@@ -35,6 +35,22 @@ Skill 仍由開發該代理人的團隊維護，平台不修改 Skill。新增�
 4. `docker-compose.yml` 新增 `agent-<id>` 服務，設定 `AGENT_ID`、image/build 與選用的 host port
 5. 重啟 Orchestrator（自動掃描新代理人，無需其他設定）
 
+### 動態委派與多主機部署
+
+Main 在委派前呼叫 `list_agents`，從目前的 Orchestrator 取得登錄 ID、名稱、`description` 與本機／遠端標記。新增代理人時請填寫可供路由判斷的能力摘要，不用修改 Main 的 `AGENTS.md`。其他協調者可在自己的 `tools` 加入 `list_agents`、`delegate_agent`；接收委派並回報結果的代理人啟用 `delegate_status`。
+
+每台主機可以 clone 同一份專案，並用 Compose 啟動自己的服務。Orchestrator 只掃描這份專案的 `agents/<id>/agent.json`；不向其他主機同步名單。清單代表已登錄，不代表容器正在執行。
+
+| 共用定義與部署設定 | A 主機 | B 主機 |
+| --- | --- | --- |
+| 本機 `.env` 的 `ORCHESTRATOR_BASE_URL` | `http://host-a.example.internal:19000` | `http://host-b.example.internal:19000` |
+| `main` 的 `remoteOrchestrator` 指向 A | 呼叫本機 Main runner | 轉送到 A |
+| `odt` 的 `remoteOrchestrator` 指向 B | 轉送到 B | 呼叫本機 ODT runner |
+
+對會被跨主機呼叫的代理人，在共用 `agent.json` 保留本機 runner 的 `endpoint`，並用 `remoteOrchestrator` 指定它所在的 Orchestrator；必要時用 `remoteAgentId` 對應遠端名稱。各台主機在自己的 `.env` 設定 `ORCHESTRATOR_BASE_URL`。自身位址與代理人設定的 hostname、port 相符時，清單及路由都視為本機；不相符就轉送。跨主機請使用兩端能連到的固定 DNS 名稱或 IP，不要使用 `localhost`，也不要混用同一台主機的不同別名。
+
+兩台主機若都有協調者，請使用不同代理人 ID（例如 `main-a`、`main-b`），顯示名稱可以相同。同行 Orchestrator 使用一致的 `A2A_SHARED_SECRET`。`a2aEnabled` 只控制能否被委派；一個不接受委派的代理人仍可用 `delegate_agent` 呼叫其他允許接收的代理人。
+
 ---
 
 ## 目錄結構

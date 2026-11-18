@@ -38,12 +38,13 @@ import express from 'express';
 import fs from 'fs/promises';
 
 import {
-  PORT, AGENT_ID, AGENT_DIR, ORCHESTRATOR_URL, A2A_SHARED_SECRET,
+  PORT, AGENT_ID, AGENT_DIR, ORCHESTRATOR_URL,
   setOrchestratorUrl,
 } from './config.js';
 import { loadAgentConfig } from './agent-config.js';
 import { buildAuthStorage, buildModelRegistry, loadModel, PI_AUTH_PATH } from './model-loader.js';
-import { makeDelegateAgentTool, setAvailableAgents } from './tools/delegate.js';
+import { makeDelegateAgentTool } from './tools/delegate.js';
+import { makeListAgentsTool } from './tools/list-agents.js';
 import { makeDelegateStatusTool } from './tools/delegate-status.js';
 import { makeReadSharedFileTool } from './tools/read-shared-file.js';
 import { makeWriteWorkspaceFileTool } from './tools/write-workspace-file.js';
@@ -71,27 +72,12 @@ const agentConfig = await loadAgentConfig();
   }
 }
 
-// 3. 向 Orchestrator 查詢可委派代理人
-try {
-  const resp = await fetch(`${ORCHESTRATOR_URL}/a2a/agents`, {
-    headers: A2A_SHARED_SECRET ? { 'X-A2A-Secret': A2A_SHARED_SECRET } : {},
-    signal: AbortSignal.timeout(5000),
-  });
-  if (resp.ok) {
-    const list = await resp.json() as Array<{ id: string; name: string; description?: string }>;
-    setAvailableAgents(list.filter(a => a.id !== AGENT_ID));
-    console.log(`[runner:${AGENT_ID}] delegates: ${list.filter(a => a.id !== AGENT_ID).map(a => a.id).join(', ') || '(none)'}`);
-  }
-} catch (e: any) {
-  console.warn(`[runner:${AGENT_ID}] Could not fetch available agents: ${e.message}`);
-}
-
-// 4. Model / Auth / Registry（供 SessionManager fallback 使用；實際每個 session 會重新從磁碟載入）
+// 3. Model / Auth / Registry（供 SessionManager fallback 使用；實際每個 session 會重新從磁碟載入）
 const authStorage   = buildAuthStorage(agentConfig);
 const modelRegistry = buildModelRegistry(authStorage);
 const model         = loadModel(agentConfig, modelRegistry);
 
-// 5. Session Manager 注入依賴
+// 4. Session Manager 注入依賴
 // globalTools 已移至 session-manager.ts createSession() 內每次重新載入，
 // 所以這裡只注入不需要重載的 per-session 基礎工具。
 initSessionManager({
@@ -101,6 +87,7 @@ initSessionManager({
   modelRegistry,
   sourceAgentDir: AGENT_DIR,
   makeToolsForSession: (sessionId, userId) => [
+    makeListAgentsTool(),
     makeDelegateAgentTool(sessionId),
     makeDelegateStatusTool(),
     makeReadSharedFileTool(userId),

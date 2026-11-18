@@ -8,14 +8,27 @@
  */
 
 import fs from 'fs/promises';
-import { watch as fsWatch, type FSWatcher } from 'fs';
+import { existsSync, watch as fsWatch, type FSWatcher } from 'fs';
 import path from 'path';
-import { AGENTS_DIR } from '../config.js';
+import { AGENTS_DIR, ORCHESTRATOR_BASE_URL } from '../config.js';
 import type { AgentDefinition } from '../types.js';
+
+function isSameOrchestrator(target: string, local: string): boolean {
+  if (!URL.canParse(target) || !URL.canParse(local)) return false;
+  const a = new URL(target);
+  const b = new URL(local);
+  const port = (url: URL) => url.port || (url.protocol === 'https:' ? '443' : '80');
+  return a.hostname === b.hostname && port(a) === port(b);
+}
 
 export class AgentRegistry {
   private agents = new Map<string, AgentDefinition>();
   private _watcher: FSWatcher | null = null;
+  constructor(
+    private readonly agentsDir = AGENTS_DIR,
+    private readonly orchestratorUrl = ORCHESTRATOR_BASE_URL,
+    private readonly inDocker = existsSync('/.dockerenv'),
+  ) {}
 
   /** 掃描 agents/ 目錄載入所有代理人定義 */
   async load(): Promise<void> {
@@ -23,9 +36,9 @@ export class AgentRegistry {
 
     let entries: string[];
     try {
-      entries = await fs.readdir(AGENTS_DIR);
+      entries = await fs.readdir(this.agentsDir);
     } catch {
-      console.warn(`[AgentRegistry] agents dir not found: ${AGENTS_DIR}`);
+      console.warn(`[AgentRegistry] agents dir not found: ${this.agentsDir}`);
       return;
     }
 
@@ -39,12 +52,11 @@ export class AgentRegistry {
    * 若目錄或 agent.json 不存在則自動移除該代理人的登錄。
    */
   private async _loadOneAgent(entry: string): Promise<void> {
-    const agentDir = path.join(AGENTS_DIR, entry);
-    const stat = await fs.stat(agentDir).catch(() => null);
-    if (!stat?.isDirectory()) return;
-
+    const agentDir = path.join(this.agentsDir, entry);
     const configPath = path.join(agentDir, 'agent.json');
     try {
+      const stat = await fs.stat(agentDir);
+      if (!stat.isDirectory()) return;
       const raw = await fs.readFile(configPath, 'utf-8');
       const def = JSON.parse(raw) as AgentDefinition;
 
@@ -57,23 +69,27 @@ export class AgentRegistry {
         def.id = entry;
       }
 
-      // 在 Docker 容器內（/.dockerenv 存在），localhost endpoint 無法連到其他容器
-      // 按命名慣例自動改寫：agent-{id}:9999
-      // 本機 npm run dev 時不觸發，agent.json 原始 URL 照用。
-      // ⚠ 若代理人設有 remoteOrchestrator，其 endpoint 屬於遠端機器的 localhost，
-      //   不可改寫為 agent-{id}:9999（該容器不在本機 Docker 網路中）。
-      //   A2ARouter 會改由 remoteOrchestrator 代理呼叫，endpoint 不再直連。
-      if (def.endpoint?.includes('localhost') && !def.remoteOrchestrator) {
-        const inDocker = await fs.access('/.dockerenv').then(() => true).catch(() => false);
-        if (inDocker) {
-          def.endpoint = `http://agent-${def.id}:9999`;
-          console.log(`[AgentRegistry] Docker mode: rewrite endpoint for ${def.id} → ${def.endpoint}`);
-        }
+      // Resolve the shared deployment definition from this node's perspective.
+      if (def.remoteOrchestrator && isSameOrchestrator(def.remoteOrchestrator, this.orchestratorUrl)) {
+        delete def.remoteOrchestrator;
+        delete def.remoteAgentId;
+      } else if (def.remoteOrchestrator) {
+        def.remoteOrchestrator = def.remoteOrchestrator.replace(/\/+$/, '');
+      }
+      if (this.inDocker && !def.remoteOrchestrator && def.endpoint && URL.canParse(def.endpoint)
+        && ['localhost', '127.0.0.1', '[::1]'].includes(new URL(def.endpoint).hostname)) {
+        def.endpoint = `http://agent-${def.id}:9999`;
+        console.log(`[AgentRegistry] Docker mode: rewrite endpoint for ${def.id} → ${def.endpoint}`);
       }
 
       this.agents.set(def.id, def);
       console.log(`[AgentRegistry] Loaded agent: ${def.id} (${def.name}) → ${def.endpoint ?? 'no endpoint'}`);
     } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') {
+        this.agents.delete(entry);
+        return;
+      }
       console.warn(`[AgentRegistry] Failed to load ${configPath}:`, err);
     }
   }
@@ -90,7 +106,7 @@ export class AgentRegistry {
     const pendingReloads = new Set<string>();
 
     try {
-      this._watcher = fsWatch(AGENTS_DIR, { recursive: true }, (_event, filename) => {
+      this._watcher = fsWatch(this.agentsDir, { recursive: true }, (_event, filename) => {
         if (!filename) return;
         // filename 可能為 "agentId/agent.json" 或 "agentId\agent.json"（Windows）
         const normalized = String(filename).replace(/\\/g, '/');
@@ -107,7 +123,7 @@ export class AgentRegistry {
           for (const id of toReload) {
             console.log(`[AgentRegistry] Hot-reload: detected change in "${id}/agent.json"`);
             // 若目錄已刪除，直接移除登錄
-            const agentDir = path.join(AGENTS_DIR, id);
+            const agentDir = path.join(this.agentsDir, id);
             const exists = await fs.stat(agentDir).then(() => true).catch(() => false);
             if (!exists) {
               this.agents.delete(id);
@@ -123,7 +139,7 @@ export class AgentRegistry {
         console.warn('[AgentRegistry] Watch error:', err.message);
       });
 
-      console.log(`[AgentRegistry] Hot-reload enabled — watching ${AGENTS_DIR}`);
+      console.log(`[AgentRegistry] Hot-reload enabled — watching ${this.agentsDir}`);
     } catch (err: any) {
       console.warn('[AgentRegistry] Failed to start file watcher (hot-reload disabled):', err.message);
     }
@@ -142,6 +158,15 @@ export class AgentRegistry {
     return this.agents.get(agentId) ?? this.agents.get(agentId.toLowerCase());
   }
 
+  getA2A(agentId: string): AgentDefinition | undefined {
+    const agent = this.get(agentId);
+    return agent?.a2aEnabled === false ? undefined : agent;
+  }
+
+  listA2A(): AgentDefinition[] {
+    return this.list().filter(agent => agent.a2aEnabled !== false);
+  }
+
   /** 列出所有代理人 */
   list(): AgentDefinition[] {
     return Array.from(this.agents.values());
@@ -149,22 +174,22 @@ export class AgentRegistry {
 
   /** 取得代理人目錄的絕對路徑 */
   agentDir(agentId: string): string {
-    return path.join(AGENTS_DIR, agentId);
+    return path.join(this.agentsDir, agentId);
   }
 
   /** 取得代理人 AGENTS.md 路徑 */
   agentsFile(agentId: string): string {
-    return path.join(AGENTS_DIR, agentId, 'AGENTS.md');
+    return path.join(this.agentsDir, agentId, 'AGENTS.md');
   }
 
   /** 取得代理人技能目錄路徑 */
   skillsDir(agentId: string): string {
-    return path.join(AGENTS_DIR, agentId, 'skills');
+    return path.join(this.agentsDir, agentId, 'skills');
   }
 
   /** 取得代理人擴充套件目錄路徑 */
   extensionsDir(agentId: string): string {
-    return path.join(AGENTS_DIR, agentId, 'extensions');
+    return path.join(this.agentsDir, agentId, 'extensions');
   }
 
   /** 取得代理人的 Docker image 名稱 */

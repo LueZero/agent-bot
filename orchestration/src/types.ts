@@ -42,8 +42,7 @@ export interface AgentDefinition {
   /** 模型 Context Window 大小（tokens）；從 agent.json 直接傳至前台供 token 用量顯示 */
   contextWindow?: number;
   /**
-   * 跨主機代理人配置：若設定此欄位，則此代理人實際運行在遠端 worker。
-   * 本機 orchestrator 會自動將 session 與訊息透明代理到遠端。
+   * 代理人所在 Orchestrator；若與自身位址相符，登錄時改用本機 endpoint。
    * @example "http://worker-host:9000"
    */
   remoteOrchestrator?: string;
