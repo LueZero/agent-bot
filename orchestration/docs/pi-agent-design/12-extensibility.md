@@ -33,8 +33,8 @@
 
 - 所有 Skill 具基本 YAML frontmatter、name、description。
 - ResourceLoader 可將安全與操作提示 append 到 system prompt。
+- ResourceLoader 會注入 per-user cwd 與共享 Agent 來源的寫入影響。
 - Extension hook 已用於 model/tool/session lifecycle。
-- Agent source 在 Compose 中大多唯讀掛載。
 - Skills 與 Agent 分目錄，領域責任清楚。
 
 ## 需補強／缺陷
@@ -42,6 +42,7 @@
 - `/agent/skills` 使用 regex 解析 frontmatter，無法正確處理 YAML block scalar。
 - 沒有統一 JSON Schema 檢查 trigger、name uniqueness、引用工具、路徑與版本。
 - custom tool import error 只 warning；安全／必要工具缺失時仍啟動。
+- Agent source 在 Compose 中以 read-write 掛載且由所有使用者共用；模型可經 workspace symlink 修改 Skill、Prompt、Tool 或 Agent 設定，缺少變更審批、版本快照與回滾。
 - 未定義 global/project/user/agent 等多來源優先序與 deny precedence。
 - Skills 在 Session 啟動載入後的 snapshot／熱更新行為未正式化。
 - 沒有 user-configurable hook runner、hook timeout、exit semantics、output budget。

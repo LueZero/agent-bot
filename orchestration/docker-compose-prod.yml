@@ -45,7 +45,7 @@ services:
       - RUNNER_COMPACTION_TIMEOUT_MS=${RUNNER_COMPACTION_TIMEOUT_MS:-300000}
       - DELEGATE_TIMEOUT_MS=${DELEGATE_TIMEOUT_MS:-1740000}
     volumes:
-      - ./agents/main:/agent-config:ro
+      - ./agents/main:/agent-config:rw
       # 工作區（含每個 session 子目錄）→ data/workspace/agents/main/
       - ./data/workspace/agents/main:/workspace
       # Session JSONL 記錄 → data/sessions/agents/main/

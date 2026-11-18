@@ -1,7 +1,7 @@
 -- ═══════════════════════════════════════════════════════════════════════════
 -- 任務排程 PostgreSQL Schema
 -- 依賴：main init-pg.sql 中的 member / member_group_agent_perm
--- 執行方式: psql -h <host> -U postgres -d iotclaw -f init-pg.sql
+-- 執行方式: psql -h <host> -U postgres -d agent-bot -f init-pg.sql
 -- ═══════════════════════════════════════════════════════════════════════════
 
 -- ═══════════════════════════════════════════════════════════════════════════

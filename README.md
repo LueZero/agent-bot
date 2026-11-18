@@ -1,6 +1,6 @@
-# nanoclaw-pi
+# agent-bot
 
-[![Version](https://img.shields.io/badge/version-0.1.0-blue)](https://github.com/your-org/nanoclaw-pi/releases)
+[![Version](https://img.shields.io/badge/version-0.1.0-blue)](https://github.com/your-org/agent-bot/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22-brightgreen)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
@@ -111,7 +111,7 @@ docker compose down
 
 1. 建立 `orchestration/agents/<id>/agent.json`（模型、工具、endpoint）
 2. 建立 `orchestration/agents/<id>/AGENTS.md`（系統提示）
-3. 建立 `orchestration/agents/<id>/Dockerfile`（`FROM nanoclaw-pi-base:latest`）
+3. 建立 `orchestration/agents/<id>/Dockerfile`（`FROM agent-bot-base:latest`）
 4. 在 `docker-compose.yml` 複製 `agent-main` 服務區塊，修改 `AGENT_ID` 與 host port
 5. 重啟 Orchestrator — 自動掃描並載入，無需其他設定
 
@@ -175,6 +175,6 @@ cd ../web && npm run typecheck
 
 ## License
 
-MIT © 2026 nanoclaw-pi contributors
+MIT © 2026 agent-bot contributors
 
 See [LICENSE](LICENSE) for full text. This project is inspired by [nanoclaw](https://github.com/nanocoai/nanoclaw) and built on top of the [pi](https://github.com/earendil-works/pi) agent SDK.

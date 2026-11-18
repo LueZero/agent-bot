@@ -397,7 +397,11 @@ export async function createSession(sessionId: string, userId: string): Promise<
     ],
     // 若 pi-subagents 已安裝（/app/node_modules/pi-subagents），自動載入 subagent 工具
     ...(piSubagentsDir ? { additionalExtensionPaths: [piSubagentsDir] } : {}),
-  }), agentConfig.tools));
+  }), agentConfig.tools, {
+    userId,
+    workspaceDir: agentDir,
+    canonicalAgentDir: _deps.sourceAgentDir,
+  }));
   await loader.reload();
 
   // 判斷是建立還是續接

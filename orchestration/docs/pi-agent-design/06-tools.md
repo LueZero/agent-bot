@@ -33,6 +33,7 @@
 - Tool 有名稱、描述、JSON schema、execute。
 - manifest 可 allowlist/exclude/noTools。
 - custom read/write/link 工具有初步 lexical path 與 user workspace 規則。
+- Runner 每輪 system prompt 注入已驗證 userId、完整 cwd 與相對路徑基準，降低本地模型切錯 workspace 的機率；此提示不等同工具授權或沙箱。
 - built-in read/bash 有個別輸出截斷。
 - loop guard 能觀察重複工具呼叫。
 
@@ -40,6 +41,7 @@
 
 - 所有 Agent 普遍擁有 built-in `bash/read/write/edit`；可用絕對路徑繞過 custom tool 的 user path policy。
 - 同一 Agent 容器掛載全部使用者 workspace/session/shared 及 pi auth；cwd 不是沙箱。
+- `/agent-config` 以 read-write 掛載，per-user workspace 的來源 symlink 會寫回共享 `agents/<id>`；custom workspace 工具雖以 realpath 阻擋來源連結，built-in shell/write/edit 仍可直接修改。
 - 沒有 `default/plan/auto/bypass/bubble` 等 permission mode 或中央 rule resolution。
 - Reference action/remote/data-connector profiles 中的實體控制、破壞性同步與 DB/MQ mutation 沒有不可偽造 approval token。
 - Runner 直接端點沒有 auth 時，可繞過 Orchestrator policy。
@@ -48,7 +50,7 @@
 
 - Loader 未完整驗證重複工具名、schema、risk metadata；載入錯誤 fail open。
 - Python 檔放在 `tools/` 會造成「看似工具、實為腳本」的契約混淆。
-- symlink/realpath、Windows path、UNC 與 canonical containment 未完整處理。
+- custom workspace 工具有 symlink/realpath containment，但 built-in 工具不受該檢查；Windows path、UNC 與全工具一致的 canonical containment 仍未完成。
 - custom/A2A/subagent 結果沒有統一大小及結構預算。
 - 沒有每 Turn/Session 的外部副作用與成本 quota。
 

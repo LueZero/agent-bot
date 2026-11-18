@@ -37,7 +37,7 @@ services:
       - WORKSPACE_DIR=/workspace
       # 模型 / Provider 設定移至 agents/main/agent.json，不依賴 env
       # A2A 委派：Docker 部署時用內部網路名稱；本機 host 用 host.docker.internal
-      - ORCHESTRATOR_URL=${ORCHESTRATOR_URL:-http://nanoclaw-pi-orchestrator:9999}
+      - ORCHESTRATOR_URL=${ORCHESTRATOR_URL:-http://agent-bot-orchestrator:9999}
       - A2A_SHARED_SECRET=${A2A_SHARED_SECRET:-}
       - RUNNER_LOGS_DIR=/logs/agents/main
       - RUNNER_LOG_FULL_PROVIDER_REQUESTS=${RUNNER_LOG_FULL_PROVIDER_REQUESTS:-false}
@@ -51,7 +51,7 @@ services:
       # Session JSONL 記錄 → data/sessions/agents/main/
       - ./data/sessions/agents/main:/sessions
       # 讀取上傳檔案（唯讀）→ data/workspace/uploads/
-      - ./data/workspace/uploads:/shared:ro
+      - ./data/workspace/uploads:/shared:rw
       # Agent 事件日誌 → logs/agents/（與 orchestrator logs/ 同層）
       - ./logs/agents:/logs/agents
       # GitHub Copilot OAuth 認證（掛載整個目錄，讓 lockfile 可建立 .lock）

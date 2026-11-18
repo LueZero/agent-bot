@@ -185,10 +185,34 @@ Runner 不應信任 Web 傳入的任意 host/container path；任何跨 A2A 分�
 ```text
 Parent Agent delegate_agent
   → Orchestrator /a2a/call/stream
-  → AgentRegistry 選 local/remote target
-  → Target Runner Session
-  → SSE progress + structured delegate_status
+  → AgentRegistry 查詢目標代理人定義
+       │
+       ├─ 有 remoteOrchestrator（且非自身）
+       │    → _callRemoteOrchestratorStream
+       │    → remoteOrchestrator /a2a/call/stream（SSE 代理）
+       │    → 遠端 Orchestrator 路由到本機 Runner
+       │    → SSE 事件透明轉傳回主串流
+       │
+       ├─ 有本機 endpoint（無 remoteOrchestrator）
+       │    → callStream 直連 Runner
+       │    → Runner /sessions/:id/prompt/stream
+       │    → SSE progress + structured delegate_status
+       │
+       └─ 無 endpoint
+            → _callRemote 廣播 REMOTE_ORCHESTRATORS
+            → 降級同步呼叫，包成 delegation 事件
   → Parent Agent 合成回覆
+```
+
+**跨主機代理人路由規則**（`agent.json` 欄位）：
+
+| 欄位 | 說明 |
+|---|---|
+| `endpoint` | 本機 Runner URL；僅在**無** `remoteOrchestrator` 時直連 |
+| `remoteOrchestrator` | 遠端 Orchestrator URL；設定後委派一律透過此 URL 代理 |
+| `remoteAgentId` | 遠端的 agent ID；不填則與本機 ID 相同 |
+
+`remoteOrchestrator` 路由優先於 `endpoint` 直連，確保跨主機部署時不因 `localhost` 語意衝突造成 `fetch failed`。
 ```
 
 委派 transport 與 parent/child lifecycle 見 [Ch.08](pi-agent-design/08-sub-agents.md)、[Ch.10](pi-agent-design/10-coordination.md)、[Ch.16](pi-agent-design/16-remote.md)。
@@ -339,7 +363,7 @@ depends_on:
 
 | Mount | 用途 | 目標權限 |
 |---|---|---|
-| `agents/<id>` → agent config/source | AGENTS、Skills、Tools、manifest | read-only |
+| `agents/<id>` → `/agent-config` | AGENTS、Skills、Tools、manifest；per-user workspace 以 symlink 引用 | read-write、同 Agent 全使用者共享 |
 | `data/workspace/agents/<id>` → `/workspace` | 使用者工作目錄 | read-write |
 | `data/workspace/uploads` → `/shared` | 上傳附件 | read-only |
 | `data/sessions/agents/<id>` → `/sessions` | JSONL、meta、artifacts、logs | read-write |
@@ -358,6 +382,7 @@ Orchestrator 主要掛載：
 ### Volume 缺陷
 
 - 同一 Agent Runner 可看到該 Agent 的全部使用者 workspace/session；built-in bash 會繞過 user path helper。
+- `/agent-config` 是共享可寫來源；任一 Session 經 `/workspace/<userId>/agent-config` 內的 symlink 修改檔案，都會回寫 `agents/<id>` 並影響同 Agent 的其他使用者與後續 Session。system workspace 綁定只降低模型忘記 cwd 的機率，不提供寫入隔離。
 - pi auth directory 對 Agent shell 可讀，且目前不是唯讀。
 - Docker socket 讓 Orchestrator 具主機級管理能力；必須只限 admin API，最好改用受限 socket proxy。
 - 任何 remote integration 或外部 host mount 都需要獨立 allowlist、read-only 預設及 approval。
@@ -410,6 +435,7 @@ Secret 不應提交在 Agent `.env`、Compose 明文或長效共享掛載；應�
 
 - [ ] dev/qas/prod 結構由共同 base/override 管理或 CI diff 驗證。
 - [ ] Runner 不發布 host ports。
+- [ ] Agent source 的共享 read-write 是明確產品決策，具備變更稽核、備份、回滾與並行寫入保護；auth/secrets 不對 shell 暴露。
 - [ ] Orchestrator 等待必要 Agent healthy，或明確進入 degraded mode。
 - [ ] Runner、專業背景程序全部使用非 root UID 與 restrictive umask。
 - [ ] Agent source read-only，auth/secrets 不對 shell 暴露。

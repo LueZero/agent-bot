@@ -49,11 +49,13 @@ Agent Runner（每個領域一個容器）
 - `agent.json` 可選 provider/model/baseUrl，支援地端與雲端模型。
 - Coordinator profile 可用本機 `pi-subagents`，也可透過 A2A 建立相同 Runner Session。
 - ToolDefinition 對工具名稱、描述、參數與 execute 有自我描述基礎。
+- Session 依已驗證 userId 建立 `/workspace/<userId>/agent-config` cwd，並在每輪 system prompt 固定注入完整路徑與相對路徑基準；這是模型行為提示，不是 filesystem 硬隔離。
 
 ## 需補強／缺陷
 
 - **P0：**沒有 Claude Code 等效的 permission mode、rule resolution 與 per-call approval。
 - **P0：**廣泛 built-in `bash/read/write/edit` 使 custom filesystem tool 的路徑限制失效。
+- **P0：**每位使用者 workspace 內的 Agent 來源 symlink 都指向同一個可寫 `/agent-config`；任何使用者經 symlink 修改 `agents/<id>` 都會影響同 Agent 的其他使用者與 Session。
 - Reference coordinator profile 文字上只負責協調，實際仍可直接寫檔與執行 shell，角色邊界不一致。
 - Orchestrator、Runner、pi SDK、Agent 文件的責任雖已分檔，但缺 schema 及契約測試確保一致。
 - vendored pi source 為 `0.79.1`，實際 package 為 `0.79.10`，設計依據可能漂移。

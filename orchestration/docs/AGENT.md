@@ -8,7 +8,7 @@
 
 `AGENTS.md` 只描述該代理人的領域職責、允許範圍、專案知識與交付規格。安全邊界、專業作業與確認規範、Skill 啟用、agent loop 限制、sampling 與觀測日誌都由 Runner 統一提供，不應複製到各代理人的 `AGENTS.md`。工具特有操作方式由英文工具定義表達；代理人有額外領域需求時再自行補充。
 
-Runner 建立 session 時以 `SecureResourceLoader(OperationalResourceLoader(DefaultResourceLoader))` 組裝資源。`SecureResourceLoader` 將 `SECURITY_BOUNDARY` 放在附加提示詞第一項；其後才是原有附加內容、`PLATFORM_RESPONSIBILITY_HINT`，以及僅在具有 `read` 時加入的 `SKILL_ACTIVATION_HINT`。平台不注入 Workspace／共享檔案工具的具體呼叫提示。
+Runner 建立 session 時以 `SecureResourceLoader(OperationalResourceLoader(DefaultResourceLoader))` 組裝資源。`SecureResourceLoader` 將 `SECURITY_BOUNDARY` 放在附加提示詞第一項；其後固定注入目前已驗證的 userId、`/workspace/<userId>/agent-config` cwd 與相對路徑基準，再接原有附加內容、`PLATFORM_RESPONSIBILITY_HINT`，以及僅在具有 `read` 時加入的 `SKILL_ACTIVATION_HINT`。平台不注入共享檔案工具的具體呼叫提示。
 
 Skill 仍由開發該代理人的團隊維護，平台不修改 Skill。新增代理人時應專注填寫職責與工具 allowlist，避免把平台規則重複寫入代理人描述。
 
@@ -163,7 +163,7 @@ agent.json 有 "baseUrl"？
 
 ## AGENTS.md — 系統提示
 
-`AGENTS.md` 是代理人的系統提示內容。容器內的唯讀來源位於 `/agent-config`；
+`AGENTS.md` 是代理人的系統提示內容。容器內的可寫共享來源位於 `/agent-config`；
 Runner 會將來源項目連結至目前使用者的 `agentDir`，再由 SDK 的
 `DefaultResourceLoader` 載入並**附加在 pi 預設系統提示之後**。
 
@@ -398,7 +398,7 @@ USER node
 **注意事項：**
 - 保持 `USER node`（非 root）確保安全
 - 用 `--no-install-recommends` 減小映像大小
-- 不需複製 `agent.json` / `AGENTS.md` / `skills/` / `tools/`——這些透過 Docker volume bind-mount（`:ro`）掛載
+- 不需複製 `agent.json` / `AGENTS.md` / `skills/` / `tools/`——這些透過 Docker volume bind-mount（`:rw`）掛載
 
 ---
 
@@ -560,7 +560,7 @@ Review `$1` (or run `git diff --cached` if no argument). Focus on:
 
 1. 在 `agents/<id>/prompts/` 建立 `<name>.md`
 2. 加入 YAML frontmatter（`description` 建議填寫）
-3. 重啟容器即生效（bind-mount `:ro`，SDK 在 session 建立時重新掃描）
+3. 重啟容器即生效（bind-mount `:rw`，SDK 在 session 建立時重新掃描）
 
 ### API
 
@@ -672,8 +672,8 @@ agent-my-agent:
     - A2A_SHARED_SECRET=${A2A_SHARED_SECRET:-}
     - RUNNER_LOGS_DIR=/logs/agents
   volumes:
-    # 唯讀的 Agent 正式來源；不要再將 app/src 以巢狀 volume 改成可寫
-    - ./agents/my-agent:/agent-config:ro
+    # 可寫的 Agent 正式來源；所有使用者會共用這份內容
+    - ./agents/my-agent:/agent-config:rw
     - ./data/workspace/agents/my-agent:/workspace
     - ./data/sessions/agents/my-agent:/sessions
     - ./data/workspace/uploads:/shared:ro
@@ -689,8 +689,9 @@ symlink 保留原名呈現在其中，例如 `app -> /agent-config/app` 或
 `src -> /agent-config/src`。`output/`、`files/`、`temp/` 是使用者自己的
 實體目錄。Pi SDK 的 `cwd` 與 `agentDir` 都指向這個使用者目錄。
 
-來源 volume 維持 `:ro`，所以 `app/src`、skills 與設定可讀但不能回寫；
-即使模型在 cwd 根目錄產生其他檔案，也只會留在該使用者的目錄。保留名稱已有
+來源 volume 使用 `:rw`，所以經 symlink 修改 `app/src`、skills 與設定時會
+直接回寫共享的 `agents/<id>`；Runner 會在 system prompt 明確提示這項共享影響。
+模型在 cwd 根目錄產生其他檔案，則只會留在該使用者的目錄。保留名稱已有
 普通檔案、普通目錄或指向其他來源的 symlink 時，Runner 會回報衝突而不覆蓋。
 舊版由 Runner 建立且指回正式來源的 `project` symlink，會在初始化時移除；
 一般同名檔案或目錄不會被刪除。

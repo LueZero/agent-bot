@@ -88,9 +88,9 @@ async function removeLegacyProjectLink(targetRoot: string, sourceRoot: string): 
  * Create or refresh the per-user Agent view without overwriting user content.
  *
  * Canonical source names are linked with their original names. `output`,
- * `files` and `temp` are real writable directories. The canonical source mount must
- * remain read-only at deployment level so built-in shell/edit tools cannot
- * modify it through a link.
+ * `files` and `temp` are real writable directories. The canonical source mount
+ * is writable by deployment policy, so relative skill output can update files
+ * through these links.
  */
 export async function ensureUserAgentDir(
   userId: string,

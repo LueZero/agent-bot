@@ -156,7 +156,7 @@ export default function LoginPage() {
         <div className="h-px w-full bg-gradient-to-r from-transparent via-th-border to-transparent mt-8 opacity-60" />
 
         <p className="text-center text-[10px] text-th-text-3 mt-4 font-mono tracking-widest">
-          NANOCLAW · PI CONSOLE
+          PI CONSOLE
         </p>
       </div>
     </div>

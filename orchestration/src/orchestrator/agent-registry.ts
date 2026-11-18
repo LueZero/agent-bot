@@ -58,9 +58,12 @@ export class AgentRegistry {
       }
 
       // 在 Docker 容器內（/.dockerenv 存在），localhost endpoint 無法連到其他容器
-      // 按命名慣例自動改寫：agent-{id}:3000
-      // 本機 npm run dev 時不觸發，agent.json 原始 URL 照用
-      if (def.endpoint?.includes('localhost')) {
+      // 按命名慣例自動改寫：agent-{id}:9999
+      // 本機 npm run dev 時不觸發，agent.json 原始 URL 照用。
+      // ⚠ 若代理人設有 remoteOrchestrator，其 endpoint 屬於遠端機器的 localhost，
+      //   不可改寫為 agent-{id}:9999（該容器不在本機 Docker 網路中）。
+      //   A2ARouter 會改由 remoteOrchestrator 代理呼叫，endpoint 不再直連。
+      if (def.endpoint?.includes('localhost') && !def.remoteOrchestrator) {
         const inDocker = await fs.access('/.dockerenv').then(() => true).catch(() => false);
         if (inDocker) {
           def.endpoint = `http://agent-${def.id}:9999`;

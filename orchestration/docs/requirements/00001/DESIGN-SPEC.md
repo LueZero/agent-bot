@@ -31,8 +31,10 @@ function userAgentDir(userId: string): string {
 ```
 
 此目錄同時作為 Pi SDK 的 `cwd` 與 `agentDir`。`AGENT_DIR` 的第一層內容以
-symlink 呈現，Docker 將正式來源掛載為唯讀；`output/`、`files/`、`temp/`
-及其他使用者產出則是真正位於這個目錄內的檔案，不會回寫 `agents/<id>`。
+symlink 呈現，Docker 將正式來源掛載為可寫；因此 Skill 以相對路徑修改既有
+來源連結時會回寫共享的 `agents/<id>`。`output/`、`files/`、`temp/` 及其他
+使用者產出則真正位於這個使用者目錄。Runner 會在 system prompt 每輪注入
+已驗證 userId、完整 cwd 與相對路徑基準，避免本地模型在 compact 後遺忘。
 
 `read_shared_file` 工具（`container/runner/src/tools/read-shared-file.ts`）以 userId 限定存取範圍，並只接受訊息或 `[委派附件]` 已提供的確切路徑；平台不提供共享目錄列舉工具：
 
@@ -54,7 +56,10 @@ if (!absPath.startsWith(path.resolve(userWsDir) + path.sep) && absPath !== path.
 }
 ```
 
-每位使用者的 workspace 和上傳檔案**完全隔離**，不同使用者無法互相存取。
+每位使用者自行建立的 workspace 產物和上傳檔案依 userId 分流；但 Agent
+來源 symlink 是刻意的共享例外，會連到同一份可寫 `agents/<id>`，因此不構成
+完整 filesystem 隔離。system prompt 會固定目前 userId/cwd，但真正的跨使用者
+限制仍須由工具 containment 與後續 OS／容器 policy 強制。
 
 Runner 註冊 `write_workspace_file` 作為通用後備產檔工具，但不注入固定產出目錄或工具操作 system prompt。代理人先依使用者要求、skill、`AGENTS.md` 或專案規範決定是否產檔及確切位置，再把該 workspace 相對路徑傳給工具。工具預設 `overwrite: false`，拒絕絕對路徑與 parent traversal，也不得為了下載而搬移或複製既有成果。`link_workspace_file` 只為同一路徑的既有檔案產生 `file-card`。工具 schema、label、描述與結果訊息均使用英文；領域特有規則由各代理人自行補充。前端直接從訊息歷史還原檔案卡，圖片卡預設載入預覽；前台不猜測容器實體路徑，也不依賴額外 SSE 事件或 localStorage 副本。Markdown renderer 依 session／agent memoize，避免使用者輸入或串流更新時讓既有檔案卡反覆掛載。
 
@@ -498,8 +503,10 @@ app.get('/sessions/:sessionId/workspace', async (req, res) => {
 
 列舉時略過正式來源 symlink；下載、刪除、`write_workspace_file` 與
 `link_workspace_file` 都會以 `realpath` 檢查，禁止穿越來源連結操作
-`agents/<id>`。Runner 重啟後由 `<sessionId>.meta.json` 還原 `userId`，
-不會退回列舉整個 `WORKSPACE_BASE`。
+`agents/<id>`。需要依 Skill 相對路徑修改共享 Agent 來源時，由 Pi built-in
+shell/write/edit 經目前 cwd 的 symlink 執行；該修改會影響同 Agent 的所有
+使用者。Runner 重啟後由 `<sessionId>.meta.json` 還原 `userId`，不會退回
+列舉整個 `WORKSPACE_BASE`。
 
 #### 前台呼叫（`pi/web/src/lib/api.ts` + `ChatPage.tsx`）
 
