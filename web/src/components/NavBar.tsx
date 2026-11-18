@@ -1,18 +1,28 @@
-import { useState } from 'react'
-import { NavLink, useNavigate, useLocation } from 'react-router-dom'
+import { useId, useState } from 'react'
+import { Link, NavLink, useNavigate, useLocation } from 'react-router-dom'
 import { Sun, Moon, ChevronDown, Menu, X, LogOut, KeyRound, WifiOff } from 'lucide-react'
 import { useApp } from '../context/AppContext'
 import { useAuth } from '../context/AuthContext'
 import clsx from 'clsx'
-import { NAV_GROUPS } from '../nav'
-import type { NavGroupDef, NavItem } from '../nav'
+import { NAV_GROUPS, flattenNavChildren, isNavItem } from '../nav'
+import type { NavChild, NavGroupDef, NavItem } from '../nav'
+import { getActiveNavItem } from '../lib/nav-active'
 
 // ── 權限過濾 ──────────────────────────────────────────────────
 function filterNavGroups(groups: NavGroupDef[], menuPermissions: string[], isAdmin: boolean) {
   if (isAdmin) return groups
   const allowed = new Set(menuPermissions)
+
+  const filterChildren = (children: NavChild[]): NavChild[] => children.flatMap<NavChild>((child) => {
+    if (isNavItem(child)) {
+      return !child.menuKey || allowed.has(child.menuKey) ? [child] : []
+    }
+    const nested = child.children.filter(n => !n.menuKey || allowed.has(n.menuKey))
+    return nested.length > 0 ? [{ ...child, children: nested }] : []
+  })
+
   return groups
-    .map(g => ({ ...g, children: g.children.filter(n => !n.menuKey || allowed.has(n.menuKey)) }))
+    .map(g => ({ ...g, children: filterChildren(g.children) }))
     .filter(g => g.children.length > 0)
 }
 
@@ -120,12 +130,64 @@ function UserAvatar({ name, isAdmin }: { name: string; isAdmin: boolean }) {
 }
 
 // ── NavGroup ──────────────────────────────────────────────────
-function NavGroup({ group, children, defaultOpen = true }: { group: string; children: NavItem[]; defaultOpen?: boolean }) {
-  const [open, setOpen] = useState(defaultOpen)
+function NavLinkItem({ item, activeTo, nested = false }: {
+  item: NavItem
+  activeTo?: string
+  nested?: boolean
+}) {
+  const { to, icon: Icon, label } = item
+  const active = activeTo === to
+  return (
+    <Link to={to} aria-current={active ? 'page' : undefined}
+      className={clsx(
+        'relative flex items-center gap-3 py-2 rounded-xl text-[13px] font-medium transition-all duration-150',
+        nested ? 'px-3 ml-4' : 'px-3',
+        active
+          ? 'bg-th-primary-soft text-th-primary'
+          : 'text-th-text-2 hover:bg-th-hover hover:text-th-text',
+      )}
+    >
+      {active && (
+        <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-th-primary shadow-glow-sm" />
+      )}
+      <Icon size={15} className="flex-shrink-0" strokeWidth={active ? 2.2 : 1.8} />
+      <span>{label}</span>
+    </Link>
+  )
+}
+
+function NavSubGroup({ group, children, activeTo }: {
+  group: string
+  children: NavItem[]
+  activeTo?: string
+}) {
+  return (
+    <div className="pt-1">
+      <div className="px-3 py-1 text-[10px] font-bold tracking-[0.18em] text-th-text-3 uppercase font-mono">
+        {group}
+      </div>
+      <div className="space-y-0.5 border-l border-th-border/70 ml-3 pl-1">
+        {children.map(item => <NavLinkItem key={item.to} item={item} activeTo={activeTo} nested />)}
+      </div>
+    </div>
+  )
+}
+
+function NavGroup({ group, children, activeTo, open, onToggle }: {
+  group: string
+  children: NavChild[]
+  activeTo?: string
+  open: boolean
+  onToggle: () => void
+}) {
+  const contentId = useId()
   return (
     <div className="mb-1">
       <button
-        onClick={() => setOpen(v => !v)}
+        type="button"
+        onClick={onToggle}
+        aria-expanded={open}
+        aria-controls={contentId}
         className="flex items-center gap-2 w-full px-3 py-1.5 rounded-lg text-[10px] font-bold uppercase tracking-[0.2em] text-th-text-3 hover:text-th-text-2 transition-all duration-150 select-none"
       >
         <ChevronDown size={11} strokeWidth={2.5}
@@ -133,28 +195,12 @@ function NavGroup({ group, children, defaultOpen = true }: { group: string; chil
         <span className="font-mono">{group}</span>
         <span className="flex-1 h-px bg-gradient-to-r from-th-border to-transparent" />
       </button>
-      <div className={clsx('overflow-hidden transition-all duration-250', open ? 'max-h-[800px] opacity-100' : 'max-h-0 opacity-0')}>
+      <div id={contentId} inert={!open}
+        className={clsx('overflow-hidden transition-all duration-250', open ? 'max-h-[800px] opacity-100' : 'max-h-0 opacity-0')}>
         <div className="space-y-0.5 pt-0.5 pb-1">
-          {children.map(({ to, icon: Icon, label }) => (
-            <NavLink key={to} to={to} end={to === '/'}
-              className={({ isActive }) => clsx(
-                'relative flex items-center gap-3 px-3 py-2 rounded-xl text-[13px] font-medium transition-all duration-150',
-                isActive
-                  ? 'bg-th-primary-soft text-th-primary'
-                  : 'text-th-text-2 hover:bg-th-hover hover:text-th-text',
-              )}
-            >
-              {({ isActive }) => (
-                <>
-                  {isActive && (
-                    <span className="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-th-primary shadow-glow-sm" />
-                  )}
-                  <Icon size={15} className="flex-shrink-0" strokeWidth={isActive ? 2.2 : 1.8} />
-                  <span>{label}</span>
-                </>
-              )}
-            </NavLink>
-          ))}
+          {children.map(child => isNavItem(child)
+            ? <NavLinkItem key={child.to} item={child} activeTo={activeTo} />
+            : <NavSubGroup key={child.group} group={child.group} children={child.children} activeTo={activeTo} />)}
         </div>
       </div>
     </div>
@@ -166,7 +212,9 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
   const { apiConnected, theme, toggleTheme } = useApp()
   const { member, logout } = useAuth()
   const navigate = useNavigate()
+  const location = useLocation()
   const [pwModal, setPwModal] = useState(false)
+  const [openGroup, setOpenGroup] = useState<string | null>('BOT')
 
   const handleLogout = async () => {
     await logout()
@@ -174,6 +222,7 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
   }
 
   const filtered = filterNavGroups(NAV_GROUPS, member?.menuPermissions ?? [], member?.is_admin === true)
+  const activeTo = getActiveNavItem(filtered.flatMap(g => flattenNavChildren(g.children)), location)?.to
 
   return (
     <div className="flex flex-col h-full">
@@ -206,9 +255,14 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
       </div>
 
       {/* 導覽群組 */}
-      <nav className="flex-1 py-2 px-2 overflow-y-auto" onClick={onNavigate}>
+      <nav className="flex-1 py-2 px-2 overflow-y-auto"
+        onClick={event => {
+          if (event.target instanceof Element && event.target.closest('a')) onNavigate?.()
+        }}>
         {filtered.map(({ group, children }) => (
-          <NavGroup key={group} group={group} children={children} />
+          <NavGroup key={group} group={group} children={children} activeTo={activeTo}
+            open={openGroup === group}
+            onToggle={() => setOpenGroup(current => current === group ? null : group)} />
         ))}
       </nav>
 
@@ -267,7 +321,7 @@ export function NavBar() {
     NAV_GROUPS.slice(0, 1),
     member?.menuPermissions ?? [],
     member?.is_admin === true,
-  ).flatMap(g => g.children.filter(n => n.bar !== false))
+  ).flatMap(g => flattenNavChildren(g.children).filter(n => n.bar !== false))
 
   return (
     <>
