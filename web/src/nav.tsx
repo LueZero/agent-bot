@@ -8,11 +8,11 @@ import {
 } from 'lucide-react'
 import type { ReactElement } from 'react'
 
-// ── CLAW 頁面 ─────────────────────────────────────────
-import AgentsPage from './pages/claw/AgentsPage'
-import ChatPage from './pages/claw/ChatPage'
-import MembersPage from './pages/claw/MembersPage'
-import LeaderboardPage from './pages/claw/LeaderboardPage'
+// ── 頁面 ─────────────────────────────────────────
+import AgentsPage from './pages/bot/AgentsPage'
+import ChatPage from './pages/bot/ChatPage'
+import MembersPage from './pages/bot/MembersPage'
+import LeaderboardPage from './pages/bot/LeaderboardPage'
 
 export interface NavItem {
   to: string
@@ -46,7 +46,7 @@ export function flattenNavChildren(children: NavChild[]): NavItem[] {
 
 export const NAV_GROUPS: NavGroupDef[] = [
   {
-    group: 'CLAW',
+    group: 'BOT',
     children: [
       { to: '/agents', icon: Bot, label: '代理人', bar: true, element: <AgentsPage />, menuKey: 'agents' },
       { to: '/chat', icon: MessageSquare, label: '會話', bar: false, element: <ChatPage />, menuKey: 'chat' },

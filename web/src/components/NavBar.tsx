@@ -188,7 +188,7 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
           </svg>
         </div>
         <div className="flex-1 min-w-0">
-          <div className="font-bold text-[15px] tracking-[0.08em] text-th-text font-mono">CLAW</div>
+          <div className="font-bold text-[15px] tracking-[0.08em] text-th-text font-mono">AGENT BOT</div>
           <div className="flex items-center gap-1.5 mt-0.5">
             {apiConnected ? (
               <>
@@ -308,7 +308,7 @@ export function NavBar() {
               <path d="M2 12l10 5 10-5"/>
             </svg>
           </div>
-          <span className="font-bold text-sm text-th-text tracking-[0.08em] font-mono">CLAW</span>
+          <span className="font-bold text-sm text-th-text tracking-[0.08em] font-mono">AGENT BOT</span>
           <span className={clsx(
             'h-1.5 w-1.5 rounded-full transition-colors flex-shrink-0',
             apiConnected ? 'bg-emerald-500 animate-pulse-online' : 'bg-th-text-3',

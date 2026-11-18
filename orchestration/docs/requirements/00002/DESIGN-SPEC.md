@@ -503,8 +503,8 @@ Context bar 下方分兩列：
 ### Web
 
 1. `src/lib/api.ts` 支援結構化歷史與 Session stats DTO。
-2. `src/pages/claw/ChatPage.tsx` 負責頁面狀態、串流協調與重新載入。
-3. `src/components/claw/AgentExecutionBlocks.tsx` 是即時與歷史共用 renderer，依原始順序呈現 commentary/final text、thinking、tool call/result。
+2. `src/pages/bot/ChatPage.tsx` 負責頁面狀態、串流協調與重新載入。
+3. `src/components/bot/AgentExecutionBlocks.tsx` 是即時與歷史共用 renderer，依原始順序呈現 commentary/final text、thinking、tool call/result。
 4. Session/Agent 切換時，從對應 Agent 的 history endpoint 完整重建畫面。
 5. 頁面 reload、prompt 完成與手動 compaction 完成後刷新 stats。
 

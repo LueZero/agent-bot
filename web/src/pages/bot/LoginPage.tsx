@@ -57,7 +57,7 @@ export default function LoginPage() {
             bg-gradient-to-br from-th-primary to-[var(--th-accent)] shadow-glow-blue">
             <Layers size={26} strokeWidth={1.8} className="text-white" />
           </div>
-          <h1 className="text-2xl font-bold tracking-[0.06em] text-th-text font-mono">CLAW</h1>
+          <h1 className="text-2xl font-bold tracking-[0.06em] text-th-text font-mono">AGENT BOT</h1>
           <div className="flex items-center justify-center gap-2 mt-2">
             <span className="h-px w-8 bg-th-border" />
             <p className="text-[11px] font-medium text-th-text-3 uppercase tracking-[0.18em]">Smart Factory Console</p>

@@ -2,7 +2,7 @@ import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-route
 import { ProtectedRoute } from './components/ProtectedRoute'
 import { NavBar } from './components/NavBar'
 import { ALL_NAV, EXTRA_ROUTES } from './nav'
-import LoginPage from './pages/claw/LoginPage'
+import LoginPage from './pages/bot/LoginPage'
 
 /** App.tsx 內層需要 useLocation，抽出成子元件才能使用 BrowserRouter 提供的 context */
 function ProtectedLayout() {

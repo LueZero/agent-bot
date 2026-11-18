@@ -457,7 +457,7 @@ piSessionFileUpload: async (sessionId: string, file: File, agentId?: string) => 
 },
 ```
 
-`pi/web/src/pages/claw/ChatPage.tsx`：
+`pi/web/src/pages/bot/ChatPage.tsx`：
 
 ```typescript
 // handleFileSelect：有 activeSession 時用 session-bound 路由，帶入 agentId

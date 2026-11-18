@@ -19,7 +19,7 @@ import SchedulerPanel from './SchedulerPanel'
 import {
   AgentExecutionBlocks,
   type LiveExecutionEvent,
-} from '../../components/claw/AgentExecutionBlocks'
+} from '../../components/bot/AgentExecutionBlocks'
 import { useAuth } from '../../context/AuthContext'
 import { useApp } from '../../context/AppContext'
 import clsx from 'clsx'

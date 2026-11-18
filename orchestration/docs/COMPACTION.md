@@ -329,4 +329,4 @@ prompt.routes.ts
 | `container/runner/src/routes/prompt.routes.ts` | `estimatePostCompactionTokens`；攔截 `compaction_end` 計算 `tokensAfter`；組合 stats response |
 | `container/runner/src/services/session-activity.service.ts` | 從 active context 與 JSONL branch 計算工具／回合活動統計 |
 | `container/runner/src/controllers/prompt.controller.ts` | 處理 SSE 事件；`compaction_end` 只 log，send 由 route 負責 |
-| `web/src/pages/claw/ChatPage.tsx` | 接收 SSE 事件；TraceCard；截斷警告；reload 與手動壓縮後刷新 stats |
+| `web/src/pages/bot/ChatPage.tsx` | 接收 SSE 事件；TraceCard；截斷警告；reload 與手動壓縮後刷新 stats |
