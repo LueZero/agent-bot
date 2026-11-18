@@ -1,12 +1,12 @@
 -- ═══════════════════════════════════════════════════════════════════════════
 -- 權限系統 PostgreSQL Schema（RBAC 群組版）
--- Database: agent-bot
+-- Database: agent_bot
 -- 執行方式: psql -h <host> -U postgres -f init-pg.sql
 -- ═══════════════════════════════════════════════════════════════════════════
 
 -- 建立 database（若已存在則跳過）
--- CREATE DATABASE agent-bot;
--- \c agent-bot
+-- CREATE DATABASE agent_bot;
+-- \c agent_bot
 
 -- ═══════════════════════════════════════════════════════════════════════════
 -- 0. 移除舊版 per-user 權限表（升級用；全新安裝無影響）
