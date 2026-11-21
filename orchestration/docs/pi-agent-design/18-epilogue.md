@@ -1,66 +1,79 @@
-# Ch.18 — 採用決策與整體完成定義
+# Ch.18 — 採用決策與完成定義
 
-教學來源：[ch18-epilogue.md](../claude-code-from-source/book/ch18-epilogue.md)
+這篇總結整個系列：哪些教材設計已採用、哪些不該照搬、接下來的優先順序，以及一個 Agent 要符合哪些條件才算「設計完成」。適合規劃後續工作或評估上線準備度的人。
 
-## 本章判定
+對照教材：*claude-code-from-source* Ch.18 Epilogue。
 
-**有條件採用。** 已採用 event/loop、file-based Session、self-describing tools、multi-agent 與 Skills；但不應複製 Claude Code 全部複雜度，也不能把文字規則當成已完成的安全能力。
+## 本篇重點
 
-## 五項架構選擇對照
+- **判定：有條件採用。**
+- 已採用：事件驅動的 Agent 迴圈、檔案式 Session、自我描述的工具、多 Agent 委派、Skills。
+- 不照搬教材的全部複雜度；也不能把「寫在 Prompt 裡的規則」當成已完成的安全能力。
+- 目前定位：受信任內網、受控測試。主要阻擋：工具與使用者隔離、Runner 認證、危險操作核准。
 
-| Claude Code 選擇 | 現況 | 決策 |
+## 設計原則（教材的五項架構選擇）
+
+| 教材選擇 | 本平台現況 | 決策 |
 |---|---|---|
-| Generator/event loop | pi AgentSession events + Runner SSE | 保留；補 typed terminal/lifecycle |
-| File-based memory | 只有 JSONL Session，無跨 Session Memory | Memory 另做 ADR |
-| Self-describing tools | ToolDefinition 有 schema，缺 risk/policy metadata | 擴充 wrapper |
-| Fork agents/cache share | 目前 fresh subagent/A2A | 先量測，再決定 |
-| Hooks over plugins | 有 pi extensions，無 user hook system | 只在有治理需求時導入 |
+| 事件迴圈 | pi `AgentSession` 事件＋Runner SSE | 保留；補有型別的終止與生命週期 |
+| 檔案式記憶 | 只有 Session JSONL，沒有跨 Session 記憶 | 另立決策記錄 |
+| 自我描述的工具 | 工具有 Schema，缺風險與政策資訊 | 擴充包裝層 |
+| Fork 與快取共用 | 目前一律全新 context | 先量測再決定 |
+| Hooks 優於外掛 | 有 pi extension，沒有使用者 Hook | 有治理需求時才導入 |
 
-## 可直接移植的原則
+## pi 框架提供什麼
 
-- 明確 state transition、timeout、retry cap、abort。
-- Tool schema、最小權限、結果預算。
-- Context 分層保護與 Prompt Cache 穩定。
-- Subagent 五維設計。
-- 有界 queue/map/dedup。
-- File-based 可檢查知識。
-- Skills 漸進揭露與 trust snapshot。
-- Remote read/write channel 分離。
+- Agent 迴圈、工具定義、壓縮、重試、Skills 與子代理人；版本固定為 `@earendil-works/pi-*` 0.79.10、`pi-subagents` 0.34.0。
+- 跨主機、委派、檔案交付、Session 管理、權限與並行控制由平台實作。
 
-## 不應直接複製
+## 本平台怎麼用
 
-- 為 terminal UI 打造的 renderer/keybinding，在沒有 TUI 時不必實作。
-- 未證明 provider cache 收益前，不建構複雜 fork。
-- 沒有標準外部工具需求前，不一次支援全部 MCP transports/OAuth。
-- 小規模部署不需完整 swarm/mailbox，但 queue、identity、cancel 仍需硬邊界。
-- 地端模型不應照搬雲端 token cost 假設，需改量測 GPU/queue。
+可以直接沿用的原則：
 
-## 當前設計完成度
+- 明確的狀態轉換、逾時、重試上限與中止。
+- 工具 Schema、最小權限、結果預算。
+- Context 分層保護與 Prompt 穩定前綴。
+- 子代理人的五個設計維度（見 [Ch.08](08-sub-agents.md)）。
+- 有上限的佇列、Map 與去重集合。
+- 可檢查的檔案式知識。
+- Skills 漸進揭露與信任快照。
+- 遠端讀取與寫入通道分離。
 
-- 功能完成度：約 74%。
-- 生產安全完成度：約 43%。
-- 定位：受信任內網、受控 Beta。
-- 主要阻擋：工具／使用者隔離、Runner auth、Session path、危險操作 approval。
+不應直接照搬：
 
-## 擴充決策順序
+- 終端機專用的渲染器與按鍵系統（本平台用 Web 介面）。
+- 在證明模型伺服器快取有收益前，不做複雜的 fork。
+- 沒有外部標準工具需求前，不一次支援所有 MCP 傳輸與 OAuth。
+- 小規模部署不需要完整的群體協作與訊息佇列，但佇列、身分、取消仍要有硬邊界。
+- 地端模型不套用雲端 token 成本假設，改量測 GPU 與排隊。
 
-1. 先關閉 P0：Runner network/auth、Session path、filesystem/secret boundary、approval。
-2. 建立 Agent/Skill/Tool schema 與契約測試。
-3. 收斂 Session lifecycle、concurrency、budget 與 observability。
-4. 修正每個 Agent 的 capability drift。
-5. 再以 ADR 決定 Memory、Fork、MCP、UI/Input。
+## 限制與待補
 
-## Definition of Done
+建議的處理順序：
 
-一個 pi Agent 只有在下列條件全部成立才算設計完成：
+1. 先處理最高風險：Runner 網路與認證、檔案系統與秘密邊界、危險操作核准。
+2. 建立 Agent／Skill／Tool 的 Schema 與契約測試。
+3. 收斂 Session 生命週期、並行、預算與可觀察性。
+4. 修正各 Agent 宣稱能力與實際能力不一致的地方。
+5. 再以決策記錄決定記憶、Fork、MCP、介面與輸入。
 
-- 角色、輸入、輸出、工具、資料、網路、秘密與成本邊界皆在 manifest。
-- 行為提示與程式 enforcement 一致。
-- 讀取、寫入、破壞性與實體控制有不同 policy。
-- Session create/run/compact/delegate/abort/delete 全生命週期可測。
-- 失敗、取消、重試、核准、部分完成都有 typed state。
-- 相關 Skills 所需能力確實存在。
-- 文件指向實際版本及配置，不用 `latest` 或過期範例。
-- 安全、隔離、成本與可觀察性測試進入 CI。
+## 建議方向與驗收
 
-完成以上條件後，才重新評估 production-ready；不是以 Agent 數量或 Skill 數量判定。
+一個 Agent 只有在下列條件全部成立時，才算設計完成：
+
+- 角色、輸入、輸出、工具、資料、網路、秘密與成本邊界都寫在設定檔中。
+- Prompt 描述的行為與程式實際限制一致。
+- 讀取、寫入、破壞性操作與實體控制各有不同的政策。
+- Session 的建立、執行、壓縮、委派、中止、刪除整個生命週期都可測試。
+- 失敗、取消、重試、核准、部分完成都有明確的狀態。
+- Skills 需要的能力確實存在。
+- 文件指向實際的版本與設定，不用 `latest` 或過期範例。
+- 安全、隔離、成本與可觀察性的測試已納入 CI。
+
+達成以上條件後，才重新評估是否可正式上線；判斷依據不是 Agent 或 Skill 的數量。
+
+## 相關文件
+
+- [README](README.md)：系列目錄與閱讀順序
+- [SECURITY.md](../SECURITY.md)：安全邊界
+- [ARCHITECTURE.md](../ARCHITECTURE.md)：整體架構

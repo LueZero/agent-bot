@@ -8,15 +8,24 @@
  * 串流格式：Server-Sent Events (SSE)，每行為 AgentStreamEvent JSON
  */
 
-import { Router } from 'express';
+import { Router, type RequestHandler } from 'express';
 import { z } from 'zod';
 import fetch from 'node-fetch';
 import { getUserId } from '../middleware/auth.js';
 import { A2A_SHARED_SECRET } from '../config.js';
 import { eventLog } from '../logger.js';
 import type { SessionStore } from '../session/session-store.js';
-import type { FileService } from '../files/file-service.js';
-import type { AgentStreamEvent, SessionRecord } from '../types.js';
+import { sharedContainerPath, type FileService } from '../files/file-service.js';
+import type { SessionRecord } from '../types.js';
+import { rejectClosedSession } from './sessions.js';
+import { issueDelegationCapability } from '../orchestrator/delegation-capability.js';
+import { runnerAuthHeaders } from '../utils/runner-auth.js';
+import { nanoid } from 'nanoid';
+import type { Readable } from 'node:stream';
+import { consumeSSE, StreamFailure } from '../utils/sse.js';
+import { failureCode, fetchWithHeaderTimeout, requestLifecycle, RUN_ID_PATTERN } from '../utils/request-lifecycle.js';
+import { withExecutionPolicy, requestPolicy, policyForRun } from '../orchestrator/execution-policy.js';
+import { abortTimeoutMs, heartbeatMs, restrictPolicy, policyRevision, clientBudgets } from '../utils/execution-policy.js';
 
 /** session 所有權檢查：userid 不存在 = 將被 init() 就路過濰的舊 session，拒絕存取（不再用 undefined=allow 遏輯） */
 function sessionBelongsTo(sessionUserId: string | undefined, requestUserId: string): boolean {
@@ -31,9 +40,13 @@ const SendMessageSchema = z.object({
   modelOverride: z.string().optional(),
   /** 如果指定的 agentId 是 participant，則路由到該 participant 的 endpoint */
   agentId: z.string().optional(),
+  runId: z.string().regex(RUN_ID_PATTERN).optional(),
+  deadlineAt: z.number().int().positive().optional(),
+  customInstructions: z.string().optional(),
 });
 
 const SteerSchema = z.object({
+  runId: z.string().regex(RUN_ID_PATTERN),
   sessionId: z.string().min(1),
   message: z.string().min(1),
   agentId: z.string().optional(),
@@ -43,6 +56,7 @@ const AbortSchema = z.object({
   sessionId: z.string().min(1),
   agentId: z.string().optional(),
   reason: z.string().optional(),
+  runId: z.string().regex(RUN_ID_PATTERN),
 });
 
 function getTargetSession(
@@ -72,49 +86,38 @@ async function pipeSSE(
   req: import('express').Request,
   agentId?: string,
 ) {
-  if (!agentResp.ok) {
-    const errText = await agentResp.text();
-    if (!res.writableEnded) {
-      res.write(`data: ${JSON.stringify({ type: 'error', message: errText, sessionId })}\n\n`);
-      res.end();
-    }
-    return;
-  }
-
-  const { Readable } = await import('stream');
-  const body = agentResp.body as any;
-  // node-fetch 對 localhost 可能回傳 Node.js PassThrough（非 Web ReadableStream）
-  const nodeStream = typeof body?.pipe === 'function' ? body : Readable.fromWeb(body);
-  let buffer = '';
+  if (!agentResp.ok) throw new StreamFailure(agentResp.status === 409 ? 'SESSION_BUSY' : 'TARGET_ERROR', await agentResp.text());
+  if (!agentResp.body) throw new StreamFailure('STREAM_INCOMPLETE', 'Missing agent response stream');
+  let terminal: Record<string, unknown> | undefined;
+  let recordedRunId: string | undefined;
 
   // 安全寫入：client 斷線（writableEnded）或底層 socket 錯誤時靜默忽略
   const safeSend = (line: string) => {
-    if (res.writableEnded) return;
-    try { res.write(line); } catch { /* ECONNABORTED/EPIPE: client disconnected */ }
+    if (!res.destroyed && !res.writableEnded) res.write(line);
   };
 
-  nodeStream.on('data', (chunk: Buffer) => {
-    if (res.writableEnded) { nodeStream.destroy(); return; }
-    buffer += chunk.toString();
-    const lines = buffer.split('\n');
-    buffer = lines.pop() ?? '';
-    for (const line of lines) {
-      if (res.writableEnded) break;
-      if (line.startsWith('data: ')) {
-        try {
-          const evt = JSON.parse(line.slice(6)) as AgentStreamEvent;
+  await consumeSSE(agentResp.body as Readable, async evt => {
+          if (evt.type === 'session_start' && typeof evt.runId === 'string' && evt.policy) {
+            const policy = restrictPolicy(requestPolicy(res), evt.policy);
+            evt.client = clientBudgets(requestPolicy(res));
+            await sessionStore.recordRun?.(sessionId, evt.runId, {
+              ...evt, status: 'running', policy, policyRevision: policyRevision(policy),
+            });
+            recordedRunId = evt.runId;
+          }
           // 注入 agentId（若事件本身沒有提供）
           const enriched = agentId && !(evt as any).agentId
             ? { ...evt, agentId }
             : evt;
-          safeSend(`data: ${JSON.stringify(enriched)}\n\n`);
+          if (evt.type === 'done' || evt.type === 'error') terminal = enriched;
+          else safeSend(`data: ${JSON.stringify(enriched)}\n\n`);
           if (evt.type === 'done' && (evt as any).usage) {
             sessionStore.updateUsage(sessionId, agentId ?? '', (evt as any).usage).catch(() => {});
             // LLM 服務無回應時 runner 靜默回傳 in=0 out=0
             // 偵測此狀況並補發 error 事件，讓前端顯示明確錯誤訊息
             const usage = (evt as any).usage as { inputTokens?: number; outputTokens?: number };
             if ((usage.inputTokens ?? 0) === 0 && (usage.outputTokens ?? 0) === 0) {
-              safeSend(`data: ${JSON.stringify({ type: 'error', code: 'LLM_UNAVAILABLE', message: 'AI 服務暫時無法連線，請稍後再試', sessionId })}\n\n`);
+              terminal = { type: 'error', code: 'LLM_UNAVAILABLE', message: 'AI 服務暫時無法連線，請稍後再試', sessionId };
             }
             // 注入 context_usage 事件（讓前端顯示 context 用量進度條）
             // 從 AgentRegistry 取得該代理人的 contextWindow 設定
@@ -129,29 +132,14 @@ async function pipeSSE(
               safeSend(`data: ${JSON.stringify({ type: 'context_usage', tokens: ctxTokens, contextWindow: ctxWindow, percent: ctxPercent, sessionId })}\n\n`);
             }
           }
-        } catch {
-          // 解析失敗則原樣輸出
-          safeSend(line + '\n\n');
-        }
-      }
-    }
   });
-
-  nodeStream.on('end', () => { if (!res.writableEnded) res.end(); });
-  nodeStream.on('error', (err: Error) => {
-    if (!res.writableEnded) {
-      safeSend(`data: ${JSON.stringify({ type: 'error', message: err.message, sessionId })}\n\n`);
-      res.end();
-    }
-  });
-  // 安全網：destroy() 只觸發 close 事件（不一定觸發 end/error），確保 res.end() 被呼叫
-  nodeStream.on('close', () => { if (!res.writableEnded) res.end(); });
-
-  // client 斷線（瀏覽器關閉/重整）→ 銷毀上游 stream，釋放 runner 資源
-  req.on('close', () => nodeStream.destroy());
-
-  // socket error（ECONNABORTED 等）→ 確保 stream 同步清除，不留 zombie 連線
-  res.socket?.on('error', () => { nodeStream.destroy(); });
+  if (terminal && recordedRunId) {
+    await sessionStore.finishRun?.(sessionId, recordedRunId, terminal.type === 'done'
+      ? { status: 'done' }
+      : { status: 'error', errorCode: String(terminal.code ?? 'MODEL_ERROR'), errorMessage: String(terminal.message ?? '') })
+      .catch(error => eventLog.error('run:record', `${sessionId}/${recordedRunId}: ${String(error)}`));
+  }
+  if (terminal) safeSend(`data: ${JSON.stringify(terminal)}\n\n`);
 }
 
 export function buildMessagesRouter(
@@ -164,9 +152,9 @@ export function buildMessagesRouter(
    * POST /api/messages/send
    * 轉發到 agent endpoint 的 /sessions/:id/prompt/stream，回傳 SSE 串流
    */
-  router.post('/send', async (req, res) => {
+  const forwardInteractive = (kind: 'prompt' | 'compaction'): RequestHandler => async (req, res) => {
     const userId = getUserId(req);
-    const parsed = SendMessageSchema.safeParse(req.body);
+    const parsed = SendMessageSchema.safeParse(kind === 'compaction' ? { ...req.body, message: 'Compact context' } : req.body);
     if (!parsed.success) {
       return res.status(400).json({ error: parsed.error.message });
     }
@@ -183,135 +171,111 @@ export function buildMessagesRouter(
     if (!targetSession || !sessionBelongsTo(targetSession.userId, userId)) {
       return res.status(404).json({ error: `Session participant not found: ${requestAgentId}` });
     }
+    if (targetSession.mode !== 'direct' || targetSession.legacySharedSession) {
+      return res.status(403).json({ error: 'Delegated sessions are read-only' });
+    }
+    if (rejectClosedSession(targetSession, res)) return;
     const effectiveEndpoint = targetSession.agentEndpoint;
     const effectiveAgentId = targetSession.agentId;
     const remoteAgentId = getRemoteAgentId(req, targetSession);
+    const runId = parsed.data.runId ?? nanoid();
+    const policy = requestPolicy(res);
+    const deadlineAt = Math.min(parsed.data.deadlineAt ?? Infinity, Date.now() + policy.runTimeoutMs, kind === 'compaction' ? Date.now() + policy.compactionTimeoutMs : Infinity);
+    const lifetime = requestLifecycle(res, deadlineAt);
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Run-Id', runId);
     res.flushHeaders();
 
-    // 轉發到遠端 Orchestrator（用同一 sessionId）
-    if (targetSession.remoteOrchestrator) {
-      const remoteAbort = new AbortController();
-      const remoteConnectTimer = setTimeout(() => remoteAbort.abort(), 45_000);
-      try {
-        // 遠端 session 的 attachmentIds 已是遠端的 fileId（小客端上傳時 proxy 到遠端並回傳遠端 ID）
-        const sendBody = JSON.stringify({
-          sessionId,
-          message,
-          attachmentIds: (attachmentIds && attachmentIds.length > 0) ? attachmentIds : undefined,
-          modelOverride,
-          agentId: remoteAgentId,
+    const remote = targetSession.remoteOrchestrator;
+    const base = remote ?? effectiveEndpoint;
+    const headers = remote
+      ? { 'Content-Type': 'application/json', 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId }
+      : runnerAuthHeaders({
+          'Content-Type': 'application/json',
+          'X-Delegation-Capability': issueDelegationCapability({ sessionId, agentId: effectiveAgentId, userId, runId, deadlineAt }),
         });
-        const remoteHeaders = { 'Content-Type': 'application/json', 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId };
-        let resp = await fetch(`${targetSession.remoteOrchestrator}/api/messages/send`, {
-          method: 'POST',
-          headers: remoteHeaders,
-          body: sendBody,
-          signal: remoteAbort.signal,
-        });
-        clearTimeout(remoteConnectTimer);
-        // Auto-heal：遠端 Orchestrator 重啟後 session 可能從 sessions.json 遺失
-        // 嘗試在遠端重建 session 後重試
-        if (resp.status === 404) {
-          const recoverResp = await fetch(`${targetSession.remoteOrchestrator}/api/sessions`, {
-            method: 'POST',
-            headers: remoteHeaders,
-            body: JSON.stringify({ agentId: remoteAgentId, sessionId }),
-          });
-          if (recoverResp.ok || recoverResp.status === 201) {
-            eventLog.heal(sessionId, 'remote');
-            resp = await fetch(`${targetSession.remoteOrchestrator}/api/messages/send`, {
-              method: 'POST',
-              headers: remoteHeaders,
-              body: sendBody,
-            });
-          }
-        }
-        return pipeSSE(resp, sessionId, res, sessionStore, req, effectiveAgentId);
-      } catch (err: any) {
-        clearTimeout(remoteConnectTimer);
-        const errMsg: string = (err as Error).message ?? String(err);
-        const isTimeout = (err as Error).name === 'AbortError';
-        const isConnRefused = errMsg.includes('ECONNREFUSED') || errMsg.includes('ENOTFOUND') || errMsg.includes('ECONNRESET');
-        const friendlyMsg = isTimeout
-          ? '遠端 Orchestrator 連線逾時，請確認服務是否正在執行'
-          : isConnRefused
-            ? `遠端 Orchestrator 無法連線（${targetSession.remoteOrchestrator}），請確認服務是否已啟動`
-            : errMsg;
-        res.write(`data: ${JSON.stringify({ type: 'error', message: friendlyMsg, sessionId })}\n\n`);
-        return res.end();
+    const heartbeat = setInterval(() => {
+      if (!res.destroyed && !res.writableEnded) res.write(': heartbeat\n\n');
+    }, heartbeatMs(policy));
+    let dispatched = false;
+    try {
+      if (!base) throw new StreamFailure('TARGET_UNAVAILABLE', 'No agent endpoint configured');
+      const attachments = remote ? undefined : await Promise.all((attachmentIds ?? []).map(async fileId => {
+        const { record } = await fileService.readFile(fileId, userId, sessionId);
+        if (record.uploadedBy !== userId) throw new StreamFailure('ATTACHMENT_FAILED', 'Attachment belongs to another user');
+        return { fileId, containerPath: sharedContainerPath(record.storagePath), originalName: record.originalName, mimeType: record.mimeType };
+      }));
+      const payload = kind === 'compaction'
+        ? { customInstructions: parsed.data.customInstructions }
+        : { message, attachmentIds, modelOverride, attachments };
+      const body = JSON.stringify({
+        ...payload, sessionId, agentId: remote ? remoteAgentId : effectiveAgentId,
+        runId, traceId: runId, deadlineAt, executionPolicy: policy,
+      });
+      const url = remote ? `${base}/api/messages/${kind === 'prompt' ? 'send' : 'compact'}` : `${base}/sessions/${sessionId}/${kind === 'prompt' ? 'prompt' : 'compact'}/stream`;
+      const dispatch = () => {
+        lifetime.signal.throwIfAborted();
+        dispatched = true;
+        return fetchWithHeaderTimeout(url, { method: 'POST', headers, body }, lifetime.signal, policy.connectTimeoutMs);
+      };
+      let response = await dispatch();
+      if (response.status === 404) {
+        dispatched = false;
+        await response.text();
+        const recovery = await fetchWithHeaderTimeout(remote ? `${base}/api/sessions` : `${base}/sessions`, {
+          method: 'POST', headers,
+          body: JSON.stringify(remote ? { agentId: remoteAgentId, sessionId } : { sessionId, userId, mode: 'direct' }),
+        }, lifetime.signal, policy.connectTimeoutMs);
+        if (!recovery.ok) throw new StreamFailure('SESSION_RECOVERY_FAILED', `Session recovery failed: HTTP ${recovery.status} ${await recovery.text()}`);
+        await recovery.text();
+        eventLog.heal(sessionId, remote ? 'remote' : 'local');
+        response = await dispatch();
       }
-    }
-
-    // 準備本機附件
-    const attachments = await Promise.all(
-      (attachmentIds ?? []).map(async (fileId) => {
-        const meta = fileService.getMetadata(fileId);
-        if (!meta) return null;
-        return { fileId, containerPath: `/shared/${meta.storagePath}`, originalName: meta.originalName, mimeType: meta.mimeType };
-      }),
-    ).then((a) => a.filter(Boolean));
-
-    // 轉發到本機 Agent HTTP Runner（主 runner 或 participant runner）
-    if (effectiveEndpoint) {
-      // 45 秒連線逾時：防止代理人容器閒置/冷啟動時 fetch 無限等待導致前端 sending 僵死
-      const agentAbort = new AbortController();
-      const agentConnectTimer = setTimeout(() => agentAbort.abort(), 45_000);
-      try {
-        let resp = await fetch(`${effectiveEndpoint}/sessions/${sessionId}/prompt/stream`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message, attachments }),
-          signal: agentAbort.signal,
-        });
-        clearTimeout(agentConnectTimer); // 已取得回應標頭，清除連線逾時計時器
-        // Auto-heal：Runner 重啟後 session 不在記憶體中（或 JSONL 遺失）→ 404
-        // 自動重建 session 後重試，使用者可繼續對話（歷史從 JSONL 還原或重新開始）
-        if (resp.status === 404) {
-          const recoverResp = await fetch(`${effectiveEndpoint}/sessions`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ sessionId, userId: session.userId ?? 'anonymous' }),
+      if (!response.ok) dispatched = false;
+      await pipeSSE(response, sessionId, res, sessionStore, req, effectiveAgentId);
+      dispatched = false;
+    } catch (error) {
+      const code = failureCode(error, lifetime.signal);
+      let stopConfirmed: boolean | undefined;
+      // A refused/unresolved connection never reached the target, so there is nothing to stop.
+      if (dispatched && base && code !== 'TARGET_UNAVAILABLE') {
+        try {
+          const response = await fetch(remote ? `${base}/api/messages/abort` : `${base}/sessions/${sessionId}/abort`, {
+            method: 'POST', headers,
+            body: JSON.stringify({ sessionId, agentId: remoteAgentId, runId, reason: code }),
+            signal: AbortSignal.timeout(abortTimeoutMs(policy, remote ? 2 : 1)),
           });
-          if (recoverResp.ok) {
-            eventLog.heal(sessionId, 'local');
-            resp = await fetch(`${effectiveEndpoint}/sessions/${sessionId}/prompt/stream`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ message, attachments }),
-            });
-          }
+          const stopped = await response.json() as { stopped?: boolean };
+          stopConfirmed = response.status === 200 && stopped.stopped === true;
+        } catch (abortError) {
+          stopConfirmed = false;
+          eventLog.error('prompt:abort', `${sessionId}/${runId}: ${String(abortError)}`);
         }
-        // Runner 並發保護：session 正在處理中 → 409 SESSION_BUSY
-        // agent_end 事件觸發後 session.prompt() 仍可能尚未 resolve（底層清理延遲），
-        // 此時送入新訊息會觸發 library 的 "already processing" guard。
-        // Runner 已在 SSE headers 送出前回傳 409，此處轉為友善的 SSE error 事件。
-        if (resp.status === 409) {
-          res.write(`data: ${JSON.stringify({ type: 'error', code: 'SESSION_BUSY', message: 'Agent 正在處理前一則訊息，請稍後再試', sessionId })}\n\n`);
-          return res.end();
-        }
-        return pipeSSE(resp, sessionId, res, sessionStore, req, effectiveAgentId);
-      } catch (err: any) {
-        clearTimeout(agentConnectTimer);
-        const errMsg: string = (err as Error).message ?? String(err);
-        const isTimeout = (err as Error).name === 'AbortError';
-        const isConnRefused = errMsg.includes('ECONNREFUSED') || errMsg.includes('ENOTFOUND') || errMsg.includes('ECONNRESET');
-        const friendlyMsg = isTimeout
-          ? '代理人連線逾時（45 秒），代理人可能正在啟動中，請稍後重試'
-          : isConnRefused
-            ? `代理人容器無法連線（${effectiveEndpoint}），請確認服務是否已啟動`
-            : errMsg;
-        res.write(`data: ${JSON.stringify({ type: 'error', message: friendlyMsg, sessionId })}\n\n`);
-        return res.end();
       }
+      const message = code === 'TIMEOUT' ? '工作執行逾時，已要求停止目前處理'
+        : code === 'STREAM_INCOMPLETE' ? '串流在工作完成前中斷，請確認執行狀態後接續'
+        : code === 'SESSION_BUSY' ? 'Agent 正在處理前一則訊息，請稍後再試'
+        : code === 'TARGET_UNAVAILABLE' ? '代理人服務目前無法連線，請稍後再試'
+        : error instanceof Error ? error.message : String(error);
+      eventLog.error('prompt:transport', `${sessionId}/${runId} ${code}: ${String(error)}`);
+      if (stopConfirmed) {
+        await sessionStore.finishRun?.(sessionId, runId, { status: 'error', errorCode: code, errorMessage: message })
+          .catch(recordError => eventLog.error('run:record', `${sessionId}/${runId}: ${String(recordError)}`));
+      }
+      if (!res.destroyed && !res.writableEnded) {
+        res.write(`data: ${JSON.stringify({ type: 'error', code, message, sessionId, runId, stopConfirmed })}\n\n`);
+      }
+    } finally {
+      clearInterval(heartbeat);
+      lifetime.dispose();
+      if (!res.destroyed && !res.writableEnded) res.end();
     }
-
-    res.write(`data: ${JSON.stringify({ type: 'error', message: 'No agent endpoint configured for this session', sessionId })}\n\n`);
-    res.end();
-  });
+  };
+  router.post('/send', withExecutionPolicy, forwardInteractive('prompt'));
+  router.post('/compact', withExecutionPolicy, forwardInteractive('compaction'));
 
   /**
    * POST /api/messages/abort
@@ -321,7 +285,7 @@ export function buildMessagesRouter(
     const parsed = AbortSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.message });
 
-    const { sessionId, agentId: requestAgentId, reason } = parsed.data;
+    const { sessionId, agentId: requestAgentId, reason, runId } = parsed.data;
     const session = sessionStore.get(sessionId);
     if (!session || !sessionBelongsTo(session.userId, userId)) return res.status(404).json({ error: 'Session not found' });
 
@@ -329,17 +293,22 @@ export function buildMessagesRouter(
     if (!targetSession || !sessionBelongsTo(targetSession.userId, userId)) {
       return res.status(404).json({ error: `Session participant not found: ${requestAgentId}` });
     }
+    if (targetSession.mode !== 'direct' || targetSession.legacySharedSession) {
+      return res.status(403).json({ error: 'Delegated sessions are read-only' });
+    }
 
     if (targetSession.remoteOrchestrator) {
       try {
+        const policy = await policyForRun(sessionStore, sessionId, runId);
         const remoteAgentId = getRemoteAgentId(req, targetSession);
         const resp = await fetch(`${targetSession.remoteOrchestrator}/api/messages/abort`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId },
-          body: JSON.stringify({ sessionId, agentId: remoteAgentId, reason }),
+          body: JSON.stringify({ sessionId, agentId: remoteAgentId, reason, runId }),
+          signal: AbortSignal.timeout(abortTimeoutMs(policy, 2)),
         });
         if (!resp.ok) return res.status(resp.status).json({ error: await resp.text() });
-        return res.json(await resp.json());
+        return res.status(resp.status).json(await resp.json());
       } catch (err: any) {
         return res.status(502).json({ error: err.message });
       }
@@ -349,27 +318,27 @@ export function buildMessagesRouter(
     if (!endpoint) return res.status(400).json({ error: 'No agent endpoint configured for this session' });
 
     try {
+      const policy = await policyForRun(sessionStore, sessionId, runId);
       const resp = await fetch(`${endpoint}/sessions/${sessionId}/abort`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ reason: reason ?? 'user_abort' }),
+        headers: runnerAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ reason: reason ?? 'user_abort', runId }),
+        signal: AbortSignal.timeout(abortTimeoutMs(policy)),
       });
       if (!resp.ok) return res.status(resp.status).json({ error: await resp.text() });
-      return res.json(await resp.json());
+      return res.status(resp.status).json(await resp.json());
     } catch (err: any) {
       return res.status(502).json({ error: err.message });
     }
   });
 
-  /**
-   * POST /api/messages/steer
-   */
-  router.post('/steer', async (req, res) => {
+  for (const action of ['steer', 'follow-up'] as const) {
+  router.post(`/${action}`, async (req, res) => {
     const userId = getUserId(req);
     const parsed = SteerSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: parsed.error.message });
 
-    const { sessionId, message, agentId: requestAgentId } = parsed.data;
+    const { sessionId, message, runId, agentId: requestAgentId } = parsed.data;
     const session = sessionStore.get(sessionId);
     if (!session || !sessionBelongsTo(session.userId, userId)) return res.status(404).json({ error: 'Session not found' });
 
@@ -377,147 +346,36 @@ export function buildMessagesRouter(
     if (!targetSession || !sessionBelongsTo(targetSession.userId, userId)) {
       return res.status(404).json({ error: `Session participant not found: ${requestAgentId}` });
     }
-
-    if (targetSession.remoteOrchestrator) {
-      try {
-        const remoteAgentId = getRemoteAgentId(req, targetSession);
-        const resp = await fetch(`${targetSession.remoteOrchestrator}/api/messages/steer`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId },
-          body: JSON.stringify({ sessionId, message, agentId: remoteAgentId }),
-        });
-        return res.json({ ok: resp.ok });
-      } catch (err: any) {
-        return res.status(502).json({ error: err.message });
-      }
+    if (targetSession.mode !== 'direct' || targetSession.legacySharedSession) {
+      return res.status(403).json({ error: 'Delegated sessions are read-only' });
     }
+    if (rejectClosedSession(targetSession, res)) return;
 
-    if (targetSession.agentEndpoint) {
-      try {
-        const resp = await fetch(`${targetSession.agentEndpoint}/sessions/${sessionId}/steer`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message }),
-        });
-        return res.json({ ok: resp.ok });
-      } catch (err: any) {
-        return res.status(502).json({ error: err.message });
-      }
+    const remote = targetSession.remoteOrchestrator;
+    const base = remote ?? targetSession.agentEndpoint;
+    if (!base) return res.status(503).json({ error: 'Agent endpoint unavailable' });
+    let lifetime: ReturnType<typeof requestLifecycle> | undefined;
+    try {
+      const policy = await policyForRun(sessionStore, sessionId, runId);
+      lifetime = requestLifecycle(res, Date.now() + policy.connectTimeoutMs);
+      const response = await fetch(remote ? `${base}/api/messages/${action}` : `${base}/sessions/${sessionId}/${action}`, {
+        method: 'POST',
+        headers: remote
+          ? { 'Content-Type': 'application/json', 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId }
+          : runnerAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ sessionId, message, runId, agentId: getRemoteAgentId(req, targetSession) }),
+        signal: lifetime.signal,
+      });
+      if (!response.ok) return res.status(response.status).json({ error: await response.text(), code: 'CONTROL_REJECTED', runId });
+      return res.json(await response.json());
+    } catch (error) {
+      eventLog.error('prompt:control', `${sessionId}/${runId}: ${String(error)}`);
+      if (!res.destroyed) res.status(502).json({ error: String(error), code: failureCode(error, lifetime?.signal), runId });
+    } finally {
+      lifetime?.dispose();
     }
-
-    res.status(400).json({ error: 'No agent endpoint configured for this session' });
   });
-
-  /**
-   * POST /api/messages/follow-up
-   */
-  router.post('/follow-up', async (req, res) => {
-    const userId = getUserId(req);
-    const parsed = SteerSchema.safeParse(req.body);
-    if (!parsed.success) return res.status(400).json({ error: parsed.error.message });
-
-    const { sessionId, message, agentId: requestAgentId } = parsed.data;
-    const session = sessionStore.get(sessionId);
-    if (!session || !sessionBelongsTo(session.userId, userId)) return res.status(404).json({ error: 'Session not found' });
-
-    const targetSession = getTargetSession(sessionStore, session, requestAgentId);
-    if (!targetSession || !sessionBelongsTo(targetSession.userId, userId)) {
-      return res.status(404).json({ error: `Session participant not found: ${requestAgentId}` });
-    }
-
-    if (targetSession.remoteOrchestrator) {
-      try {
-        const remoteAgentId = getRemoteAgentId(req, targetSession);
-        const resp = await fetch(`${targetSession.remoteOrchestrator}/api/messages/follow-up`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId },
-          body: JSON.stringify({ sessionId, message, agentId: remoteAgentId }),
-        });
-        return res.json({ ok: resp.ok });
-      } catch (err: any) {
-        return res.status(502).json({ error: err.message });
-      }
-    }
-
-    if (targetSession.agentEndpoint) {
-      try {
-        const resp = await fetch(`${targetSession.agentEndpoint}/sessions/${sessionId}/follow-up`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message }),
-        });
-        return res.json({ ok: resp.ok });
-      } catch (err: any) {
-        return res.status(502).json({ error: err.message });
-      }
-    }
-
-    res.status(400).json({ error: 'No agent endpoint configured for this session' });
-  });
-
-  /**
-   * POST /api/messages/compact
-   * 手動觸發 context 壓縮，SSE 串流回傳 compaction_start / compaction_end / done
-   */
-  router.post('/compact', async (req, res) => {
-    const userId = getUserId(req);
-    const parsed = z.object({
-      sessionId: z.string().min(1),
-      agentId: z.string().optional(),
-      customInstructions: z.string().optional(),
-    }).safeParse(req.body);
-    if (!parsed.success) return res.status(400).json({ error: parsed.error.message });
-
-    const { sessionId, agentId: requestAgentId, customInstructions } = parsed.data;
-    const session = sessionStore.get(sessionId);
-    if (!session || !sessionBelongsTo(session.userId, userId)) return res.status(404).json({ error: 'Session not found' });
-
-    const targetSession = getTargetSession(sessionStore, session, requestAgentId);
-    if (!targetSession || !sessionBelongsTo(targetSession.userId, userId)) {
-      return res.status(404).json({ error: `Session participant not found: ${requestAgentId}` });
-    }
-
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-    res.flushHeaders();
-
-    const sendErr = (msg: string) => {
-      res.write(`data: ${JSON.stringify({ type: 'error', message: msg, sessionId })}\n\n`);
-      res.end();
-    };
-
-    if (targetSession.remoteOrchestrator) {
-      try {
-        const remoteAgentId = getRemoteAgentId(req, targetSession);
-        const resp = await fetch(`${targetSession.remoteOrchestrator}/api/messages/compact`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId },
-          body: JSON.stringify({ sessionId, agentId: remoteAgentId, customInstructions }),
-        });
-        return pipeSSE(resp, sessionId, res, sessionStore, req, targetSession.agentId);
-      } catch (err: any) {
-        return sendErr(err.message);
-      }
-    }
-
-    const effectiveEndpoint = targetSession.agentEndpoint;
-
-    if (effectiveEndpoint) {
-      try {
-        const resp = await fetch(`${effectiveEndpoint}/sessions/${sessionId}/compact/stream`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ customInstructions }),
-        });
-        return pipeSSE(resp, sessionId, res, sessionStore, req, targetSession.agentId);
-      } catch (err: any) {
-        return sendErr(err.message);
-      }
-    }
-
-    sendErr('No agent endpoint configured for this session');
-  });
+  }
 
   return router;
 }

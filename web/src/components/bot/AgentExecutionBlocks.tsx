@@ -12,10 +12,11 @@ import {
 } from 'lucide-react'
 import clsx from 'clsx'
 import type { ChatMessage, HistoryContentBlock } from '../../lib/api'
+import { delegationDisplayName } from '../../lib/delegation'
 
 export interface LiveExecutionEvent {
   id: string
-  type: 'thinking' | 'commentary' | 'final' | 'toolCall' | 'toolResult' | 'delegate' | 'compaction'
+  type: 'thinking' | 'commentary' | 'final' | 'toolCall' | 'toolResult' | 'delegate' | 'compaction' | 'retry'
   name: string
   content?: string
   input?: Record<string, unknown>
@@ -74,6 +75,14 @@ type ExecutionItem =
       content?: string
       tokensBefore?: number
       tokensAfter?: number
+      active?: boolean
+      isError?: boolean
+    }
+  | {
+      id: string
+      type: 'retry'
+      name: string
+      content?: string
       active?: boolean
       isError?: boolean
     }
@@ -207,13 +216,11 @@ function historyItems(message: ChatMessage): ExecutionItem[] {
       const args = block.arguments && typeof block.arguments === 'object'
         ? block.arguments as Record<string, unknown>
         : undefined
-      const delegateName = name === 'delegate_agent'
-        ? String(args?.toAgentId ?? args?.agentId ?? name)
-        : name
+      const delegateName = delegationDisplayName(name, args)
       return {
         id,
-        type: name === 'delegate_agent' ? 'delegate' : 'toolCall',
-        name: delegateName,
+        type: delegateName ? 'delegate' : 'toolCall',
+        name: delegateName ?? name,
         input: block.arguments,
       }
     }
@@ -251,6 +258,16 @@ function liveItems(events: LiveExecutionEvent[], isLive: boolean): ExecutionItem
         content: event.content,
         tokensBefore: event.tokensBefore,
         tokensAfter: event.tokensAfter,
+        isError: event.isError,
+        active,
+      }
+    }
+    if (event.type === 'retry') {
+      return {
+        id: event.id,
+        type: 'retry',
+        name: event.name,
+        content: event.content,
         isError: event.isError,
         active,
       }
@@ -329,6 +346,7 @@ export function AgentExecutionBlocks({
 
         if (item.type === 'toolCall' || item.type === 'delegate') {
           const isDelegate = item.type === 'delegate'
+          const progress = item.content?.trim()
           return (
             <CollapsibleBlock
               key={item.id}
@@ -336,14 +354,16 @@ export function AgentExecutionBlocks({
                 ? <Bot size={13} className="text-sky-500" />
                 : <Wrench size={13} className="text-amber-500" />}
               title={isDelegate ? `委派 · ${item.name}` : `呼叫工具 · ${item.name}`}
-              summary={item.content ? oneLine(item.content) : toolArgumentSummary(item.input)}
+              summary={progress
+                ? oneLine(progress.split('\n').filter(line => line.trim()).pop() ?? progress)
+                : toolArgumentSummary(item.input)}
               active={item.active}
-              defaultExpanded={item.type === 'delegate' && item.active && Boolean(item.content)}
+              defaultExpanded={item.type === 'delegate' && item.active}
             >
               <div className="space-y-2">
-                {item.content && (
+                {progress && (
                   <p className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words text-[11px] leading-relaxed text-th-text-2">
-                    {item.content}
+                    {progress}
                   </p>
                 )}
                 <JsonValue value={item.input} />
@@ -402,6 +422,21 @@ export function AgentExecutionBlocks({
                 {tokenSummary && <p className="font-mono">{tokenSummary}</p>}
                 {item.content && <p className="whitespace-pre-wrap break-words">{item.content}</p>}
               </div>
+            </CollapsibleBlock>
+          )
+        }
+
+        if (item.type === 'retry') {
+          return (
+            <CollapsibleBlock
+              key={item.id}
+              icon={<AlertCircle size={13} className={item.isError ? 'text-red-500' : 'text-amber-500'} />}
+              title={item.name}
+              summary={item.content ? oneLine(item.content) : undefined}
+              active={item.active}
+              tone={item.isError ? 'error' : 'normal'}
+            >
+              {item.content && <p className="whitespace-pre-wrap break-words text-[11px] text-th-text-2">{item.content}</p>}
             </CollapsibleBlock>
           )
         }

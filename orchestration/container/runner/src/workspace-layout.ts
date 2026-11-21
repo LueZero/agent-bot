@@ -13,6 +13,9 @@ import { WORKSPACE_BASE } from './config.js';
 
 const WRITABLE_DIRECTORIES = ['output', 'files', 'temp'] as const;
 const RESERVED_NAMES = new Set<string>(WRITABLE_DIRECTORIES);
+/** Runner-internal pi-subagents state inside the per-user dir; hidden from workspace listings. */
+export const SUBAGENT_STATE_DIR = '.pi-subagents';
+const SUBAGENT_ARTIFACT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 export function safeUserId(userId: string): string {
   return userId.replace(/[^a-zA-Z0-9_-]/g, '_') || 'anonymous';
@@ -133,5 +136,30 @@ export async function ensureUserAgentDir(
     );
   }
 
+  await pruneSubagentArtifacts(targetRoot);
   return targetRoot;
+}
+
+/**
+ * pi-subagents keeps project artifacts under `<cwd>/.pi-subagents/artifacts`
+ * and never prunes them. Managed foreground runs disable artifacts; explicit
+ * background runs still write there, so apply the upstream 7-day retention.
+ */
+async function pruneSubagentArtifacts(targetRoot: string, now = Date.now()): Promise<void> {
+  const cutoff = now - SUBAGENT_ARTIFACT_RETENTION_MS;
+  const walk = async (dir: string): Promise<void> => {
+    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      const entryPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(entryPath);
+        const stat = await fs.stat(entryPath).catch(() => null);
+        if (stat && stat.mtimeMs < cutoff) await fs.rmdir(entryPath).catch(() => undefined);
+      } else if (entry.isFile()) {
+        const stat = await fs.stat(entryPath).catch(() => null);
+        if (stat && stat.mtimeMs < cutoff) await fs.rm(entryPath, { force: true }).catch(() => undefined);
+      }
+    }
+  };
+  await walk(path.join(targetRoot, SUBAGENT_STATE_DIR, 'artifacts'));
 }

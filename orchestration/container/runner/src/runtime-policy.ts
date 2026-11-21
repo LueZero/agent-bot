@@ -90,7 +90,7 @@ export function repeatedCallPattern(keys: string[]): { patternLength: number; re
   return null;
 }
 
-export function beginPromptRun(entry: PromptRunHolder, prompt = ''): void {
+export function beginPromptRun(entry: PromptRunHolder, prompt = '', delegatedRun = false): void {
   const taskMode = classifyTaskMode(prompt);
   const verificationExpected = expectsProjectVerification(prompt);
   entry.promptRun = {
@@ -108,7 +108,7 @@ export function beginPromptRun(entry: PromptRunHolder, prompt = ''): void {
     recentCallKeys: [],
     loopRecoveryBlockedKeys: [],
     loopRecoveryViolations: 0,
-    response: createResponseRunState(prompt),
+    response: createResponseRunState(delegatedRun),
   };
 }
 

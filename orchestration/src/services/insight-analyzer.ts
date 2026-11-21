@@ -16,6 +16,9 @@
 
 import fetch from 'node-fetch';
 import { A2A_SHARED_SECRET } from '../config.js';
+import { runnerAuthHeaders } from '../utils/runner-auth.js';
+import { readNodePolicy } from '../orchestrator/execution-policy.js';
+import { abortTimeoutMs } from '../utils/execution-policy.js';
 import type { SessionRecord } from '../types.js';
 import type { AgentTranscript, InsightAnalysisResult } from './insight-types.js';
 
@@ -94,8 +97,9 @@ function extractJson(text: string): unknown {
 async function fetchMessagesFromRunner(endpoint: string, sessionId: string): Promise<unknown[]> {
   const resp = await fetch(
     `${endpoint}/sessions/${sessionId}/messages`,
-    { signal: AbortSignal.timeout(10_000) },
+    { headers: runnerAuthHeaders(), signal: AbortSignal.timeout(readNodePolicy().connectTimeoutMs) },
   );
+  if (resp.status === 401 || resp.status === 403) throw new Error(`Runner rejected transcript request: HTTP ${resp.status}`);
   if (!resp.ok) return [];
   const data = await resp.json() as any;
   return Array.isArray(data) ? data : (data.messages ?? []);
@@ -114,9 +118,10 @@ async function fetchMessagesFromRemote(
         'X-A2A-Secret': A2A_SHARED_SECRET,
         'X-Forwarded-User': userId,
       },
-      signal: AbortSignal.timeout(10_000),
+      signal: AbortSignal.timeout(readNodePolicy().connectTimeoutMs),
     },
   );
+  if (resp.status === 401 || resp.status === 403) throw new Error(`Remote Orchestrator rejected transcript request: HTTP ${resp.status}`);
   if (!resp.ok) return [];
   const data = await resp.json() as any;
   return Array.isArray(data) ? data : (data.messages ?? []);
@@ -153,9 +158,9 @@ function formatTranscript(messages: unknown[]): string {
 async function createTempSession(endpoint: string, sessionId: string, userId: string): Promise<void> {
   const resp = await fetch(`${endpoint}/sessions`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: runnerAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ sessionId, userId }),
-    signal: AbortSignal.timeout(10_000),
+    signal: AbortSignal.timeout(readNodePolicy().connectTimeoutMs),
   });
   if (!resp.ok) throw new Error(`Failed to create temp session: ${resp.status}`);
 }
@@ -168,7 +173,9 @@ async function deleteTempSession(endpoint: string, sessionId: string): Promise<v
   try {
     const resp = await fetch(`${endpoint}/sessions/${sessionId}`, {
       method: 'DELETE',
-      signal: AbortSignal.timeout(8_000),
+      headers: runnerAuthHeaders(),
+      // Deletion may first stop an unfinished analysis prompt.
+      signal: AbortSignal.timeout(readNodePolicy().connectTimeoutMs + abortTimeoutMs(readNodePolicy())),
     });
     if (!resp.ok) {
       console.warn(`[InsightAnalyzer] Temp session DELETE returned ${resp.status} for ${sessionId}`);
@@ -182,9 +189,10 @@ async function deleteTempSession(endpoint: string, sessionId: string): Promise<v
 async function sendPrompt(endpoint: string, sessionId: string, prompt: string): Promise<string> {
   const resp = await fetch(`${endpoint}/sessions/${sessionId}/prompt`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: runnerAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ message: prompt }),
-    signal: AbortSignal.timeout(60_000),
+    // The Runner bounds the Run itself; allow its stop confirmation to arrive.
+    signal: AbortSignal.timeout(readNodePolicy().runTimeoutMs + abortTimeoutMs(readNodePolicy())),
   });
   if (!resp.ok) throw new Error(`Prompt failed: ${resp.status}`);
   const data = await resp.json() as any;
@@ -255,12 +263,13 @@ export class InsightAnalyzer {
 
     const tempId = `insight-tmp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     progress(`建立分析 session 中...`);
-    await createTempSession(mainEndpoint, tempId, userId);
 
     // ── Step 3：依序對每個 Agent 做片段分析 ──────────────────────────
     const partialResults: Array<{ agentId: string; raw: string; parsed: unknown }> = [];
 
     try {
+      // Inside try: a create that times out may still finish on the Runner, so it is deleted too.
+      await createTempSession(mainEndpoint, tempId, userId);
       for (const t of validTranscripts) {
         progress(`分析 ${t.agentId} 的對話片段（${partialResults.length + 1}/${validTranscripts.length}）...`);
         try {

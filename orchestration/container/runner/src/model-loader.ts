@@ -17,6 +17,7 @@
  */
 import os from 'os';
 import path from 'path';
+import fs from 'fs/promises';
 import { getModel } from '@earendil-works/pi-ai';
 import { AuthStorage, ModelRegistry } from '@earendil-works/pi-coding-agent';
 import type { AgentConfig } from './agent-config.js';
@@ -66,37 +67,105 @@ export function buildModelRegistry(auth: AuthStorage): ModelRegistry {
   return ModelRegistry.create(auth);
 }
 
+/** Model fields shared by the in-process session and pi-subagents child processes. */
+function localModelDefinition(config: AgentConfig) {
+  // reasoning: true 表示此模型支援 thinking 模式。
+  // 設為 true 後，pi SDK 才會依 thinkingLevel 送出 enable_thinking 參數給 LM Studio。
+  // 規則：agent.json 有設 thinkingLevel（且非 "off"）→ true；否則 false（不送 thinking 參數）
+  const hasThinking = !!config.thinkingLevel && config.thinkingLevel !== 'off';
+  // LM Studio's OpenAI-compatible chat endpoint expects max_tokens.
+  // The upstream SDK otherwise defaults unknown endpoints to
+  // max_completion_tokens, which LM Studio may ignore and then generate
+  // until the context window is exhausted.
+  const compat = {
+    ...config.compat,
+    ...(config.provider.toLowerCase() === 'lmstudio' && !config.compat?.maxTokensField
+      ? { maxTokensField: 'max_tokens' as const }
+      : {}),
+  };
+  return {
+    id:            config.model,
+    reasoning:     hasThinking,
+    contextWindow: config.contextWindow ?? 32768,
+    maxTokens:     config.maxTokens     ?? 8192,
+    ...(Object.keys(compat).length > 0 ? { compat } : {}),
+  };
+}
+
+/** pi models.json interpolates `${VAR}`; literal `$` / leading `!` must be escaped. */
+function childApiKey(apiKey: string | undefined): string {
+  if (!apiKey || apiKey === 'none') return 'local-no-auth';
+  if (apiKey.startsWith('env:')) return `\${${apiKey.slice(4)}}`;
+  return apiKey.replace(/\$/g, '$$$$').replace(/^!/, '$$!');
+}
+
+async function writeIfChanged(target: string, content: string, mode?: number): Promise<void> {
+  if (await fs.readFile(target, 'utf8').catch(() => null) === content) return;
+  const tmp = `${target}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
+  await fs.writeFile(tmp, content, { encoding: 'utf8', ...(mode ? { mode } : {}) });
+  await fs.rename(tmp, target);
+}
+
+/**
+ * pi-subagents runs each child as a separate `pi` CLI process that resolves
+ * `--model` only from `$PI_CODING_AGENT_DIR/models.json` (/agent-config).
+ * Agents without a canonical models.json get a container-local mirror of that
+ * dir (same AGENTS.md/skills/settings via links) plus a models.json generated
+ * from agent.json with the parent's effective limits. The source is never written.
+ */
+export async function prepareSubagentChildRuntime(
+  sourceAgentDir: string,
+  config: AgentConfig,
+  childAgentDir = process.env.PI_SUBAGENT_CHILD_AGENT_DIR ?? path.join(os.tmpdir(), 'pi-subagent-agent'),
+): Promise<string | undefined> {
+  if (!config.baseUrl) return undefined;
+  const wrapper = path.join(childAgentDir, 'pi-child');
+  if (process.env.PI_SUBAGENT_PI_BINARY && process.env.PI_SUBAGENT_PI_BINARY !== wrapper) return undefined;
+  const baseDir = process.env.PI_CODING_AGENT_DIR ?? sourceAgentDir;
+  if (await fs.stat(path.join(baseDir, 'models.json')).then(() => true, () => false)) {
+    if (process.env.PI_SUBAGENT_PI_BINARY === wrapper) delete process.env.PI_SUBAGENT_PI_BINARY;
+    return undefined;
+  }
+
+  await fs.mkdir(childAgentDir, { recursive: true });
+  const sourceEntries = new Set((await fs.readdir(baseDir)).filter((name) => name !== 'models.json' && name !== 'pi-child'));
+  for (const name of await fs.readdir(childAgentDir)) {
+    const entryPath = path.join(childAgentDir, name);
+    if (!sourceEntries.has(name) && (await fs.lstat(entryPath)).isSymbolicLink()) await fs.unlink(entryPath);
+  }
+  for (const name of sourceEntries) {
+    await fs.symlink(path.join(baseDir, name), path.join(childAgentDir, name)).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'EEXIST') throw error;
+    });
+  }
+  await writeIfChanged(path.join(childAgentDir, 'models.json'), JSON.stringify({
+    providers: {
+      [config.provider]: {
+        baseUrl: config.baseUrl,
+        api:     'openai-completions',
+        apiKey:  childApiKey(config.apiKey),
+        models:  [localModelDefinition(config)],
+      },
+    },
+  }, null, 2));
+  await writeIfChanged(wrapper, `#!/bin/sh\nexport PI_CODING_AGENT_DIR='${childAgentDir.replace(/'/g, `'\\''`)}'\nexec pi "$@"\n`, 0o755);
+  process.env.PI_SUBAGENT_PI_BINARY = wrapper;
+  return childAgentDir;
+}
+
 export function loadModel(config: AgentConfig, registry?: ModelRegistry): ReturnType<typeof getModel> | undefined {
   // ── 地端模型（baseUrl 存在）─────────────────────────────────────────────────
   // 直接構造 Model<'openai-completions'>，不經過 SDK 模型登錄查詢
   // 參考：https://github.com/earendil-works/pi/tree/main/packages/ai#custom-models
   if (config.baseUrl) {
-    // reasoning: true 表示此模型支援 thinking 模式。
-    // 設為 true 後，pi SDK 才會依 thinkingLevel 送出 enable_thinking 參數給 LM Studio。
-    // 規則：agent.json 有設 thinkingLevel（且非 "off"）→ true；否則 false（不送 thinking 參數）
-    const hasThinking = !!config.thinkingLevel && config.thinkingLevel !== 'off';
-    // LM Studio's OpenAI-compatible chat endpoint expects max_tokens.
-    // The upstream SDK otherwise defaults unknown endpoints to
-    // max_completion_tokens, which LM Studio may ignore and then generate
-    // until the context window is exhausted.
-    const compat = {
-      ...config.compat,
-      ...(config.provider.toLowerCase() === 'lmstudio' && !config.compat?.maxTokensField
-        ? { maxTokensField: 'max_tokens' as const }
-        : {}),
-    };
     const customModel = {
-      id:            config.model,
+      ...localModelDefinition(config),
       name:          config.model,
       api:           'openai-completions' as const,
       provider:      config.provider,
       baseUrl:       config.baseUrl,
-      reasoning:     hasThinking,
       input:         ['text'] as Array<'text' | 'image'>,
       cost:          { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: config.contextWindow ?? 32768,
-      maxTokens:     config.maxTokens     ?? 8192,
-      ...(Object.keys(compat).length > 0 ? { compat } : {}),
     };
     console.log(`[runner:${AGENT_ID}] model(local)=${config.provider}/${config.model} → ${config.baseUrl}`);
     return customModel as any;

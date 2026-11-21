@@ -1,158 +1,159 @@
-# 需求審查報告
+# 需求 00001：代理人直接對話、委派與檔案交付
 
-> 審查日期：2026-06-12（更新：2026-06-12）
+本文件說明「使用者與代理人對話、代理人之間互相委派、檔案在代理人之間流通」要做到什麼，以及怎樣才算完成。適合產品、開發與驗收人員閱讀。
 
----
+- 怎麼做：[DESIGN-SPEC.md](DESIGN-SPEC.md)
+- 測試結果與上線前待辦：[TEST-REPORT.md](TEST-REPORT.md)
 
-## 需求 1：本機每個代理人直接訪問
+## 目錄
 
-> 前台點擊預設代理人訪問，SESSION 是獨立創建並依據使用者
+1. [目的與範圍](#1-目的與範圍)
+2. [名詞](#2-名詞)
+3. [功能需求](#3-功能需求)
+4. [執行控制需求](#4-執行控制需求)
+5. [部署需求](#5-部署需求)
+6. [不在本次範圍](#6-不在本次範圍)
+7. [驗收狀態](#7-驗收狀態)
 
-### 設計
+## 1. 目的與範圍
 
-- `POST /api/sessions { agentId }` → SessionStore 生成 `sessionId`（nanoid 16碼），帶 `userId` 隔離
-- `agentEndpoint` 存入 SessionRecord，後續訊息全部代理到此 runner
-- 每個使用者的上傳路徑 `/data/workspace/uploads/<userId>/`，Runner 的 Pi `cwd`／`agentDir` 為 `/workspace/<userId>/agent-config/`
+一個平台可以部署在多台主機上，每台主機有一個 Orchestrator 和多個代理人。本需求要讓：
 
-### 狀態：✅ 符合
+- 使用者可以直接和任何一個代理人對話，不論代理人在本機或另一台主機。
+- 代理人可以把工作委派給其他代理人（本機或跨主機），也可以一次平行派給多個代理人。
+- 使用者上傳的檔案能交給被委派的代理人讀取；被委派者產生的檔案能交回給委派者與使用者下載。
+- 逾時、斷線、停止、刪除等異常情況都有明確結果，不會卡住、不會假裝成功。
 
----
+範圍：Orchestrator（含代理人 Runner）與 Web 前端。不修改 Docker Compose 的服務、port 與網路配置。
 
-## 需求 2：委派代理人（本機/跨主機）
+## 2. 名詞
 
-> 前台點擊預設呼叫委派專業程式代理人，SESSION 依據當前選取代理人創建傳遞給委派代理人去創建，並且每次訪問都會帶這組
+| 名詞 | 說明 |
+|---|---|
+| 主機（節點） | 一套 Orchestrator 加上它管理的代理人。跨主機指兩套 Orchestrator 之間透過 HTTP 溝通。 |
+| Orchestrator | 平台的 API 與路由中心：管理 Session、檔案、委派路由與執行政策。 |
+| Runner | 每個代理人容器內執行 pi agent 的服務。 |
+| 協調者 `main` 與 worker | 只是業務分工的角色名稱，不是權限等級。任何代理人都可以被直接對話。 |
+| direct Session | 使用者直接開啟的對話。可以委派。 |
+| delegated Session（child） | 因委派而建立的對話。不能再委派，前台只能檢視。 |
+| Run | 一次訊息或一次委派的執行。每個 Run 有自己的 `runId` 與期限。 |
+| artifacts | 被委派者明確宣告要交回的產出檔清單。 |
 
-### 設計
+## 3. 功能需求
 
-- Agent 呼叫 `delegate_agent` 工具 → `POST /a2a/call { fromSessionId, toAgentId, prompt, shareFileIds? }`
-- `A2ARouter._callLocal` 用 `fromSessionId` 在目標 runner 建立/接續 session
-  - 目標 runner 若已有此 ID → 回傳 `existing`，直接續上歷史記錄
-  - 委派完成後 A2ARouter 在 SessionStore 建立委派代理人獨立 SessionRecord，刪除時以 sessionId 找全部記錄一併清理
-- **跨主機委派**：agent.json 有 `endpoint`（遠端 runner URL）時，`A2ARouter` 會走 `_callLocal` 直打遠端 runner（不繞回遠端 Orchestrator），遠端站點 runner 能 auto-restore session
+### R1 直接對話本機代理人
 
-### 委派後的 SESSION 顯示與路由
+- 使用者可以對任何已登錄且有權限的代理人建立 direct Session，並在同一個 Session 中持續對話（保有上下文）。
+- direct Session 可以使用委派工具，也可以使用該代理人容器內的 `subagent`。
+- 每個代理人保留自己的對外 port；一台主機可部署多個代理人。
+- 委派權限只能透過 Orchestrator 的對話入口取得；直接呼叫 Runner API 不會取得委派權限。
 
-A2ARouter 委派完成後，目標 agentId 在 SessionStore 建立**獨立 SessionRecord**（同一個 sessionId，不同的 agentId）。
+### R2 直接對話跨主機代理人
 
-- **前台切換到該代理人**：`GET /api/sessions?agentId=coder` 直接找到 `agentId: "coder"` 的 SessionRecord，無需 participants 機制
-- **後續訊息路由**：`POST /api/messages/send { sessionId, message, agentId: "coder" }` → orchestrator 用 `getByAgent(sessionId, "coder")` 找到 coder 的記錄，取得其 `agentEndpoint` 路由到正確 runner
+- 使用者在本機前台就能和另一台主機的代理人對話；訊息、歷史、上傳檔、工作區檔案與執行狀態都經本機 Orchestrator 代理。
+- 兩台主機為同一個 Session 各自保存路由資料；遠端代理人可以用不同名稱登錄（`remoteAgentId`）。
+- 網路中斷時，前台必須顯示錯誤或「狀態未知」，不承諾兩邊即時同步。
 
-### delegate_agent 可用代理人動態查詢
+### R3 委派（本機與跨主機）
 
-Runner 啟動時向 orchestrator 的 `/a2a/agents` 查詢可委派代理人列表，動態組建工具 description。AI 看到的是實際已註冊的代理人，不會猜測或呼叫不存在的 agent。
+- direct Session 的代理人可以委派給本機或遠端代理人，包含 `main` 與自己（委派給自己時會建立獨立的 child Session，不會打斷正在進行的父對話）。
+- 跨主機委派一律經對方 Orchestrator，不直接連到遠端 Runner。
+- 同一個父 Session 對同一個目標的多次委派沿用同一個 child Session，保有歷史。
+- 被委派的 Session 一律是 delegated：**不能再委派**（沒有 `list_agents`、`delegate_agent`、`delegate_parallel`），避免 A 派 B、B 又派回 A 的循環與多層逾時。
+- 雙向是指「兩邊各自的使用者對話都可以委派對方」，不是被委派者把工作丟回委派者。
+- delegated Session 可以使用本容器的前景 `subagent`，但次數、時間與取消都受父 Run 限制，不能背景化、排程或再嵌套。
+- 管理者可用 `delegation.enabled`、`a2aEnabled`、`allowedTargets` 關閉或縮限委派。
+- child Session 在前台只能檢視；補充資訊與確認仍回到父對話進行。
 
-### 委派完成狀態與續派控制
+### R4 平行委派
 
-- 所有被 `delegate_agent` 委派的代理人完成工作時，只能回報 `success` 或 `needs_confirmation`，並提供摘要；後者必須提供剩餘或待確認事項。工具由 Runner 自動注入。
-- `delegate_agent` 在 A2A 任務訊息中附加本次交接協議，不依賴修改目標代理人的 system prompt、`AGENTS.md` 或 skill。
-- `success` 代表本次委派已完整完成；`needs_confirmation` 代表 Main 必須停止本回合後續委派，先將剩餘事項交由使用者決定。
-- 有效狀態回報必須立即終止該次委派，避免模型在工具結果後重複回報；無效回報可由代理人修正。
-- 若委派對象未成功呼叫 `delegate_status`、狀態工具執行失敗，或狀態後仍有其他工具呼叫，路由不得從一般回覆文字推測完成度，必須視為 `needs_confirmation` 並禁止本回合續派。目標 Runner 明確回傳政策型 `paused + continuation` 時，應保留可沿用同 Session 接續的資訊。
-- 路由可讀取舊版三狀態資料供滾動升級或舊 Session 重播，但新工具介面不得再公開舊狀態與 `canProceedNext`。
-- 使用者確認仍由 Main 的既有 session 對話處理；委派代理人的獨立 session 不直接銜接前端詢問流程。
+- `delegate_parallel` 一次把 2 到 `maxParallel` 個任務（預設 2、上限 8）同時派給**不同**目標，等待全部完成後彙整每一個的成功或失敗。
+- 某一個分支失敗不影響其他分支；父 Run 被取消時所有分支一起取消。
+- 不是任務排程（沒有相依關係圖）。
 
-### 狀態：✅ 符合（已更新實作）
+### R5 檔案：附件輸入
 
----
+- 使用者在本回合上傳的附件，委派時自動帶給被委派者；模型也可以額外指定已知的檔案 ID。
+- 本機委派：被委派者以授權過的 `/shared/<使用者>/...` 路徑讀取。
+- 跨主機委派：先把附件上傳到目標主機，被委派者讀取的是目標主機上的副本。
+- 必要附件缺少、擁有者不符或傳輸失敗時，委派以 `ATTACHMENT_FAILED` 失敗，**不可少帶附件繼續執行**。
 
-## 需求 3：直接訪問跨主機代理人
+### R6 檔案：產出交付
 
-> 前台點擊 遠端站點 代理人直接訪問，SESSION 要在遠端協調者處理，但本機要能管控到去刪除或新增
+- 被委派者在 `delegate_status.artifacts` 列出要交回的檔案（工作區相對路徑，最多 8 個）。
+- 平台下載並檢查大小、路徑與 SHA-256 後存到來源主機；父代理人拿到可讀的檔案路徑，前台出現可下載的檔案卡。
+- 只交付列出的檔案，不整包同步工作區。有修改但沒列出的檔案，委派結果要以 `[Not delivered]` 列出檔名告知。
+- 交付失敗（找不到、越界、超過大小、雜湊不符、類型被封鎖）回 `ARTIFACT_FAILED`，不可回報成功。
 
-### 設計
+### R7 檔案類型與下載安全
 
-- `POST /api/sessions { agentId: "remote-agent" }` → Pi 先生成 `sessionId`，帶給 遠端站點 `POST /api/sessions { agentId, sessionId }`
-- Pi SessionRecord：`{ remoteOrchestrator: "http://remote-agent:9001" }`（無 agentEndpoint）
-- 遠端站點 SessionRecord：`{ agentEndpoint: "http://localhost:8011" }`（用傳入的 sessionId 建立）
-- 訊息/workspace/歷史都由 Pi proxy 到 遠端站點 → 遠端站點 proxy 到 remote-agent-runner
+- 檔案 MIME 由伺服器依副檔名判斷，不信任用戶端宣告。
+- 執行檔與安裝檔（含改了副檔名的 Windows PE、ELF、Mach-O）一律拒絕：上傳回 415 `FILE_TYPE_BLOCKED`。
+- 所有下載一律以附件方式（`Content-Disposition: attachment`）並帶 `nosniff`，不在瀏覽器內直接執行。
+- 預設單檔上限 10 MB。
 
-### 「各管各的」說明
+### R8 工作區
 
-Pi 和 遠端站點 各有一筆 sessions.json 記錄，這是**路由必要的**（不是設計缺陷）：
-- Pi 需要知道「session 1234 → 轉到 遠端站點」
-- 遠端站點 需要知道「session 1234 → 打 remote-agent-runner:8011」
+- 工作區、歷史與檔案 API 依「Session ＋ 代理人」精確路由，跨主機同樣可列出與下載。
+- 同一使用者在同一代理人的不同 Session 共用工作區（不是每個 Session 獨立），平行工作需避免寫同一個檔案。
 
-兩端**不會不同步**：刪除時 Pi 通知 遠端站點，遠端站點 清自己的記錄及 JSONL；兩端用同一個 sessionId。
+## 4. 執行控制需求
 
-### 狀態：✅ 符合
+### R9 Run、逾時、取消與斷線
 
----
+- 每次訊息或委派都是新的 Run，帶 `runId`、`traceId`、`parentRunId` 與絕對期限；重複的 `runId` 回 409，不重播。
+- 串流必須收到結束事件才算完成；中斷、socket 錯誤、逾時都不可當成成功。
+- 使用者斷線時要求停止，不偷偷轉成背景工作。停止請求綁定 `runId`，遲到的停止不影響下一個 Run。
+- 只有收到明確的停止確認才顯示「已停止」；無法確認時顯示「未確認」並可查詢 Run 狀態。
+- 停止後可在同一對話繼續，但不自動重送舊操作，也不保證外部副作用已回復。
+- 前台依錯誤碼顯示不同說法，例如 `INTERRUPTED` 代表「結果未送達、對方可能仍在執行」，不可一律說「已結束」。
 
-## 需求 4：檔案上傳與委派附件
+### R10 集中執行政策
 
-### 需求 4.1：委派時的附件
+- 所有連線、執行、模型、壓縮、取消與重試的時間設定集中在每台主機的 `agents/runtime-policy.json`。
+- 跨主機傳遞的設定只能縮短，不能放寬；每個 Run 固定使用開始時的設定。
+- Runner 暫時連不到 Orchestrator 時可沿用最近一次驗證過的設定；從未取得設定時拒絕新工作；設定錯誤或認證錯誤不可偷偷沿用舊值。
 
-> 委派對象本機就直接讓目標代理人可讀取檔案、若是跨主機必須把檔案拋過去對方那邊
+### R11 Session 生命週期
 
-**本機委派（/shared 共用 mount）**：
-Pi 和本機 runner 挂載同一個 `/shared` 目錄，不需物理複製。直接計算 `containerPath = /shared/<storagePath>`，帶進 runner prompt 中。
+- 刪除父 Session 時連同所有 child（含其他主機上的）一起刪除。
+- 跨主機刪除無法一次完成時，先把整棵樹標記為刪除中（使用者立即看不到、不能再送訊息），回 202 `SESSION_DELETE_PENDING`，背景重試直到完成。
+- Session 不會因閒置自動刪除。唯一例外：父 Session 在其他主機的 child，閒置超過 `SESSION_MAX_AGE_DAYS`（預設 30 天）**且**來源主機明確回答父 Session 已不存在時才移除。
+- 使用者上傳的檔案不隨 Session 刪除；平台為委派自動建立的副本在沒有 Session 可存取時刪除。
 
-**跨主機委派（遠端站點 runner 在遠端）**：
-讀取本機 FileService 檔案 → `POST <remote-orchestrator>/api/files/upload` 上傳到遠端 → 取得遠端 `fileId` 和 `storagePath` → 計算遠端 `containerPath` 帶進 runner prompt。
+### R12 模型容量
 
-#### 狀態：✅ 符合
+- 有效 context 以「代理人設定值」與「模型伺服器實際載入值」較小者為準。
+- 多個對話同時使用模型伺服器時，暫時性的容量不足要自動重試，並在前台顯示重試進度；不可因中途錯誤就判定失敗。
+- 單則訊息放不下 context 時，送出前就以 `CONTEXT_EXCEEDED` 拒絕；不可讓一則過大的訊息永久損壞 Session。
 
-#### 設計
+### R13 健康檢查
 
-- Agent 呼叫 `delegate_agent { prompt }` — **`shareFileIds` 由 delegate tool 自動注入，AI 不需手動指定**
-- `tools/delegate.ts`：`getSessionAttachments(fromSessionId)` 取得當次 prompt 所有附件 fileId，自動合併後帶入 POST `/a2a/call/stream`
-- `a2a.ts` 處理 `shareFileIds`（userId 從 `X-Forwarded-User` header，沒有時 fallback 到 `sessionStore.get(fromSessionId)?.userId`）：
-  - **本機目標**：Pi 的 `/shared` 與 runner 的 `/shared` 是同一個 mount，直接計算 `containerPath = /shared/<storagePath>`
-  - **跨主機目標**：讀取檔案內容，上傳到遠端 `POST /api/files/upload`，取得遠端 `fileId` 和 `storagePath`，計算 `containerPath = /shared/<remoteStoragePath>`
-- `/a2a/call` 與 `/a2a/call/stream` 共用附件解析；兩種情況都填入 `resolvedAttachments`，並在解析完成後把真實路徑以 `[委派附件]` 附加到委派提示詞
-- A2ARouter 將同一份 `message` 與 `resolvedAttachments` 帶進 Runner；Runner 偵測到 `[委派附件]` 時不重複附加，非委派入口則由 `appendAttachmentHint()` 補上附件提示
-- AI 以 `read_shared_file` 直接讀取訊息或 `[委派附件]` 提供的確切 `/shared/...` 路徑；不提供 `list_shared_files`，也不由 `OperationalResourceLoader` 注入工具操作提示
+- Orchestrator 與 Runner 的 `/health` 要反映儲存區是否可寫入；不可寫入時回 503 `STORAGE_UNAVAILABLE`。
 
-#### 狀態：✅ 符合（2026-06-12 更新實作）
+## 5. 部署需求
 
----
+| 項目 | 要求 |
+|---|---|
+| 模型伺服器容量 | `載入的 context ≥ parallel × 單一對話峰值`。平台每則請求固定佔約 11K tokens（系統提示與工具定義），建議每個平行槽至少 32768，例如 parallel 2 載入 65536 以上。 |
+| 版本一致 | 各主機的 Orchestrator 與代理人映像需為同一版本；新舊混用時產出檔交付等功能可能失敗。 |
+| 時鐘 | 跨主機期限使用絕對時間，各主機需啟用 NTP。 |
+| 服務密鑰 | 各主機設定相同的 `A2A_SHARED_SECRET`，以既有部署程序管理，不寫進映像或指令。 |
+| 跨主機路由 | 遠端代理人在 `agent.json` 明確設定 `remoteOrchestrator`（必要時加 `remoteAgentId`）。 |
 
-### 需求 4.2：直接訪問跨主機代理人時上傳
+## 6. 不在本次範圍
 
-> 直接訪問跨主機代理人：就直接上拋到遠端主機那邊協調者去對應
+以下項目目前**沒有**保證，詳見 [DESIGN-SPEC 限制](DESIGN-SPEC.md#15-限制與部署驗收)：
 
-#### 設計
+- 每個代理人或每台主機獨立的身分與密鑰（目前共用 `A2A_SHARED_SECRET`）。
+- 多副本 Orchestrator 之間的鎖、目標代理人的全域容量控制。
+- 串流事件斷點續傳、exactly-once、外部副作用的回復。
+- 強制終止 shell 或第三方外掛產生的所有子程序。
+- 整個工作區自動同步（只交付 artifacts）。
 
-- `POST /api/sessions/:id/files (multipart)` → Pi 查 SessionRecord
-  - 若有 `remoteOrchestrator`：proxy 上傳到遠端 `/api/files/upload`，登記 `fileRegistry[fileId] = { location: 'remote', remoteFileId, originalName, mimeType, sizeBytes }`（快取 metadata）
-  - 若無（本機）：存到 Pi FileService，登記 `{ location: 'local', originalName, mimeType, sizeBytes }`
-- 發訊息時（`/api/messages/send`）查 `fileRegistry`：若是 remote 則用 `remoteFileId` 打 遠端站點，遠端站點 本地有此檔案能讀取
-- **前台檔案面板**：`GET /api/sessions/:id/files?agentId=` 依 session 屯回對應檔案（跨主機自動 proxy 到遠端），前台切換 session 時檔案面板會自動更新
-- 前台**必須使用** `POST /api/sessions/:id/files?agentId=` 而不是 `POST /api/files/upload`，才能觸發跨主機路由
-- 所有 files 端點（POST/GET 列表/GET 下載/DELETE）均支援 `?agentId=`，使用 `sessionStore.getByAgent()` 精確定位正確的跨主機 SessionRecord（B14 修復）
+## 7. 驗收狀態
 
-#### 狀態：✅ 符合（已更新實作，2026-06-12 補 ?agentId= 路由）
-
----
-
-## 需求 5：SESSION 管理精確
-
-> 跨主機我覺得本機應該不需要各自管各自的
-
-### 設計
-
-兩端 sessions.json 各記一筆是**路由必要結構**（見需求 3 說明），但以下機制確保「精確管理」：
-
-| 操作 | 行為 |
-|------|------|
-| 建立 session | Pi 生成唯一 sessionId，帶給所有參與方使用（統一 ID，不會有衝突） |
-| 刪除 session | Pi 通知所有同 sessionId 的 SessionRecord 各自對應的 runner/remoteOrchestrator 刪除；`sessionStore.delete(id)` 清除全部記錄 |
-| Runner 重啟 | auto-restore：JSONL 還在就恢復，session 歷史不丟失 |
-| 跨主機孤兒 | 無法孤兒：建立時 Pi 先建，若遠端失敗則 rollback Pi 記錄 |
-| 本機孤兒 | 無法孤兒：本機 runner 失敗（回應錯誤或無法連線）均會 rollback Pi session 記錄 |
-
-#### 狀態：✅ 符合
-
----
-
-## 需求 6：工作區依代理人路由
-
-> 委派後前台切換到 coder 代理人，「檔案輸出區」面板應顯示 coder 的工作區，而非 default
-
-### 設計
-
-- `GET /api/sessions/:id/workspace?agentId=coder` → `sessionStore.getByAgent(id, "coder")` 找到 coder 的 `agentEndpoint` → 代理到 coder runner 的 `/workspace`
-- Runner workspace endpoint 不再依賴 session 在記憶體（runner 重啟後也能列出檔案）
-- 前台呼叫時帶入 `activeSession.agentId`（`SessionListItem.agentId` 已有此欄位）
-
-### 狀態：✅ 符合（2026-06-12 實作）
+- 已完成：R1 至 R13 皆已實作，並以單元測試與雙主機模擬 E2E 驗證，結果見 [TEST-REPORT.md](TEST-REPORT.md)。
+- 上線前尚待完成（詳見 [TEST-REPORT 上線前待辦](TEST-REPORT.md#7-上線前待辦)）：
+  1. 調整模型伺服器的 context 與 parallel 後，重跑多對話並行（大內容）測試。
+  2. 在兩台實體主機上驗收跨主機委派與檔案回傳。

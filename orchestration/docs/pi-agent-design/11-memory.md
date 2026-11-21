@@ -1,47 +1,59 @@
-# Ch.11 — 跨 Session Memory
+# Ch.11 — 跨 Session 記憶
 
-教學來源：[ch11-memory.md](../claude-code-from-source/book/ch11-memory.md)
+這篇說明「Agent 在之後的對話中記得先前學到的事」這種長期記憶功能，以及本平台目前的狀況。適合評估是否要加入記憶功能的人。
 
-## 本章判定
+對照教材：*claude-code-from-source* Ch.11 Memory。
 
-**未設計。** 現有 JSONL、Session metadata、Skills 與 Insights 不等同於可治理的跨 Session Agent Memory。
+## 本篇重點
 
-## 教學原則
+- **判定：未設計。**
+- 現有的對話歷史、Session 資訊、Skills 與工作區檔案，都不等於「可治理的跨 Session 記憶」。
+- 若要加入，必須先定義範圍隔離、來源追溯、過期處理與刪除權，並透過專用服務存取，不讓模型直接用 shell 寫記憶檔。
 
-- Memory 按 project/user/team 等 scope 隔離。
-- 只保存不可由現況輕易重新推導、且未來有價值的資訊。
-- frontmatter 保存 type、description、provenance、timestamp。
-- recall 可用獨立低成本 LLM side-query。
-- 舊記憶標示 staleness，不盲目當成事實。
-- `MEMORY.md` 只作永遠載入的索引，內容按需讀取。
-- append-only daily log 需 consolidation lock。
-- 背景抽取是安全網，不可重複保存。
-- 路徑解析與 enable chain 是安全邊界。
+## 設計原則（教材）
 
-## 現有相近能力
+- 記憶依範圍（使用者、專案、團隊）隔離。
+- 只保存「無法從現況輕易推導、未來又有價值」的資訊。
+- 每筆記憶記錄類型、描述、來源與時間。
+- 回想（recall）可用獨立、低成本的模型查詢。
+- 舊記憶要標示可能過時，不能盲目當成事實。
+- `MEMORY.md` 只當作常駐索引，內容按需讀取。
+- 每日追加的紀錄需要整併鎖，避免同時寫入衝突。
+- 背景自動抽取只是安全網，不可重複保存。
+- 路徑解析與啟用條件本身就是安全邊界。
 
-- Runner JSONL：同一 Session 的完整對話歷史。
-- Session metadata：user、agent、activity、usage。
-- Skills/AGENTS：部署者提供的靜態知識。
-- Workspace：使用者可保存產物。
+## pi 框架提供什麼
 
-以上皆未提供「Agent 可在未來 Session 主動 recall 的受治理記憶」契約。
+- 每個 Session 的完整對話歷史（JSONL）。
+- 啟動時載入 `AGENTS.md` 與 Skills 等靜態資源。
+- 沒有跨 Session 記憶的機制。
 
-## 未設計項目
+## 本平台怎麼用
 
-- Memory taxonomy：user preference、project fact、feedback、reference、team knowledge。
-- user/project/team namespace 與 ACL。
-- provenance、confidence、created/verified time。
-- derivability test、敏感資料禁止保存與 retention。
-- staleness warning、更新、刪除、忘記權。
-- `MEMORY.md` index 與按需載入。
-- recall side-query、成本與 Prompt Injection 防護。
-- concurrent consolidation lock。
-- Memory export/audit。
+目前只有以下相近能力，都不是記憶：
 
-## 採用前設計
+| 能力 | 用途 | 為什麼不算記憶 |
+|---|---|---|
+| Runner 的 Session JSONL | 同一 Session 的對話歷史 | 只在同一 Session 內有效 |
+| Orchestrator 的 Session 資訊 | 使用者、Agent、活動時間、用量 | 沒有內容知識 |
+| `AGENTS.md`／Skills | 部署者提供的靜態知識 | 不是 Agent 自己學到的 |
+| 工作區檔案 | 使用者保存的產物 | 沒有召回、過期、權限契約 |
 
-建議採 file-based memory，但檔案操作必須經 memory service，不給模型任意 shell：
+## 限制與待補
+
+尚未設計：
+
+- 記憶分類：使用者偏好、專案事實、回饋、參考資料、團隊知識。
+- 使用者／專案／團隊的命名空間與存取控制。
+- 來源、可信度、建立與驗證時間。
+- 「能否推導」的檢查、敏感資料禁止保存、保存期限。
+- 過時警告、更新、刪除與「被遺忘權」。
+- 索引與按需載入、回想查詢的成本與 Prompt Injection 防護。
+- 同時整併的鎖、匯出與稽核。
+
+## 建議方向與驗收
+
+建議以檔案保存，但所有讀寫都經過記憶服務：
 
 ```text
 memory/<tenant>/<project>/
@@ -52,16 +64,20 @@ memory/<tenant>/<project>/
   daily/YYYY-MM-DD.md
 ```
 
-每個檔案 frontmatter 至少包含 `id/type/owner/project/sourceSession/createdAt/verifiedAt/sensitivity`。
+每個檔案的 frontmatter 至少有：`id`、`type`、`owner`、`project`、`sourceSession`、`createdAt`、`verifiedAt`、`sensitivity`。
 
-寫入流程：candidate → policy/derivability/sensitivity check → preview → user consent（敏感類型）→ atomic write → index update。
+- **寫入**：候選 → 政策／可推導性／敏感度檢查 → 預覽 → 使用者同意（敏感類型）→ 原子寫入 → 更新索引。
+- **回想**：查詢 → 範圍過濾 → 相關度 → 標示是否過時 → 控制內容大小 → 交給模型。
 
-Recall 流程：query → scope filter → relevance → staleness annotation → content budget → model。
+驗收：
 
-## 驗收
+- 不同範圍的記憶無法交叉讀取。
+- 刪除記憶後，索引、快取與衍生副本同步消失。
+- 每筆記憶都能追溯到來源 Session。
+- 過期記憶會被標示並要求重新驗證。
+- 記憶內容只當資料，不能提升工具權限。
 
-- user/project/team scope 無法交叉讀取。
-- 刪除記憶後 index、cache、derived copy 同步消失。
-- 可追溯每段記憶的來源 Session。
-- 過期記憶會標示並要求重新驗證。
-- Memory 內容視為資料，不可提升工具權限。
+## 相關文件
+
+- [Ch.03 狀態](03-state.md)：Session 與 Run 的保存方式
+- [Ch.12 擴充](12-extensibility.md)：Skills 與 `AGENTS.md`

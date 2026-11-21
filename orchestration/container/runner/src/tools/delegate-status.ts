@@ -1,6 +1,9 @@
 /** Structured completion handoff for delegated agents. */
+import fs from 'fs/promises';
+import path from 'path';
 import { Type } from '@earendil-works/pi-ai';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
+import { userAgentDir } from '../workspace-layout.js';
 
 export type DelegateStatus = 'success' | 'needs_confirmation';
 
@@ -8,6 +11,7 @@ export interface DelegateStatusReport {
   status: DelegateStatus;
   summary: string;
   remaining?: string;
+  artifacts?: string[];
 }
 
 interface LegacyDelegateStatusReport {
@@ -42,10 +46,42 @@ export function normalizeDelegateStatusReport(
     status,
     summary,
     ...(remaining ? { remaining } : {}),
+    ...(Array.isArray(report.artifacts) && report.artifacts.length ? { artifacts: report.artifacts } : {}),
   };
 }
 
-export function makeDelegateStatusTool(): ToolDefinition {
+/**
+ * Convert artifact paths to the workspace-relative form the Orchestrator downloads,
+ * so the agent can fix a missing or out-of-workspace file before the run terminates.
+ */
+export async function resolveArtifactPaths(
+  workspaceDir: string,
+  submitted: string[],
+): Promise<{ paths: string[] } | { error: string }> {
+  const root = path.resolve(workspaceDir);
+  const realRoot = await fs.realpath(root).catch(() => root);
+  const paths: string[] = [];
+  for (const raw of submitted) {
+    const absolute = path.resolve(root, String(raw).trim().replace(/\\/g, '/'));
+    const relative = path.relative(root, absolute);
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+      return { error: `Artifact "${raw}" is outside the workspace ${root}. Save it under the workspace and submit again.` };
+    }
+    const real = await fs.realpath(absolute).catch(() => null);
+    const stat = real ? await fs.stat(real).catch(() => null) : null;
+    const realRelative = real ? path.relative(realRoot, real) : '..';
+    if (!stat?.isFile() || realRelative.startsWith('..') || path.isAbsolute(realRelative)) {
+      return { error: `Artifact "${raw}" is not an existing file in the workspace ${root}. Fix the path and submit again.` };
+    }
+    paths.push(relative.split(path.sep).join('/'));
+  }
+  return { paths: [...new Set(paths)] };
+}
+
+/** Leaked tool-call syntax inside a text argument, e.g. "</summary>\n<parameter=artifacts>". */
+export const TOOL_MARKUP = /<parameter=|<\/parameter>|<\/(?:summary|remaining|artifacts)>|<\/?tool_call>/i;
+
+export function makeDelegateStatusTool(userId: string): ToolDefinition {
   return {
     name: 'delegate_status',
     label: 'Report delegation status',
@@ -59,6 +95,10 @@ export function makeDelegateStatusTool(): ToolDefinition {
       ], { description: 'success means complete; needs_confirmation means a decision is required before continuing.' }),
       summary: Type.String({ description: 'Brief summary of completed work or the current state.' }),
       remaining: Type.Optional(Type.String({ description: 'Decision required, blocker, or work that remains.' })),
+      artifacts: Type.Optional(Type.Array(Type.String(), {
+        maxItems: 8,
+        description: 'Completed files to deliver back to the caller, as paths relative to the current working directory (absolute paths inside it are accepted). Files not listed here are not delivered. Do not include directories or files that are still being written.',
+      })),
     }),
     async execute(_toolCallId, params) {
       const report = normalizeDelegateStatusReport(params as DelegateStatusReport);
@@ -73,6 +113,21 @@ export function makeDelegateStatusTool(): ToolDefinition {
           content: [{ type: 'text' as const, text: 'needs_confirmation requires remaining. Describe what must be decided or completed and submit again.' }],
           details: { isError: true },
         };
+      }
+      // Some models leak the next argument into the text field (e.g. "</summary><parameter=artifacts>[...]"),
+      // which silently drops the artifacts; reject so the model resubmits with proper fields.
+      if (TOOL_MARKUP.test(report.summary) || TOOL_MARKUP.test(report.remaining ?? '')) {
+        return {
+          content: [{ type: 'text' as const, text: 'summary/remaining contain tool-call markup such as <parameter=...>. Put each value in its own field (files go in artifacts as a JSON array) and submit again.' }],
+          details: { isError: true },
+        };
+      }
+      if (report.artifacts) {
+        const resolved = await resolveArtifactPaths(userAgentDir(userId), report.artifacts);
+        if ('error' in resolved) {
+          return { content: [{ type: 'text' as const, text: resolved.error }], details: { isError: true } };
+        }
+        report.artifacts = resolved.paths;
       }
       return {
         content: [{

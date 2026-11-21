@@ -4,13 +4,9 @@ export interface ResponseRunState {
   finalizationAttempted: boolean;
 }
 
-export function isDelegatedPrompt(prompt: string): boolean {
-  return prompt.includes('[Delegation handoff protocol]');
-}
-
-export function createResponseRunState(prompt: string): ResponseRunState {
+export function createResponseRunState(delegatedRun: boolean): ResponseRunState {
   return {
-    delegatedRun: isDelegatedPrompt(prompt),
+    delegatedRun,
     displayableFinalObserved: false,
     finalizationAttempted: false,
   };

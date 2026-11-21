@@ -163,6 +163,10 @@ export interface SessionListItem {
   summary?: string
   isCurrent: boolean
   agentId?: string
+  readOnly?: boolean
+  mode?: 'direct' | 'delegated' | 'legacy'
+  parentSessionId?: string
+  parentAgentId?: string
   turnCount?: number
   tokenUsage?: {
     inputTokens: number
@@ -350,13 +354,47 @@ function normalizeSession(raw: Record<string, unknown>): SessionListItem {
     summary: raw.summary as string | undefined,
     isCurrent: (raw.isCurrent as boolean | undefined) ?? false,
     agentId: raw.agentId as string | undefined,
+    readOnly: raw.readOnly as boolean | undefined,
+    mode: raw.mode as SessionListItem['mode'],
+    parentSessionId: raw.parentSessionId as string | undefined,
+    parentAgentId: raw.parentAgentId as string | undefined,
     turnCount: raw.turnCount as number | undefined,
     tokenUsage: raw.tokenUsage as SessionListItem['tokenUsage'] | undefined,
   }
 }
 
+export interface ClientExecutionBudgets {
+  controlTimeoutMs: number
+  abortTimeoutMs: number
+}
+
+export function parseExecutionBudgets(value: unknown): ClientExecutionBudgets {
+  if (!value || typeof value !== 'object' || !('controlTimeoutMs' in value) || !('abortTimeoutMs' in value)
+    || typeof value.controlTimeoutMs !== 'number' || typeof value.abortTimeoutMs !== 'number'
+    || !Number.isSafeInteger(value.controlTimeoutMs) || !Number.isSafeInteger(value.abortTimeoutMs)
+    || value.controlTimeoutMs <= 0 || value.abortTimeoutMs <= 0) throw new Error('Invalid execution control policy')
+  return { controlTimeoutMs: value.controlTimeoutMs, abortTimeoutMs: value.abortTimeoutMs }
+}
+
+export function watchExecutionStream(controller: AbortController, timeoutMs: number) {
+  let timer: ReturnType<typeof setTimeout>
+  const reset = () => {
+    clearTimeout(timer)
+    timer = setTimeout(() => controller.abort(new DOMException('Stream connection timed out', 'TimeoutError')), timeoutMs)
+  }
+  reset()
+  return { reset, dispose: () => clearTimeout(timer) }
+}
+
 // ── API Methods ───────────────────────────────────────────
 export const api = {
+  piRuntimePolicy: async (signal?: AbortSignal): Promise<{ revision: string; client: ClientExecutionBudgets }> => {
+    const timeout = AbortSignal.timeout(5000)
+    const value = await orchReq<{ revision: string; client: unknown }>('/api/runtime-policy', {
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    })
+    return { revision: value.revision, client: parseExecutionBudgets(value.client) }
+  },
   // Pi Orchestrator ─X agents / sessions / messages
   agents: () => orchGet<AgentInfo[]>('/api/agents'),
   piAgentPrompts: (agentId: string) =>
@@ -375,7 +413,14 @@ export const api = {
           : raw.createdAt as string,
       })),
   piSessionDelete: (id: string) =>
-    orchDel<{ success: boolean }>(`/api/sessions/${encodeURIComponent(id)}`),
+    orchDel<{ ok: boolean; status?: 'deleting'; code?: string }>(`/api/sessions/${encodeURIComponent(id)}`),
+  piRunState: async (sessionId: string, runId: string, agentId?: string, timeoutMs?: number): Promise<{ status: string; errorCode?: string }> => {
+    const budget = timeoutMs ?? (await api.piRuntimePolicy()).client.controlTimeoutMs
+    return orchReq<{ status: string; errorCode?: string }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/runs/${encodeURIComponent(runId)}${buildQuery({ agentId })}`,
+      { signal: AbortSignal.timeout(budget) },
+    )
+  },
   /** 取得 session context token 用量（切換 session 時初始化進度條用） */
   piSessionStats: (sessionId: string, agentId?: string) => {
     const qs = agentId ? `?agentId=${encodeURIComponent(agentId)}` : ''
@@ -398,12 +443,12 @@ export const api = {
     orchPost<{ success: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, { content }),
 
   /** 手動觸發 context 壓縮，回傳 SSE Response（呼叫方自行讀取串流） */
-  piCompact: (sessionId: string, agentId?: string, customInstructions?: string, signal?: AbortSignal): Promise<Response> => {
+  piCompact: (sessionId: string, runId: string, agentId?: string, customInstructions?: string, signal?: AbortSignal): Promise<Response> => {
     const token = getStorage(STORAGE_KEYS.memberToken) || getStorage(STORAGE_KEYS.apiKey, 'dev-key')
     return fetch(`${getOrchestrationBase()}/api/messages/compact`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-      body: JSON.stringify({ sessionId, agentId, customInstructions }),
+      body: JSON.stringify({ sessionId, runId, agentId, customInstructions }),
       signal,
     })
   },
@@ -461,7 +506,7 @@ export const api = {
 
   health: () => orchGet<{ ok: boolean; uptime?: number }>('/api/health'),
 
-  // compatible endpoints (FCS/DCB/AMS/DUTY pages)
+  // compatible endpoints
   dashboard: () => orchGet<DashboardMetrics>('/api/dashboard'),
   logs: (lines = 200) => orchGet<{ logs: string[] }>(`/api/logs?lines=${lines}`),
   serviceToggle: (enable: boolean) => orchPost('/api/service/toggle', { enable }),
@@ -1028,8 +1073,6 @@ export function fmtUptime(seconds: number) {
   const m = Math.floor((seconds % 3600) / 60)
   return h > 0 ? `${h}h ${m}m` : `${m}m`
 }
-
-// ── (FCS 已移至 fcs-api.ts，DUTY 已移至 duty-api.ts) ─────────
 
 // ── Compose 控制 API 型別 ────────────────────────────────────────────────────
 export type ComposeEnv = 'dev' | 'qas' | 'prod'

@@ -54,11 +54,16 @@ export function handleEvent(
 
     case 'message_end': {
       const msg = (event as any).message;
-      if (msg?.role === 'assistant' && (msg.stopReason === 'error' || msg.stopReason === 'aborted' || msg.errorMessage)) {
+      if (msg?.role !== 'assistant') break;
+      if (msg.stopReason === 'error' || msg.stopReason === 'aborted' || msg.errorMessage) {
+        // Not terminal yet: pi may auto-retry or compact-and-retry after this. The route
+        // reports the final outcome once session.prompt() resolves.
         errorRef.v = msg;
         agentLog(msg.stopReason === 'aborted' ? 'WARN' : 'ERROR', sessionId,
           `model:${msg.stopReason ?? 'error'} ${msg.errorMessage ?? 'Unknown model error'}`);
-        send?.({ type: 'agent_error', message: msg.errorMessage ?? 'Unknown error', sessionId, agentId: AGENT_ID });
+      } else if (errorRef.v) {
+        agentLog('INFO', sessionId, 'model:recovered after earlier error');
+        errorRef.v = undefined;
       }
       break;
     }

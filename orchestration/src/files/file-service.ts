@@ -9,39 +9,30 @@
  *
  * 安全：
  *   - 檔名清理（避免路徑穿越）
- *   - MIME type 檢查
+ *   - 檔案類型政策（file-policy.ts：副檔名白名單決定 MIME，拒絕執行檔）
  *   - 大小限制（由 MAX_FILE_SIZE_BYTES 控制）
  */
 
 import fs from 'fs/promises';
 import path from 'path';
 import { nanoid } from 'nanoid';
-import { MAX_FILE_SIZE_BYTES, UPLOAD_ROOT } from '../config.js';
+import { createHash } from 'node:crypto';
+import { CONTAINER_SHARED_DIR, MAX_FILE_SIZE_BYTES, UPLOAD_ROOT } from '../config.js';
 import type { UploadedFile } from '../types.js';
+import { resolveUploadType } from './file-policy.js';
 
-const INDEX_FILE = path.join(UPLOAD_ROOT, 'files.json');
-
-// 允許的 MIME types
-const ALLOWED_MIME_TYPES = new Set([
-  'text/plain',
-  'text/markdown',
-  'text/csv',
-  'application/json',
-  'application/pdf',
-  'image/jpeg',
-  'image/png',
-  'image/gif',
-  'image/webp',
-  'application/zip',
-  'application/x-tar',
-  'application/octet-stream',
-]);
+/** Runner-visible path; records written by a Windows host may contain backslashes. */
+export function sharedContainerPath(storagePath: string): string {
+  return `${CONTAINER_SHARED_DIR}/${storagePath.replace(/\\/g, '/')}`;
+}
 
 export class FileService {
   private files = new Map<string, UploadedFile>();
+  readonly ready: Promise<void>;
+  private persistence = Promise.resolve();
 
-  constructor() {
-    this._loadIndex().catch(() => {});
+  constructor(private readonly root = UPLOAD_ROOT) {
+    this.ready = this._loadIndex();
   }
 
   /**
@@ -50,23 +41,37 @@ export class FileService {
   async saveFile(params: {
     buffer: Buffer;
     originalName: string;
-    mimeType: string;
+    /** Client- or peer-declared type; informational only, the stored type comes from the file policy. */
+    mimeType?: string;
     uploadedBy: string;
     isShared?: boolean;
     accessSessions?: string[];
+    source?: UploadedFile['source'];
+    sessionBound?: boolean;
   }): Promise<UploadedFile> {
+    await this.ready;
     if (params.buffer.length > MAX_FILE_SIZE_BYTES) {
       throw new Error(
         `File too large: ${params.buffer.length} bytes (max ${MAX_FILE_SIZE_BYTES})`,
       );
     }
+    const mimeType = resolveUploadType(params.originalName, params.buffer);
 
+    const sha256 = createHash('sha256').update(params.buffer).digest('hex');
+    if (params.source) {
+      const source = params.source;
+      const existing = [...this.files.values()].find(file =>
+        file.uploadedBy === params.uploadedBy && file.sha256 === sha256
+        && file.source?.sessionId === source.sessionId && file.source?.runId === source.runId
+        && file.source?.agentId === source.agentId && file.source?.path === source.path);
+      if (existing) return existing;
+    }
     // 清理檔名（防止路徑穿越）
     const safeName = path.basename(params.originalName).replace(/[^a-zA-Z0-9._-]/g, '_');
     const fileId = nanoid(12);
     const storageName = `${fileId}_${safeName}`;
 
-    const userDir = path.join(UPLOAD_ROOT, params.uploadedBy);
+    const userDir = path.join(this.root, params.uploadedBy);
     await fs.mkdir(userDir, { recursive: true });
 
     const absolutePath = path.join(userDir, storageName);
@@ -75,13 +80,16 @@ export class FileService {
     const record: UploadedFile = {
       fileId,
       originalName: params.originalName,
-      mimeType: params.mimeType,
+      mimeType,
       sizeBytes: params.buffer.length,
       uploadedBy: params.uploadedBy,
-      storagePath: path.join(params.uploadedBy, storageName),
+      storagePath: path.posix.join(params.uploadedBy, storageName),
       uploadedAt: Date.now(),
       isShared: params.isShared ?? false,
       accessSessions: params.accessSessions,
+      sha256,
+      source: params.source,
+      ...(params.sessionBound ? { sessionBound: true } : {}),
     };
 
     this.files.set(fileId, record);
@@ -102,7 +110,8 @@ export class FileService {
     requestingUserId: string,
     requestingSessionId?: string,
   ): Promise<{ buffer: Buffer; record: UploadedFile }> {
-    const record = this.files.get(fileId);
+    await this.ready;
+    const record = this.files.get(fileId) ?? this.findByContainerPath(fileId);
     if (!record) throw new Error(`File not found: ${fileId}`);
 
     // 存取控制
@@ -116,9 +125,16 @@ export class FileService {
       throw new Error(`Access denied to file ${fileId}`);
     }
 
-    const absolutePath = path.join(UPLOAD_ROOT, record.storagePath);
+    const absolutePath = path.join(this.root, record.storagePath);
     const buffer = await fs.readFile(absolutePath);
     return { buffer, record };
+  }
+
+  /** Agents often pass the read_shared_file path instead of the fileId it identifies. */
+  private findByContainerPath(value: string): UploadedFile | undefined {
+    const normalized = value.replace(/\\/g, '/');
+    if (!normalized.startsWith(`${CONTAINER_SHARED_DIR}/`)) return undefined;
+    return [...this.files.values()].find(file => sharedContainerPath(file.storagePath) === normalized);
   }
 
   /** 列出使用者上傳的檔案 */
@@ -132,9 +148,7 @@ export class FileService {
   listForSession(userId: string, sessionId: string): UploadedFile[] {
     return Array.from(this.files.values()).filter(
       (f) =>
-        f.uploadedBy === userId ||
-        f.isShared ||
-        f.accessSessions?.includes(sessionId),
+        (f.uploadedBy === userId || f.isShared) && f.accessSessions?.includes(sessionId),
     );
   }
 
@@ -146,10 +160,29 @@ export class FileService {
       throw new Error('Only the uploader can delete a file');
     }
 
-    const absolutePath = path.join(UPLOAD_ROOT, record.storagePath);
+    const absolutePath = path.join(this.root, record.storagePath);
     await fs.unlink(absolutePath).catch(() => {});
     this.files.delete(fileId);
     await this._persistIndex();
+  }
+
+  /**
+   * Deletes session-bound copies that no live local session can reach.
+   * `onlySessions` limits the scan to copies of just-deleted sessions so in-flight copies are untouched.
+   */
+  async releaseSessions(isLive: (sessionId: string) => boolean, onlySessions?: Iterable<string>): Promise<number> {
+    await this.ready;
+    const scope = onlySessions ? new Set(onlySessions) : undefined;
+    const removed = [...this.files.values()].filter(record =>
+      record.sessionBound
+      && (!scope || record.accessSessions?.some(id => scope.has(id)))
+      && !record.accessSessions?.some(isLive));
+    for (const record of removed) {
+      await fs.rm(path.join(this.root, record.storagePath), { force: true });
+      this.files.delete(record.fileId);
+    }
+    if (removed.length) await this._persistIndex();
+    return removed.length;
   }
 
   /** 共享檔案給指定 session */
@@ -170,18 +203,25 @@ export class FileService {
   // ── Private ──────────────────────────────────────────────────────────────
 
   private async _loadIndex(): Promise<void> {
-    await fs.mkdir(UPLOAD_ROOT, { recursive: true });
+    await fs.mkdir(this.root, { recursive: true });
     try {
-      const raw = await fs.readFile(INDEX_FILE, 'utf-8');
+      const raw = await fs.readFile(path.join(this.root, 'files.json'), 'utf-8');
       const records = JSON.parse(raw) as UploadedFile[];
       for (const r of records) this.files.set(r.fileId, r);
-    } catch {
-      // 首次啟動
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
   }
 
   private async _persistIndex(): Promise<void> {
     const records = Array.from(this.files.values());
-    await fs.writeFile(INDEX_FILE, JSON.stringify(records, null, 2), 'utf-8');
+    const next = this.persistence.then(async () => {
+      const indexFile = path.join(this.root, 'files.json');
+      const temporary = `${indexFile}.${nanoid(8)}.tmp`;
+      await fs.writeFile(temporary, JSON.stringify(records, null, 2), 'utf8');
+      await fs.rename(temporary, indexFile);
+    });
+    this.persistence = next.catch(error => console.error('[FileService] Index persistence failed:', error));
+    await next;
   }
 }

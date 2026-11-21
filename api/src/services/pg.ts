@@ -1,6 +1,6 @@
 /**
  * pg.ts
- * PostgreSQL 連線池（xxx database）
+ * PostgreSQL 連線池（database）
  * 會員、權限、API 金鑰、Passkey 等表都存在這裡。
  */
 import pg from "pg";

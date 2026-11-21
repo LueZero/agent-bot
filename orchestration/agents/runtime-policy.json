@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "runTimeoutMs": 1800000,
+  "connectTimeoutMs": 45000,
+  "modelRequestTimeoutMs": 300000,
+  "modelIdleTimeoutMs": 300000,
+  "compactionTimeoutMs": 300000,
+  "cancelGraceMs": 4000,
+  "delegationTimeoutMs": 1740000,
+  "modelMaxRetries": 3,
+  "retryBaseDelayMs": 2000
+}

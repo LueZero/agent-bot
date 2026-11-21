@@ -32,6 +32,12 @@ export function makeFinalResponseGuardExtension(
         return;
       }
 
+      // A failed or aborted model call is not an empty answer: Pi either retries it
+      // (and ends the agent again) or the run fails with that error. Another model
+      // call here would only add load to an overloaded server and reset Pi's retries.
+      const lastAssistant = [...event.messages].reverse().find((m: any) => m?.role === 'assistant') as any;
+      if (lastAssistant?.stopReason === 'error' || lastAssistant?.stopReason === 'aborted') return;
+
       // Delegated runs intentionally finish through the existing handoff
       // protocol. Do not add another user-visible response to that transport.
       if (run.response.delegatedRun) return;

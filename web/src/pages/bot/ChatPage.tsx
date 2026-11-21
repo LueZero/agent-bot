@@ -1,6 +1,9 @@
 import { memo, useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react'
 import {
   api,
+  parseExecutionBudgets,
+  watchExecutionStream,
+  type ClientExecutionBudgets,
   type ActiveContextActivity,
   type SessionStatsResponse,
   type SessionListItem,
@@ -27,6 +30,7 @@ import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import rehypeHighlight from 'rehype-highlight'
 import { getStorage, setStorage, STORAGE_KEYS } from '../../lib/storage'
+import { delegationDisplayName } from '../../lib/delegation'
 
 // ── Trace types ──────────────────────────────────────────────────────────────
 
@@ -165,6 +169,8 @@ export default function ChatPage() {
   const [liveTrace, setLiveTrace] = useState<TraceEvent[]>([])
   const liveTraceRef = useRef<TraceEvent[]>([])
   const abortRef = useRef<AbortController | null>(null)
+  const activeRunRef = useRef<string | null>(null)
+  const lastRunRef = useRef<{ runId: string; sessionId: string; agentId?: string; budgets?: ClientExecutionBudgets } | null>(null)
   // Start open on desktop, closed on mobile
   const [showSidebar, setShowSidebar] = useState(() => typeof window !== 'undefined' ? window.innerWidth >= 768 : true)
   const messageListRef = useRef<HTMLDivElement>(null)
@@ -425,22 +431,61 @@ export default function ChatPage() {
     setUploading(true)
     try {
       // session-bound 上傳：根據 session 類型自動路由（本機存 Pi、跨主機 proxy 到遠端）
-      const results = await Promise.all(
+      const settled = await Promise.allSettled(
         files.map(f => activeSession
           ? api.piSessionFileUpload(activeSession.id, f, activeSession.agentId)
           : api.piFileUpload(f)
         )
       )
-      setPendingFiles(prev => [...prev, ...results])
-      setFileList(prev => [...prev, ...results])
+      const results = settled.flatMap(r => r.status === 'fulfilled' ? [r.value] : [])
+      const failed = settled.flatMap((r, i) => r.status === 'rejected'
+        ? [`${files[i].name}：${r.reason instanceof Error ? r.reason.message : String(r.reason)}`]
+        : [])
+      if (results.length) {
+        setPendingFiles(prev => [...prev, ...results])
+        setFileList(prev => [...prev, ...results])
+      }
+      if (failed.length) setStreamError(`檔案上傳失敗：${failed.join('；')}`)
     } catch (err: any) {
       console.error('[file-upload]', err)
+      setStreamError(`檔案上傳失敗：${err instanceof Error ? err.message : String(err)}`)
     } finally {
       setUploading(false)
     }
   }
 
+  const inspectRun = async (sessionId: string, runId: string, agentId?: string): Promise<string> => {
+    try {
+      const budgets = lastRunRef.current?.runId === runId ? lastRunRef.current.budgets : undefined
+      const state = await api.piRunState(sessionId, runId, agentId, budgets?.controlTimeoutMs)
+      if (state.status === 'cancelling') return '狀態確認：已要求取消，但工作尚未確認停止；Session 保持鎖定，請勿重送。'
+      if (state.status === 'running') return '狀態確認：工作仍在執行，可按停止；請勿重送可能產生副作用的操作。'
+      if (state.status === 'done') return '狀態確認：執行已完成，請先重新載入歷史，避免重複執行。'
+      if (state.status === 'error') {
+        const code = state.errorCode ?? 'ERROR'
+        if (code === 'CANCELLED' || code === 'TIMEOUT') {
+          return `狀態確認：工作已停止（${code}）。可在同一對話接續，但已產生的外部操作不會回滾。`
+        }
+        if (code === 'INTERRUPTED' || code === 'RUNNER_RESTARTED') {
+          return `狀態確認：結果未送達（${code}），服務中斷前的工作可能只完成一部分，委派對象也可能仍在處理；請先確認檔案或外部操作結果，再決定是否重送。`
+        }
+        if (code === 'STOP_UNCONFIRMED' || code === 'STATE_UNAVAILABLE' || code === 'RUN_STATE_FAILED') {
+          return `狀態未確認（${code}）：無法確認工作已停止，可稍後按停止再次核對，請勿直接重送原操作。`
+        }
+        return `狀態確認：執行失敗並已結束（${code}）。可在同一對話接續，但已產生的外部操作不會回滾。`
+      }
+      return '執行狀態尚未確認，可按停止再次核對，請勿直接重送原操作。'
+    } catch (error) {
+      console.warn('Run state could not be confirmed', error)
+      return '無法取得執行狀態，可按停止再次核對；目前不能確認工作已停止。'
+    }
+  }
+
   const handleSend = async () => {
+    if (activeSession?.readOnly) {
+      setStreamError('委派 Session 為唯讀，請回到父對話繼續。')
+      return
+    }
     // 分流處理：
     //   prompt  → /name [args]   （pi runner 解析 slash 指令）
     //   skill   → skill:name [args]  （pi runner 的 skill 呼叫格式）
@@ -483,17 +528,24 @@ export default function ChatPage() {
     abortRef.current?.abort()
     const abort = new AbortController()
     abortRef.current = abort
+    const runId = crypto.randomUUID()
+    activeRunRef.current = runId
+    lastRunRef.current = { runId, sessionId: activeSession.id, agentId: activeSession.agentId ?? undefined }
 
     const token = getStorage(STORAGE_KEYS.memberToken) || getStorage(STORAGE_KEYS.apiKey, 'dev-key')
 
+    let watchdog: ReturnType<typeof watchExecutionStream> | undefined
     try {
+      const { client } = await api.piRuntimePolicy(abort.signal)
+      if (lastRunRef.current?.runId === runId) lastRunRef.current.budgets = client
+      watchdog = watchExecutionStream(abort, client.controlTimeoutMs)
       const res = await fetch('/api/orchestration/api/messages/send', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${token}`,
         },
-        body: JSON.stringify({ sessionId: activeSession.id, message: text, attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined, agentId: selectedAgentId }),
+        body: JSON.stringify({ sessionId: activeSession.id, message: text, attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined, agentId: selectedAgentId, runId }),
         signal: abort.signal,
       })
 
@@ -514,6 +566,7 @@ export default function ChatPage() {
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
+        watchdog.reset()
         buf += decoder.decode(value, { stream: true })
         const lines = buf.split('\n')
         buf = lines.pop() ?? ''
@@ -522,6 +575,13 @@ export default function ChatPage() {
           try {
             const evt = JSON.parse(line.slice(6)) as Record<string, unknown>
             switch (evt.type) {
+              case 'session_start':
+                if (evt.client && lastRunRef.current?.runId === runId) {
+                  lastRunRef.current.budgets = parseExecutionBudgets(evt.client)
+                  watchdog.dispose()
+                  watchdog = watchExecutionStream(abort, lastRunRef.current.budgets.controlTimeoutMs)
+                }
+                break
               case 'text_start': {
                 const existingText = findLastIdx(
                   liveTraceRef.current,
@@ -637,7 +697,6 @@ export default function ChatPage() {
 
               case 'tool_start': {
                 const toolName = (evt.toolName as string) ?? 'tool'
-                const isDelegate = toolName === 'delegate_agent'
                 // 一段文字後仍繼續呼叫工具，代表它是公開進度而非 final。
                 if (streamText.trim()) {
                   liveTraceRef.current = liveTraceRef.current.map(event =>
@@ -650,13 +709,11 @@ export default function ChatPage() {
                 }
                 // 後端送 evt.args（不是 evt.input）
                 const toolArgs = (evt.args ?? evt.input) as Record<string, unknown> | undefined
-                const displayName = isDelegate
-                  ? ((toolArgs?.toAgentId as string) ?? (toolArgs?.agentId as string) ?? '代理人')
-                  : toolName
+                const delegateName = delegationDisplayName(toolName, toolArgs)
                 const newEvt: TraceEvent = {
                   id: String(evt.toolCallId ?? `${evt.runId ?? activeSession.id}:tool:${Date.now()}`),
-                  type: isDelegate ? 'delegate' : 'toolCall',
-                  name: displayName,
+                  type: delegateName ? 'delegate' : 'toolCall',
+                  name: delegateName ?? toolName,
                   input: toolArgs,
                   toolCallId: evt.toolCallId as string | undefined,
                   startedAt: Date.now(),
@@ -708,9 +765,11 @@ export default function ChatPage() {
               // 前端也改為 REPLACE 語意，避免雙重累積造成頁面 DOM 爆炸無法滾動
               case 'tool_progress': {
                 const progressText = (evt.text as string) ?? ''
-                if (!progressText) break
+                if (!progressText.trim()) break
+                const progressCallId = typeof evt.toolCallId === 'string' ? evt.toolCallId : undefined
                 const lastDelegate = findLastIdx(liveTraceRef.current,
-                  e => e.type === 'delegate' && !e.endedAt)
+                  e => e.type === 'delegate' && !e.endedAt
+                    && (!progressCallId || e.toolCallId === progressCallId))
                 if (lastDelegate >= 0) {
                   const updated = liveTraceRef.current.map((e, i) =>
                     i === lastDelegate
@@ -763,6 +822,40 @@ export default function ChatPage() {
                   api.piMessages(activeSession.id, activeSession.agentId ?? undefined)
                     .then(msgs => { if (msgs.length > 0) setMessages(msgs) })
                     .catch(() => {})
+                }
+                break
+              }
+
+              case 'model_retry': {
+                const attempt = Number(evt.attempt ?? 0)
+                const maxAttempts = Number(evt.maxAttempts ?? 0)
+                const delaySec = Math.max(0, Math.round(Number(evt.delayMs ?? 0) / 1000))
+                const newEvt: TraceEvent = {
+                  id: `${evt.runId ?? activeSession.id}:retry:${attempt}:${Date.now()}`,
+                  type: 'retry',
+                  name: maxAttempts > 0 ? `模型重試 ${attempt}/${maxAttempts}` : '模型重試',
+                  content: `${(evt.message as string) || '模型回應失敗'}\n${delaySec} 秒後重試`,
+                  startedAt: Date.now(),
+                }
+                liveTraceRef.current = [...liveTraceRef.current, newEvt]
+                setLiveTrace(liveTraceRef.current)
+                break
+              }
+
+              case 'model_retry_end': {
+                const lastRetry = findLastIdx(liveTraceRef.current, e => e.type === 'retry' && !e.endedAt)
+                if (lastRetry >= 0) {
+                  const failed = evt.success === false
+                  const updated = liveTraceRef.current.map((e, i) =>
+                    i === lastRetry ? {
+                      ...e,
+                      endedAt: Date.now(),
+                      isError: failed,
+                      content: failed ? ((evt.finalError as string) || e.content) : e.content,
+                    } : e
+                  )
+                  liveTraceRef.current = updated
+                  setLiveTrace(updated)
                 }
                 break
               }
@@ -837,21 +930,18 @@ export default function ChatPage() {
                 liveTraceRef.current = []
                 setLiveTrace([])
                 setStreamError((evt.message as string) ?? '串流發生錯誤')
-                setSending(false)
-                return
-
-              case 'agent_error':
-                setStreamContent('')
-                liveTraceRef.current = []
-                setLiveTrace([])
-                setStreamError((evt.message as string) ?? '代理人發生錯誤')
+                {
+                  const state = await inspectRun(activeSession.id, runId, activeSession.agentId ?? undefined)
+                  if (activeRunRef.current === runId) setStreamError(`${evt.message ?? '串流發生錯誤'}\n${state}`)
+                }
                 setSending(false)
                 return
             }
-          } catch { /* ignore parse error */ }
+          } catch (error) { throw new Error(`Invalid agent stream: ${String(error)}`) }
         }
       }
-      // stream ended without done event — fetch latest messages so the reply isn't lost
+      const state = await inspectRun(activeSession.id, runId, activeSession.agentId ?? undefined)
+      if (activeRunRef.current === runId) setStreamError(`串流在收到完成結果前中斷。\n${state}`)
       setStreamContent('')
       liveTraceRef.current = []
       setLiveTrace([])
@@ -859,20 +949,30 @@ export default function ChatPage() {
         .then(msgs => { if (msgs.length > 0) setMessages(msgs) })
         .catch(() => {})
     } catch (err) {
+      abort.abort()
       if ((err as Error).name !== 'AbortError') {
-        setStreamError('連線中斷，請重試')
+        const state = await inspectRun(activeSession.id, runId, activeSession.agentId ?? undefined)
+        if (activeRunRef.current === runId) setStreamError(`連線中斷。\n${state}`)
         setStreamContent('')
       }
     } finally {
-      setSending(false)
+      watchdog?.dispose()
+      if (activeRunRef.current === runId) {
+        activeRunRef.current = null
+        setSending(false)
+      }
     }
   }
 
   const handleAbort = async () => {
-    if (!activeSession) return
+    const previous = lastRunRef.current
+    const runId = activeRunRef.current ?? (previous?.sessionId === activeSession?.id ? previous?.runId : undefined)
+    if (!activeSession || !runId) return
     const token = getStorage(STORAGE_KEYS.memberToken) || getStorage(STORAGE_KEYS.apiKey, 'dev-key')
+    let stopMessage = '已要求停止，但未能確認工作已結束；請稍後確認執行狀態。'
     try {
-      await fetch('/api/orchestration/api/messages/abort', {
+      const budgets = previous?.runId === runId && previous.budgets ? previous.budgets : (await api.piRuntimePolicy()).client
+      const response = await fetch('/api/orchestration/api/messages/abort', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -882,18 +982,30 @@ export default function ChatPage() {
           sessionId: activeSession.id,
           agentId: selectedAgentId || undefined,
           reason: 'user_abort',
+          runId,
         }),
+        signal: AbortSignal.timeout(budgets.abortTimeoutMs),
       })
-    } catch {
-      // Even if the abort proxy fails, release the browser-side stream.
+      if (response.status === 200) {
+        const result = await response.json() as { stopped?: boolean }
+        if (result.stopped === true) stopMessage = '已確認停止目前處理'
+      }
+    } catch (error) {
+      console.warn('Run cancellation could not be confirmed', error)
     } finally {
-      abortRef.current?.abort()
-      abortRef.current = null
-      setSending(false)
-      setStreamContent('')
-      liveTraceRef.current = []
-      setLiveTrace([])
-      setStreamError('已停止目前處理')
+      if (stopMessage !== '已確認停止目前處理') {
+        stopMessage = await inspectRun(activeSession.id, runId, activeSession.agentId ?? undefined)
+      }
+      if (activeRunRef.current === runId || (!activeRunRef.current && lastRunRef.current?.runId === runId)) {
+        abortRef.current?.abort()
+        abortRef.current = null
+        activeRunRef.current = null
+        setSending(false)
+        setStreamContent('')
+        liveTraceRef.current = []
+        setLiveTrace([])
+        setStreamError(stopMessage)
+      }
     }
   }
 
@@ -908,10 +1020,18 @@ export default function ChatPage() {
     abortRef.current?.abort()
     const abort = new AbortController()
     abortRef.current = abort
-
+    const runId = crypto.randomUUID()
+    activeRunRef.current = runId
+    lastRunRef.current = { runId, sessionId: activeSession.id, agentId: selectedAgentId || undefined }
+    let watchdog: ReturnType<typeof watchExecutionStream> | undefined
+    let terminal = false
     try {
-      const res = await api.piCompact(activeSession.id, selectedAgentId || undefined, customInstructions, abort.signal)
-      if (!res.ok || !res.body) return
+      const { client } = await api.piRuntimePolicy(abort.signal)
+      if (lastRunRef.current?.runId === runId) lastRunRef.current.budgets = client
+      watchdog = watchExecutionStream(abort, client.controlTimeoutMs)
+      const res = await api.piCompact(activeSession.id, runId, selectedAgentId || undefined, customInstructions, abort.signal)
+      if (!res.ok) throw new Error(await res.text())
+      if (!res.body) throw new Error('Missing compaction response')
 
       const reader = res.body.getReader()
       const decoder = new TextDecoder()
@@ -920,14 +1040,21 @@ export default function ChatPage() {
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
+        watchdog.reset()
         buf += decoder.decode(value, { stream: true })
         const lines = buf.split('\n')
         buf = lines.pop() ?? ''
         for (const line of lines) {
           if (!line.startsWith('data: ')) continue
-          try {
+          {
             const evt = JSON.parse(line.slice(6)) as Record<string, unknown>
-            if (evt.type === 'compaction_start') {
+            if (evt.type === 'session_start' && evt.client && lastRunRef.current?.runId === runId) {
+              lastRunRef.current.budgets = parseExecutionBudgets(evt.client)
+              watchdog.dispose()
+              watchdog = watchExecutionStream(abort, lastRunRef.current.budgets.controlTimeoutMs)
+            } else if (evt.type === 'done') {
+              terminal = true
+            } else if (evt.type === 'compaction_start') {
               liveTraceRef.current = [...liveTraceRef.current, {
                 id: `${activeSession.id}:compaction:${Date.now()}`,
                 type: 'compaction' as const,
@@ -968,15 +1095,22 @@ export default function ChatPage() {
                 refreshSessionStats(activeSession, true).catch(() => {})
               }
             } else if (evt.type === 'error') {
-              // 只有在 compaction_end 從未送達時才會收到此 error（例如 model 連線失敗）
+              terminal = true
               setStreamError((evt.message as string) ?? '壓縮失敗')
             }
-          } catch { /* ignore */ }
+          }
         }
       }
+      if (!terminal) throw new Error('Compaction stream ended before completion')
     } catch (err) {
-      if ((err as Error).name !== 'AbortError') setStreamError('壓縮連線中斷，請重試')
+      abort.abort()
+      if ((err as Error).name !== 'AbortError') {
+        const state = await inspectRun(activeSession.id, runId, selectedAgentId || undefined)
+        setStreamError(`壓縮未確認完成：${String(err)}\n${state}`)
+      }
     } finally {
+      watchdog?.dispose()
+      if (activeRunRef.current === runId) activeRunRef.current = null
       setCompacting(false)
       // 短暫保留 trace 讓使用者看到結果，3 秒後清除
       setTimeout(() => { liveTraceRef.current = []; setLiveTrace([]) }, 3000)
@@ -1001,9 +1135,38 @@ export default function ChatPage() {
     }
   }
 
+  const handleOpenParentSession = async () => {
+    const child = activeSession
+    if (!child?.parentSessionId || !child.parentAgentId || child.parentSessionId === child.id) return
+    try {
+      const list = await api.piSessions(child.parentAgentId)
+      const parent = list.find(s => s.id === child.parentSessionId && s.agentId === child.parentAgentId)
+      if (!parent) {
+        setStreamError('找不到此委派工作的父對話。')
+        return
+      }
+      setSelectedAgentId(child.parentAgentId)
+      setStorage(STORAGE_KEYS.chatSessionId, parent.id)
+      setSessions(list)
+      setActiveSession(parent)
+      setMessages([])
+      setShowSidebar(false)
+    } catch (err) {
+      setStreamError(`無法載入父對話：${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
   const handleDeleteSession = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation()
-    await api.piSessionDelete(id).catch(() => {})
+    if (sessions.find(s => s.id === id)?.readOnly) return
+    try {
+      const result = await api.piSessionDelete(id)
+      // Accepted but a target has not confirmed yet: the session is already closed and cleanup is retried server-side.
+      if (result?.status === 'deleting') setStreamError('刪除已受理：對話已關閉，部分節點尚未回應，系統會自動完成清理。')
+    } catch (error) {
+      setStreamError(`刪除尚未完成，已保留對話供重試：${error instanceof Error ? error.message : String(error)}`)
+      return
+    }
     setSessions(prev => prev.filter(s => s.id !== id))
     if (activeSession?.id === id) {
       const remaining = sessions.filter(s => s.id !== id)
@@ -1123,7 +1286,7 @@ export default function ChatPage() {
           )}
           {sessions.map(s => (
             <div
-              key={s.id}
+              key={`${s.id}:${s.agentId ?? ''}`}
               role="button"
               tabIndex={0}
               onClick={() => { setActiveSession(s); if (window.innerWidth < 768) setShowSidebar(false) }}
@@ -1138,6 +1301,7 @@ export default function ChatPage() {
                 <p className={clsx('text-xs font-medium truncate', activeSession?.id === s.id ? 'text-th-primary' : 'text-th-text')}>
                   {s.firstPrompt ?? s.id.slice(0, 8)}
                 </p>
+                {s.readOnly && <p className="text-[10px] text-amber-500 mt-0.5">委派工作（唯讀）</p>}
                 <p className="text-[11px] text-th-text-3 mt-0.5">{new Date(s.createdAt).toLocaleDateString('zh-TW')}</p>
                 {s.tokenUsage && s.tokenUsage.totalCostUsd > 0 && (
                   <p className="text-[10px] text-th-text-3/70 mt-0.5 tabular-nums">
@@ -1156,12 +1320,14 @@ export default function ChatPage() {
                   : <Sparkles size={12} />
                 }
               </button>
-              <button
-                onClick={(e) => handleDeleteSession(s.id, e)}
-                className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-red-500/20 text-th-text-3 hover:text-red-500 transition-all flex-shrink-0"
-              >
-                <Trash2 size={12} />
-              </button>
+              {!s.readOnly && (
+                <button
+                  onClick={(e) => handleDeleteSession(s.id, e)}
+                  className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-red-500/20 text-th-text-3 hover:text-red-500 transition-all flex-shrink-0"
+                >
+                  <Trash2 size={12} />
+                </button>
+              )}
             </div>
           ))}
         </div>
@@ -1288,7 +1454,7 @@ export default function ChatPage() {
           {/* Compact button */}
           <button
             onClick={() => handleCompact()}
-            disabled={!activeSession || sending || compacting}
+            disabled={!activeSession || activeSession.readOnly || sending || compacting}
             title="手動壓縮對話 Context（節省 token）"
             className="p-1.5 rounded-lg hover:bg-th-hover text-th-text-3 hover:text-teal-500 disabled:opacity-40 disabled:cursor-not-allowed transition-colors flex-shrink-0"
           >
@@ -1322,6 +1488,22 @@ export default function ChatPage() {
             <Plus size={15} strokeWidth={1.8} />
           </button>
         </div>
+
+        {activeSession?.readOnly && (
+          <div className="flex items-center justify-between gap-3 px-4 py-2 border-b border-amber-500/30 bg-amber-500/10 text-xs text-th-text">
+            <span>這是唯讀的委派工作紀錄；如需繼續，請回到父對話。</span>
+            {activeSession.parentSessionId
+              && activeSession.parentSessionId !== activeSession.id
+              && activeSession.parentAgentId && (
+                <button
+                  onClick={handleOpenParentSession}
+                  className="text-th-primary hover:underline flex-shrink-0"
+                >
+                  開啟父對話
+                </button>
+              )}
+          </div>
+        )}
 
         <div
           ref={messageListRef}
@@ -1537,7 +1719,7 @@ export default function ChatPage() {
             {/* Paperclip button — outside the text box */}
             <button
               onClick={() => fileInputRef.current?.click()}
-              disabled={!activeSession || sending}
+              disabled={!activeSession || activeSession.readOnly || sending}
               title="附加檔案"
               className="h-[46px] w-[46px] flex-shrink-0 inline-flex items-center justify-center rounded-xl border border-th-border-2 bg-th-surface text-th-text-3 hover:text-th-primary hover:border-th-primary/50 hover:bg-th-primary/10 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
             >
@@ -1727,7 +1909,7 @@ export default function ChatPage() {
               />
               <button
                 onClick={sending ? handleAbort : handleSend}
-                disabled={sending ? !activeSession : ((!input.trim() && !selectedCmd && pendingFiles.length === 0) || !activeSession)}
+                disabled={activeSession?.readOnly || (sending ? !activeSession : ((!input.trim() && !selectedCmd && pendingFiles.length === 0) || !activeSession))}
                 title={sending ? '停止目前處理' : '送出'}
                 className={clsx(
                   'flex-shrink-0 p-1.5 rounded-lg text-white disabled:opacity-40 disabled:cursor-not-allowed transition-colors self-end',

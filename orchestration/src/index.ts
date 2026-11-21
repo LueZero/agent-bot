@@ -26,7 +26,8 @@ import { A2ARouter } from './orchestrator/a2a-router.js';
 import { SessionStore } from './session/session-store.js';
 import { FileService } from './files/file-service.js';
 import { buildAgentsRouter } from './routes/agents.js';
-import { buildSessionsRouter } from './routes/sessions.js';
+import { buildSessionsRouter, purgeOrphanedDelegations, reconcileRuns, retryPendingDeletions } from './routes/sessions.js';
+import { storageProbe } from './utils/storage-probe.js';
 import { buildMessagesRouter } from './routes/messages.js';
 import { buildFilesRouter } from './routes/files.js';
 import { buildA2ARouter } from './routes/a2a.js';
@@ -42,12 +43,16 @@ import { PG_CONFIG, PG_ENABLED } from './config.js';
 import { buildInsightsRouter } from './routes/insights.js';
 import { InsightStore } from './services/insight-store.js';
 import { InsightAnalyzer } from './services/insight-analyzer.js';
+import { readNodePolicy, serveExecutionPolicy } from './orchestrator/execution-policy.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+// Delegations run inside this process: a running delegation record older than this was orphaned by a restart.
+const PROCESS_STARTED_AT = Date.now();
 
 async function bootstrap() {
   // ── 生產環境密鑰安全驗證（最優先執行）────────────────────────────────────
   assertProductionSecrets();
+  readNodePolicy();
 
   // ── 確保必要目錄存在 ─────────────────────────────────────────────────────
   await fs.mkdir(SESSION_ROOT, { recursive: true });
@@ -64,7 +69,44 @@ async function bootstrap() {
   await sessionStore.init();
 
   const fileService = new FileService();
-  const a2aRouter = new A2ARouter(agentRegistry, sessionStore);
+  await fileService.ready;
+  if (sessionStore.indexLoaded) {
+    const released = await fileService.releaseSessions(id => sessionStore.get(id) !== undefined);
+    if (released) console.log(`[FileService] Removed ${released} delegated file(s) of deleted sessions`);
+  }
+  // Background housekeeping; Runners may still be starting, so nothing here blocks startup.
+  let maintaining = false;
+  const maintain = async () => {
+    if (maintaining) return;
+    maintaining = true;
+    try {
+      await reconcileRuns(sessionStore, PROCESS_STARTED_AT, agentRegistry);
+      if (sessionStore.indexLoaded) {
+        await retryPendingDeletions(sessionStore, fileService);
+        await purgeOrphanedDelegations(sessionStore, fileService, agentRegistry);
+      }
+    } catch (error) {
+      console.warn('[maintenance] Session housekeeping failed:', error);
+    } finally {
+      maintaining = false;
+    }
+  };
+  void maintain();
+  setInterval(maintain, 60 * 60 * 1000).unref();
+  // Accepted deletions that a target has not confirmed yet are retried sooner than the hourly sweep.
+  let retryingDeletions = false;
+  setInterval(async () => {
+    if (retryingDeletions || maintaining || !sessionStore.indexLoaded) return;
+    retryingDeletions = true;
+    try {
+      await retryPendingDeletions(sessionStore, fileService);
+    } catch (error) {
+      console.warn('[maintenance] Deletion retry failed:', error);
+    } finally {
+      retryingDeletions = false;
+    }
+  }, 5 * 60 * 1000).unref();
+  const a2aRouter = new A2ARouter(agentRegistry, sessionStore, fileService);
 
   // ── 任務排程子系統（需 PG_URL）──────────────────────────────────────────
   let taskStore: PgTaskStore | null = null;
@@ -96,7 +138,7 @@ async function bootstrap() {
   //             上限 1000/15min ≈ 1.1 req/s，正常監控頁重整不受影響
   //
   // 舊設定 300/15min 全 IP 共用會導致：多位使用者 + A2A 內部呼叫 + 監控頁重整
-  // 短時間打爆限制 → 前端全部變「載入中」，DCB 收到 429 無法執行委派任務
+  // 短時間打爆限制 → 前端全部變「載入中」，被委派代理人收到 429 無法執行委派任務
 
   /** 從 Authorization header 安全解析 JWT sub/id（失敗回退 IP） */
   function extractRateLimitKey(req: import('express').Request): string {
@@ -144,7 +186,11 @@ async function bootstrap() {
   });
 
   // 健康檢查（不需鑑權）
-  app.get('/health', (_req, res) => {
+  const storageHealthy = storageProbe([SESSION_ROOT, UPLOAD_ROOT]);
+  app.get('/health', async (_req, res) => {
+    if (!await storageHealthy()) {
+      return res.status(503).json({ status: 'error', code: 'STORAGE_UNAVAILABLE', ts: Date.now() });
+    }
     res.json({ status: 'ok', ts: Date.now() });
   });
 
@@ -155,6 +201,7 @@ async function bootstrap() {
   (app as any)._agentRegistry = agentRegistry;
 
   // API 路由
+  app.get('/api/runtime-policy', authMiddleware, serveExecutionPolicy);
   app.use('/api/agents', authMiddleware, buildAgentsRouter(agentRegistry));
   app.use('/api/sessions', authMiddleware, buildSessionsRouter(sessionStore, fileService));
   app.use('/api/messages', authMiddleware, buildMessagesRouter(sessionStore, fileService));

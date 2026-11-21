@@ -1,61 +1,75 @@
 # Ch.15 — MCP 工具協定
 
-教學來源：[ch15-mcp.md](../claude-code-from-source/book/ch15-mcp.md)
+這篇說明 MCP（Model Context Protocol，連接外部標準工具的協定）在本平台的狀況，以及若要採用應先具備哪些安全條件。適合評估要不要接入外部工具伺服器的人。
 
-## 本章判定
+對照教材：*claude-code-from-source* Ch.15 MCP。
 
-**未設計。** 目前 Agent tools 是 pi built-ins、JS ToolDefinition 與 bash scripts，沒有 MCP server config、transport、OAuth、connection state 或 tool wrapping。
+## 本篇重點
 
-MCP 不是每個系統都必須使用；但若未來要連接更多標準工具，應先做正式採用／不採用決策。
+- **判定：未設計。**
+- 目前 Agent 的工具來自 pi 內建工具、平台工具、`tools/` 下的 JS 自訂工具與 shell 腳本；沒有 MCP 伺服器設定、傳輸、OAuth 或連線狀態管理。
+- MCP 不是必須的；若未來要接更多標準工具，應先正式決定採用或不採用。
 
-## 教學原則
+## 設計原則（教材）
 
-- 先從 stdio transport 起步，再依需要加入 HTTP/SSE/OAuth。
-- 設定有 scope、priority 與 trust boundary。
-- 工具名稱正規化為有限字元／長度並加 server prefix。
-- Tool annotations 影響 read-only/concurrency，但仍須本地 policy。
-- OAuth lazy 啟動，401 後才進 discovery。
-- Connection 有 disconnected/connecting/connected/failed/expired 狀態。
-- connect、list、call 各有分層 timeout。
-- 輸出需處理惡意 Unicode、大小與錯誤 body。
+- 先從 stdio 傳輸開始，需要時再加 HTTP／SSE／OAuth。
+- 設定要有範圍、優先序與信任邊界。
+- 工具名稱正規化（限制字元與長度）並加上伺服器前綴。
+- 工具註記（唯讀、破壞性）只是參考，仍要經本地政策。
+- OAuth 延後啟動，收到 401 才進入探索流程。
+- 連線狀態：未連線、連線中、已連線、失敗、過期。
+- 連線、列出工具、呼叫工具各有獨立逾時。
+- 輸出要處理惡意 Unicode、過大內容與錯誤本文。
 
-## 現有可替代但不等價的能力
+## pi 框架提供什麼
 
-- Custom Tool Loader 可載入本地 JS tools。
-- A2A 是 Agent-to-Agent transport，不是 MCP。
-- Skills 中用 curl/bash 連外，不提供標準工具 discovery 或 capability negotiation。
-- pi vendored source可能具有 MCP 能力，但 Runner 未配置或暴露；不能算已實作。
+- 本平台使用的 pi 套件沒有被設定成提供 MCP；Runner 沒有開放任何 MCP 設定，因此不能算已實作。
 
-## 未設計項目
+## 本平台怎麼用
 
-- `mcpServers` manifest/schema 與設定 scope。
-- stdio/HTTP transport 生命週期。
-- tool name prefix/collision/description cap。
-- server allowlist、command/path/env policy。
-- OAuth discovery、token storage、refresh、expiry。
-- MCP connection registry、batch connect、reconnect/backoff。
-- readOnly/destructive annotation 對 PolicyEngine 的映射。
-- output Unicode sanitation、byte budget、structured error。
-- DNS rebinding/SSRF 防護。
-- per-server audit、health、quota。
+目前只有以下「可替代但不等價」的能力：
 
-## 採用建議
+- 自訂工具載入器：載入本地 `agents/<id>/tools/*.js`。
+- A2A：Agent 對 Agent 的委派傳輸，不是 MCP。
+- Skill 內以 `curl`／shell 連外：沒有標準的工具探索與能力協商。
 
-第一階段只允許部署者管理的 stdio server：
+## 限制與待補
 
-- manifest 使用 exact executable 與 args allowlist；
-- 不允許 Agent／使用者任意提供 command；
-- server process 使用非 root、固定 cwd、最小 env、CPU/memory/time limits；
-- MCP tool 先經本地 Tool Policy wrapper，再進 pi；
-- 工具名稱使用 `mcp__<server>__<tool>`。
+尚未設計：
 
-HTTP/OAuth transport 等 stdio 安全模型及測試成熟後再加入。
+- `mcpServers` 設定檔 Schema 與設定範圍。
+- stdio／HTTP 傳輸的生命週期。
+- 工具名稱前綴、衝突處理、描述長度上限。
+- 伺服器允許清單，以及指令、路徑、環境變數的政策。
+- OAuth 探索、權杖保存、更新與過期。
+- 連線登錄、批次連線、重連與退避。
+- 唯讀／破壞性註記如何對應到本地工具政策。
+- 輸出 Unicode 清理、位元組上限、結構化錯誤。
+- DNS rebinding／SSRF 防護。
+- 每個伺服器的稽核、健康狀態與配額。
 
-## 驗收（若採用）
+## 建議方向與驗收
 
-- 不可信 config 無法啟動任意 process 或連任意內網位址。
-- tool collision、過長 description、惡意 Unicode 被正規化。
-- connect/list/call timeout 可獨立觀察。
-- 連線過期可復原且不會重複副作用。
-- MCP annotation 不可繞過本地 approval policy。
+第一階段只允許部署者管理的 stdio 伺服器：
 
+- 設定檔指定確切的執行檔與參數允許清單；
+- 不允許 Agent 或使用者自行提供指令；
+- 伺服器程序以非 root、固定工作目錄、最小環境變數執行，並限制 CPU、記憶體與時間；
+- MCP 工具先經本地工具政策包裝，再交給 pi；
+- 工具命名為 `mcp__<server>__<tool>`。
+
+HTTP／OAuth 等 stdio 的安全模型與測試成熟後再加入。
+
+驗收（若採用）：
+
+- 不可信的設定無法啟動任意程序或連到任意內網位址。
+- 工具名稱衝突、過長描述與惡意 Unicode 會被正規化。
+- 連線、列出、呼叫的逾時可分別觀察。
+- 連線過期可復原，且不會重複產生副作用。
+- MCP 註記無法繞過本地的核准政策。
+
+## 相關文件
+
+- [Ch.06 工具](06-tools.md)：工具權限與政策
+- [Ch.12 擴充](12-extensibility.md)：自訂工具
+- [SECURITY.md](../SECURITY.md)：網路與憑證安全

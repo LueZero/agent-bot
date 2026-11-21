@@ -1,49 +1,56 @@
-# Ch.14 — Input、Action 與互動狀態
+# Ch.14 — 輸入、操作與互動狀態
 
-教學來源：[ch14-input-interaction.md](../claude-code-from-source/book/ch14-input-interaction.md)
+這篇說明使用者的輸入（訊息、附件、停止、核准）如何被驗證並轉成系統可處理的操作，以及目前缺少的核准流程。適合開發 API 或前端互動的人。
 
-## 本章判定
+對照教材：*claude-code-from-source* Ch.14 Input & Interaction。
 
-**orchestration repo 內未設計。** API 有 JSON/Zod/Prompt Guard 等輸入邊界，但沒有 UI keybinding、modal interaction 或 context-aware action system。應保留此章作未來前端與 approval UX 的契約。
+## 本篇重點
 
-## 教學原則
+- **判定：部分符合（核准流程未設計）。**
+- API 有輸入邊界：JSON 大小上限、部分 Zod 驗證、Session ID 格式檢查、訊息長度上限、Prompt Guard。
+- 沒有統一的「使用者操作」型別，也沒有可驗證的核准（approve／deny）流程。
 
-- 原始輸入應儘早轉為 typed action。
-- Binding（資料）與 handler（程式）分離。
-- Context 是一級概念，dialog/approval/editor 等模式決定 action 優先序。
-- chord/modal input 使用明確 state machine。
-- 保留鍵／不可用 action 在設定載入時就拒絕。
-- 平台差異在 binding 層解決，不散落於 handler。
-- State machine 使用 discriminated union 與 exhaustive checks。
+## 設計原則（教材）
 
-## 現有輸入層
+- 原始輸入應儘早轉成有型別的操作（action）。
+- 按鍵對應（資料）與處理程式分開。
+- 目前所在情境（對話框、核准、編輯）決定哪個操作優先。
+- 組合鍵與模式輸入用明確的狀態機。
+- 保留或無效的操作在載入設定時就拒絕。
+- 平台差異在對應層處理，不散落在處理程式。
+- 狀態機用可辨識聯集（discriminated union）並窮舉檢查。
+
+## pi 框架提供什麼
+
+- 工具參數以 TypeBox Schema 定義與驗證。
+- `AgentSession` 支援送出、中止、插話（steer）、後續訊息（follow-up）。
+- pi 終端機介面的按鍵系統本平台不使用。
+
+## 本平台怎麼用
 
 | 邊界 | 現況 |
 |---|---|
-| Orchestrator JSON | Express limit、部分 Zod schema |
-| Runner Prompt | 8 MB JSON limit、32K message limit、regex Prompt Guard |
-| Tool input | TypeBox/pi schema |
-| Agent routing | coordinator Skill 的自然語言判斷 |
-| Approval input | 尚無程式化 action/token |
+| Orchestrator JSON | 請求本文上限 4 MB；部分路由以 Zod 驗證 |
+| Runner Prompt | 請求本文上限 8 MB；單則訊息上限 32,000 字；Session ID 格式檢查；Prompt Guard 以正規表示式檢查注入樣式 |
+| 上傳檔案 | 伺服器依副檔名決定 MIME；封鎖執行檔（415 `FILE_TYPE_BLOCKED`） |
+| 工具參數 | TypeBox／pi Schema |
+| 選擇 Agent | 協調者依 `AGENTS.md` 與 `list_agents` 以自然語言判斷 |
+| 停止 | 前端呼叫中止 API；Runner 確認停止回 200、未確認回 202 或 409 `STOP_UNCONFIRMED` |
+| 核准 | 尚無程式化的操作與憑證 |
 
-## 符合項目
+- SSE 事件都有 `type` 欄位，可作為前端狀態處理的輸入。
+- 單則訊息估計超出模型容量時，送出前就回 `CONTEXT_EXCEEDED`，不寫入歷史（見 [Ch.17](17-performance.md)）。
 
-- 部分 API 路由已用 Zod 將 JSON 轉成 typed DTO。
-- Tool args 有 schema。
-- Prompt 有長度限制與 injection pattern 檢查。
-- SSE event 已有 type 欄位，可成為前端 action reducer 輸入。
+## 限制與待補
 
-## 需補強／未設計
+- API Schema 沒有集中管理與版本化。
+- Prompt Guard 是正規表示式，會有誤判與漏判，不能當成授權機制。
+- 沒有 `UserAction` 聯集型別（送出、中止、插話、後續、核准、拒絕、續行）。
+- 沒有核准情境與狀態機，介面可能重送或核准到錯誤的操作。
+- WebSocket 訊息的 Schema、序號與確認／重播沒有定義（目前只用於連線狀態）。
+- 協調者的澄清與確認只靠自然語言，不是可驗證的操作。
 
-- API schema 沒有集中版本化；Session ID 仍只是任意 string。
-- Prompt Guard regex 會有 false positive/false negative，不能當 authorization。
-- 沒有 `UserAction` union：submit、abort、steer、follow-up、approve、deny、resume。
-- 沒有 approval context/state machine，容易讓 UI 重送或核准錯誤操作。
-- WebSocket message schema、sequence、ack/replay 契約未文件化。
-- Attachments 與 Prompt 的 ownership/context binding 需在 typed boundary 驗證。
-- Reference coordinator 的澄清／確認只靠自然語言格式，不是可驗證 action。
-
-## 建議 Action 模型
+## 建議方向與驗收
 
 ```ts
 type UserAction =
@@ -54,12 +61,19 @@ type UserAction =
   | { type: "background.inspect"; runId };
 ```
 
-所有 Action 必須 schema validate、ownership validate、idempotency validate，再交給 handler。
+每個操作都先做 Schema 驗證、擁有者驗證與冪等驗證，再交給處理程式。
 
-## 驗收
+驗收：
 
-- 重送同 request/action 不會重複產生副作用。
-- Approval dialog 開啟時，submit/steer 等衝突 action 有明確處理。
-- 未知 action/version 被安全拒絕。
-- 每個 action 都能追蹤 user/session/run/request。
-- 前端快捷鍵或按鈕不直接組裝任意 Runner URL。
+- 重送同一個請求／操作不會重複產生副作用。
+- 核准對話框開啟時，送出、插話等衝突操作有明確處理方式。
+- 未知的操作或版本會被安全拒絕。
+- 每個操作都能追蹤到使用者、Session、Run 與請求。
+- 前端按鈕不會直接組出任意的 Runner URL。
+
+## 相關文件
+
+- [Ch.04 API 層](04-api-layer.md)：API 與錯誤碼
+- [Ch.06 工具](06-tools.md)：權限與核准
+- [Ch.13 串流介面](13-terminal-ui.md)：事件顯示
+- [SECURITY.md](../SECURITY.md)：輸入與檔案安全

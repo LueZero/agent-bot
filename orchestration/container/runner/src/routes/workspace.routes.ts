@@ -13,7 +13,8 @@ import path from 'path';
 import { SESSIONS_DIR } from '../config.js';
 import { agentLog } from '../logger.js';
 import { getSession } from '../session-manager.js';
-import { userAgentDir } from '../workspace-layout.js';
+import { SUBAGENT_STATE_DIR, userAgentDir } from '../workspace-layout.js';
+import { isValidSessionId } from '../utils/session-id.js';
 
 // ── 內部工具函式 ──────────────────────────────────────────────────────────────
 
@@ -26,7 +27,7 @@ async function listFilesRecursive(
     for (const e of await fs.readdir(dir, { withFileTypes: true })) {
       const rel = prefix ? `${prefix}/${e.name}` : e.name;
       // Canonical Agent source links are context, not user-created artifacts.
-      if (e.isSymbolicLink()) {
+      if (e.isSymbolicLink() || (!prefix && e.name === SUBAGENT_STATE_DIR)) {
         continue;
       } else if (e.isDirectory()) {
         result.push(...await listFilesRecursive(path.join(dir, e.name), rel));
@@ -59,7 +60,7 @@ async function resolveWorkspaceFile(workspaceDir: string, relPath: string): Prom
 async function resolveSessionWorkspaceDir(sessionId: string): Promise<string | null> {
   const entry = getSession(sessionId);
   if (entry) return userAgentDir(entry.userId);
-  if (!/^[a-zA-Z0-9_-]+$/.test(sessionId)) return null;
+  if (!isValidSessionId(sessionId)) return null;
 
   const metaPath = path.join(SESSIONS_DIR, sessionId, `${sessionId}.meta.json`);
   try {

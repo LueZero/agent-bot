@@ -13,18 +13,22 @@ import { cleanupSessionResources } from '@earendil-works/pi-ai';
 import type { AgentSessionEvent } from '@earendil-works/pi-coding-agent';
 import { calculateContextTokens, estimateTokens } from '@earendil-works/pi-coding-agent';
 
-import { AGENT_ID, RUNNER_COMPACTION_TIMEOUT_MS, RUNNER_PROMPT_TIMEOUT_MS } from '../config.js';
+import { AGENT_ID } from '../config.js';
+import { ExecutionFailure, heartbeatMs, waitForStop } from '../utils/execution-policy.js';
 import { agentLog } from '../logger.js';
 import type { AgentConfig } from '../agent-config.js';
 import {
   beginPromptRun,
   endPromptRun,
   getOrRestoreSession,
+  setSessionDelegationCapability,
   setSessionAttachments,
   recalcOverheadFromSession,
+  refreshModelLimits,
   type SessionEntry,
 } from '../session-manager.js';
 import { promptProcessingLock, promptAborters } from '../services/prompt-lock.service.js';
+import { startPromptExecution, getPromptExecution, RUN_ID_PATTERN, type PromptExecution } from '../services/prompt-execution.service.js';
 import { handleEvent } from '../controllers/prompt.controller.js';
 import { sumUsage, appendAttachmentHint } from '../utils/content.js';
 import { beginDelegationTurn } from '../tools/delegate.js';
@@ -34,6 +38,47 @@ import {
   calculateReservedContextTokens,
   LOOP_POLICY,
 } from '../runtime-policy.js';
+import {
+  activeLeafId,
+  checkPromptCapacity,
+  contextExceededMessage,
+  estimateFixedOverhead,
+  isFinalContextOverflow,
+  rollbackFailedTurn,
+} from '../context-guard.js';
+
+const OVERFLOW_ROLLED_BACK_MESSAGE = '模型 context 不足以處理本輪內容，本輪已自動從對話上下文移除；請縮短內容或改用上傳檔案後再傳送。';
+
+function promptContextLimits(entry: SessionEntry, agentConfig: AgentConfig) {
+  const session = entry.session as any;
+  return {
+    contextWindow: entry.agentConfig?.contextWindow || agentConfig.contextWindow || session.model?.contextWindow,
+    maxTokens: entry.agentConfig?.maxTokens ?? agentConfig.maxTokens ?? session.model?.maxTokens,
+    overheadTokens: entry.toolsAndSysOverhead ?? estimateFixedOverhead(session),
+  };
+}
+
+/** Rejects a message that cannot fit even in an empty conversation, before it is persisted. */
+function rejectOversizedPrompt(entry: SessionEntry, agentConfig: AgentConfig, sessionId: string, text: string): string | undefined {
+  const capacity = checkPromptCapacity(text, promptContextLimits(entry, agentConfig));
+  if (!capacity || capacity.fits) return undefined;
+  agentLog('WARN', sessionId,
+    `prompt:context_exceeded estimate=${capacity.messageTokens} limit=${capacity.limitTokens} context=${capacity.contextWindow}`);
+  return contextExceededMessage(capacity);
+}
+
+/** Keeps a provider-side overflow from poisoning every later prompt of the Session. */
+function rollbackOverflowedTurn(entry: SessionEntry, agentConfig: AgentConfig, sessionId: string, error: unknown, leafBefore: string | null): boolean {
+  if (!isFinalContextOverflow(error, promptContextLimits(entry, agentConfig).contextWindow)) return false;
+  try {
+    const rolledBack = rollbackFailedTurn(entry.session, leafBefore);
+    agentLog('WARN', sessionId, `prompt:context_overflow rolledBack=${rolledBack}`);
+    return rolledBack;
+  } catch (err) {
+    agentLog('ERROR', sessionId, `prompt:context_overflow:rollback_failed ${(err as Error).message}`);
+    return false;
+  }
+}
 
 // ── Router factory ────────────────────────────────────────────────────────────
 
@@ -47,7 +92,7 @@ import {
  * 和 library 自身在找不到 usage 時的 fallback 一致。
  *
  * overhead 優先用 entry.toolsAndSysOverhead（從實際 provider prompt usage 反推），
- * 首次（尚無 overhead 紀錄）才 fallback 到 sysPrompt.length / 4。
+ * 首次（尚無 overhead 紀錄）才 fallback 到 system prompt＋tool definitions 的估算。
  * tool definitions 本身不在 session.messages 中，但每次 LLM call 都會送入，
  * 不計入會讓估算比實際低 5000+ tokens。
  */
@@ -56,16 +101,51 @@ function estimatePostCompactionTokens(session: any, entry?: SessionEntry): numbe
     const msgs: any[] = session.messages ?? [];
     if (msgs.length === 0) return undefined;
     const msgTokens = msgs.reduce((acc: number, m: any) => acc + estimateTokens(m), 0);
-    // 優先用已儲存的 toolsAndSysOverhead（從實際 prompt usage 反推）
-    // fallback: sysPrompt.length / 4（首次估算，偏低但比沒有好）
-    const sysPrompt: string = (session as any).systemPrompt ?? '';
-    const overhead = entry?.toolsAndSysOverhead ?? Math.ceil(sysPrompt.length / 4);
+    const overhead = entry?.toolsAndSysOverhead ?? estimateFixedOverhead(session);
     return msgTokens + overhead;
   } catch { return undefined; }
 }
 
 export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.Router {
   const router = express.Router();
+
+  const startExecution = async (req: express.Request, res: express.Response, sessionId: string, entry: SessionEntry, kind: 'prompt' | 'compaction' = 'prompt'): Promise<PromptExecution | undefined> => {
+    promptProcessingLock.add(sessionId);
+    const preparation = new AbortController();
+    const close = () => preparation.abort(new Error('Client disconnected during run admission'));
+    res.once('close', close);
+    let execution: PromptExecution | undefined;
+    try {
+      if (res.destroyed) close();
+      execution = await startPromptExecution(sessionId, { ...req.body, kind }, preparation.signal);
+      preparation.signal.throwIfAborted();
+      const policy = execution.record.policy;
+      entry.sm?.applyOverrides({
+        httpIdleTimeoutMs: policy.modelRequestTimeoutMs,
+        retry: {
+          enabled: policy.modelMaxRetries > 0, maxRetries: policy.modelMaxRetries,
+          baseDelayMs: policy.retryBaseDelayMs,
+          provider: { timeoutMs: policy.modelRequestTimeoutMs, maxRetries: 0 },
+        },
+      });
+      await refreshModelLimits(entry, sessionId);
+      return execution;
+    } catch (error) {
+      if (execution) {
+        try { await execution.finish('RUN_START_FAILED'); }
+        catch (persistenceError) { agentLog('ERROR', sessionId, `prompt:start_record_failed ${persistenceError}`); }
+      }
+      promptProcessingLock.delete(sessionId);
+      const message = error instanceof Error ? error.message : String(error);
+      const duplicate = (error as NodeJS.ErrnoException).code === 'EEXIST';
+      agentLog('ERROR', sessionId, `prompt:start_failed ${message}`);
+      if (!res.destroyed) res.status(duplicate ? 409 : error instanceof ExecutionFailure ? 503 : message.startsWith('Invalid') ? 400 : 500)
+        .json({ error: message, code: duplicate ? 'RUN_ALREADY_EXISTS' : error instanceof ExecutionFailure ? error.code : 'RUN_START_FAILED', phase: 'admission' });
+      return undefined;
+    } finally {
+      res.off('close', close);
+    }
+  };
 
   // POST /sessions/:id/prompt/stream
   router.post('/sessions/:sessionId/prompt/stream', async (req, res) => {
@@ -80,9 +160,14 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
       agentLog('WARN', sessionId, 'prompt:busy — concurrent request rejected (HTTP 409)');
       return res.status(409).json({ error: 'Session is busy', code: 'SESSION_BUSY', sessionId });
     }
-    promptProcessingLock.add(sessionId);
+    const execution = await startExecution(req, res, sessionId, entry);
+    if (!execution) return;
     beginDelegationTurn(sessionId);
-    beginPromptRun(entry, message);
+    setSessionDelegationCapability(
+      sessionId,
+      entry.mode === 'direct' ? req.get('x-delegation-capability') : undefined,
+    );
+    beginPromptRun(entry, message, entry.mode !== 'direct');
 
     entry.lastUsedAt = Date.now();
     res.setHeader('Content-Type', 'text/event-stream');
@@ -90,20 +175,23 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders();
 
-    const send      = (data: object) => res.write(`data: ${JSON.stringify(data)}\n\n`);
+    let terminalEvent: Record<string, unknown> | undefined;
+    const send = (data: object) => {
+      if ('type' in data && (data.type === 'done' || data.type === 'error')) { terminalEvent = { ...data }; return; }
+      if (!res.destroyed && !res.writableEnded) res.write(`data: ${JSON.stringify(data)}\n\n`);
+    };
     const toolNames = new Map<string, string>();
     const turnIdx   = { v: 0 };
     const usageRef  = { v: sumUsage([]) };
     const errorRef  = { v: undefined as any };
-    const runId = `${sessionId}:${Date.now()}`;
+    const runId = execution.record.runId;
     // 追蹤本輪是否發生過壓縮，壓縮後的估算 context 大小
     // 用於 done 事件的 contextInputTokens（threshold 壓縮後 lastAsst.usage 是壓縮前的舊值）
     const compactionTokensAfterRef = { v: undefined as number | undefined };
     let finished = false;
-    let timeout: NodeJS.Timeout | undefined;
-    let compactionWatchdog: NodeJS.Timeout | undefined;
     const abortPrompt = async (reason = 'manual') => {
       if (finished) return;
+      execution.markCancellation(reason);
       agentLog('WARN', sessionId, `prompt:abort reason=${reason}`);
       // AgentSession.abort() only stops the agent loop. Compaction owns a
       // separate AbortController and must be cancelled explicitly.
@@ -113,28 +201,13 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
       }
     };
 
-    send({ type: 'session_start', runId, sessionId, agentId: AGENT_ID, model: `${ctx.agentConfig.provider}/${ctx.agentConfig.model}` });
+    send({ ...execution.startEvent(), agentId: AGENT_ID, model: `${ctx.agentConfig.provider}/${ctx.agentConfig.model}` });
 
     const unsubscribe = entry.session.subscribe((event: AgentSessionEvent) => {
-      if (event.type === 'compaction_start') {
-        if (compactionWatchdog) clearTimeout(compactionWatchdog);
-        if (RUNNER_COMPACTION_TIMEOUT_MS > 0) {
-          compactionWatchdog = setTimeout(() => {
-            if (!finished) {
-              agentLog('WARN', sessionId,
-                `watchdog:compaction — no compaction_end after ${RUNNER_COMPACTION_TIMEOUT_MS}ms, aborting compaction`);
-              abortPrompt('compaction_watchdog').catch(() => {});
-            }
-          }, RUNNER_COMPACTION_TIMEOUT_MS);
-        }
-      }
+      execution.observe(event);
 
       // compaction_end：controller 只 log，route 這裡計算 tokensAfter 並 send 完整事件
       if (event.type === 'compaction_end') {
-        if (compactionWatchdog) {
-          clearTimeout(compactionWatchdog);
-          compactionWatchdog = undefined;
-        }
         const result   = (event as any).result;
         const errorMsg = (event as any).errorMessage as string | undefined;
         const aborted  = (event as any).aborted as boolean | undefined;
@@ -166,18 +239,26 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
 
     setSessionAttachments(sessionId, attachments);
     promptAborters.set(sessionId, abortPrompt);
-    if (RUNNER_PROMPT_TIMEOUT_MS > 0) {
-      timeout = setTimeout(() => {
-        abortPrompt(`timeout:${RUNNER_PROMPT_TIMEOUT_MS}ms`).catch(() => {});
-      }, RUNNER_PROMPT_TIMEOUT_MS);
-    }
-    req.on('close', () => {
-      if (!finished) abortPrompt('client_closed').catch(() => {});
-    });
+    const signal = execution.attach(res, abortPrompt);
+    const heartbeat = setInterval(() => {
+      if (!res.destroyed && !res.writableEnded) res.write(': heartbeat\n\n');
+    }, heartbeatMs(execution.record.policy));
     try {
-      await entry.session.prompt(appendAttachmentHint(message, attachments));
+      signal.throwIfAborted();
+      const promptText = appendAttachmentHint(message, attachments);
+      const oversized = rejectOversizedPrompt(entry, ctx.agentConfig, sessionId, promptText);
+      if (oversized) {
+        send({ type: 'error', code: 'CONTEXT_EXCEEDED', message: oversized, sessionId, agentId: AGENT_ID });
+        return;
+      }
+      const leafBefore = activeLeafId(entry.session);
+      await entry.session.prompt(promptText);
+      const overflowRolledBack = !execution.abortReason
+        && rollbackOverflowedTurn(entry, ctx.agentConfig, sessionId, errorRef.v, leafBefore);
       const finalFailure = !errorRef.v ? emptyFinalFailure(entry.promptRun) : undefined;
-      if (finalFailure) {
+      if (overflowRolledBack) {
+        send({ type: 'error', code: 'CONTEXT_EXCEEDED', message: OVERFLOW_ROLLED_BACK_MESSAGE, sessionId, agentId: AGENT_ID });
+      } else if (finalFailure) {
         agentLog('ERROR', sessionId,
           `model:empty_final_response finalizationAttempted=${finalFailure.finalization.attempted}`);
         send({ type: 'error', ...finalFailure, sessionId, agentId: AGENT_ID });
@@ -209,6 +290,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
         const _lastAsst = _msgs.filter((m: any) => m.role === 'assistant').at(-1);
         // contextWindow：本地模型優先從 agentConfig 取，雲端模型從 SDK model definition 取
         const contextWindow: number | undefined =
+          entry.agentConfig?.contextWindow ||
           ctx.agentConfig.contextWindow ||
           (_sess.model?.contextWindow as number | undefined) ||
           undefined;
@@ -230,7 +312,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
         const wasTruncated = _lastAsst?.stopReason === 'length';
         const run = entry.promptRun;
         const reservedTokens = contextWindow
-          ? calculateReservedContextTokens(contextWindow, ctx.agentConfig.maxTokens ?? 8192)
+          ? calculateReservedContextTokens(contextWindow, entry.agentConfig?.maxTokens ?? ctx.agentConfig.maxTokens ?? 8192)
           : undefined;
         const budgetInfo = run ? {
           taskBudget: {
@@ -268,13 +350,30 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
       send({ type: 'error', message: isStale ? '連線狀態已過期，請再傳送一次訊息（已自動重置）' : err.message, sessionId });
     } finally {
       finished = true;
-      if (timeout) clearTimeout(timeout);
-      if (compactionWatchdog) clearTimeout(compactionWatchdog);
+      clearInterval(heartbeat);
+      if (execution.abortReason) {
+        terminalEvent = {
+          type: 'error',
+          code: execution.abortCode,
+          message: execution.abortCode === 'CANCELLED' ? '目前工作已取消' : `工作執行逾時：${execution.abortCode}`,
+          sessionId, agentId: AGENT_ID,
+        };
+      }
+      try {
+        await execution.finish(terminalEvent?.type === 'error' ? String(terminalEvent.code ?? 'MODEL_ERROR') : undefined);
+      } catch (error) {
+        agentLog('ERROR', sessionId, `prompt:record_failed ${error}`);
+        terminalEvent = { type: 'error', code: 'RUN_STATE_FAILED', message: 'Unable to persist final run state', sessionId };
+      }
       promptAborters.delete(sessionId);
       promptProcessingLock.delete(sessionId);
+      setSessionDelegationCapability(sessionId);
       endPromptRun(entry);
       unsubscribe();
-      res.end();
+      if (!res.destroyed && !res.writableEnded) {
+        res.write(`data: ${JSON.stringify({ ...terminalEvent, runId, phase: execution.record.errorPhase })}\n\n`);
+        res.end();
+      }
     }
   });
 
@@ -291,9 +390,14 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
       agentLog('WARN', sessionId, 'prompt:busy sync request rejected (HTTP 409)');
       return res.status(409).json({ error: 'Session is busy', code: 'SESSION_BUSY', sessionId });
     }
-    promptProcessingLock.add(sessionId);
+    const execution = await startExecution(req, res, sessionId, entry);
+    if (!execution) return;
     beginDelegationTurn(sessionId);
-    beginPromptRun(entry, message);
+    setSessionDelegationCapability(
+      sessionId,
+      entry.mode === 'direct' ? req.get('x-delegation-capability') : undefined,
+    );
+    beginPromptRun(entry, message, entry.mode !== 'direct');
 
     const textParts = [] as string[];
     const toolNames = new Map<string, string>();
@@ -301,7 +405,12 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
     const usageRef  = { v: sumUsage([]) };
     const errorRef  = { v: undefined as any };
 
+    let delegateStatus: unknown;
     const unsubscribe = entry.session.subscribe((event: AgentSessionEvent) => {
+      execution.observe(event);
+      if (event.type === 'tool_execution_end' && event.toolName === 'delegate_status' && !event.isError) {
+        delegateStatus = (event.result as { details?: { delegateStatus?: unknown } }).details?.delegateStatus;
+      }
       if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta')
         textParts.push(event.assistantMessageEvent.delta);
       handleEvent(event, sessionId, turnIdx, toolNames, usageRef, errorRef);
@@ -309,45 +418,85 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
 
     setSessionAttachments(sessionId, attachments);
     let finished = false;
-    let timeout: NodeJS.Timeout | undefined;
     const abortPrompt = async (reason = 'manual') => {
       if (finished) return;
+      execution.markCancellation(reason);
       agentLog('WARN', sessionId, `prompt:abort reason=${reason}`);
+      entry.session.abortCompaction();
       try { await entry.session.abort(); } catch (err: any) {
         agentLog('ERROR', sessionId, `prompt:abort:error ${err.message}`);
       }
     };
     promptAborters.set(sessionId, abortPrompt);
-    if (RUNNER_PROMPT_TIMEOUT_MS > 0) {
-      timeout = setTimeout(() => {
-        abortPrompt(`timeout:${RUNNER_PROMPT_TIMEOUT_MS}ms`).catch(() => {});
-      }, RUNNER_PROMPT_TIMEOUT_MS);
-    }
+    const signal = execution.attach(res, abortPrompt);
+    let resultCode: string | undefined;
+    let responseStatus = 200;
+    let responseBody: object = {};
     try {
-      await entry.session.prompt(appendAttachmentHint(message, attachments));
+      signal.throwIfAborted();
+      const promptText = appendAttachmentHint(message, attachments);
+      const oversized = rejectOversizedPrompt(entry, ctx.agentConfig, sessionId, promptText);
+      if (oversized) {
+        resultCode = 'CONTEXT_EXCEEDED';
+        responseStatus = 413;
+        responseBody = { error: oversized, code: resultCode, runId: execution.record.runId };
+        return;
+      }
+      const leafBefore = activeLeafId(entry.session);
+      await entry.session.prompt(promptText);
       entry.lastUsedAt = Date.now();
+      if (!execution.abortReason && rollbackOverflowedTurn(entry, ctx.agentConfig, sessionId, errorRef.v, leafBefore)) {
+        resultCode = 'CONTEXT_EXCEEDED';
+        responseStatus = 413;
+        responseBody = { error: OVERFLOW_ROLLED_BACK_MESSAGE, code: resultCode, runId: execution.record.runId, usage: usageRef.v };
+        return;
+      }
       const finalFailure = !errorRef.v ? emptyFinalFailure(entry.promptRun) : undefined;
+      if (execution.abortReason || errorRef.v) {
+        resultCode = execution.abortCode ?? 'MODEL_ERROR';
+        responseStatus = 502;
+        responseBody = {
+          error: errorRef.v?.errorMessage ?? execution.abortReason,
+          code: resultCode, runId: execution.record.runId, usage: usageRef.v,
+        };
+        return;
+      }
       if (finalFailure) {
+        resultCode = 'MODEL_ERROR';
         agentLog('ERROR', sessionId,
           `model:empty_final_response finalizationAttempted=${finalFailure.finalization.attempted}`);
-        return res.status(502).json({ error: finalFailure.message, ...finalFailure, usage: usageRef.v });
+        responseStatus = 502;
+        responseBody = { error: finalFailure.message, ...finalFailure, usage: usageRef.v };
+        return;
       }
       if (usageRef.v.inputTokens === 0 && usageRef.v.outputTokens === 0 && textParts.join('').trim().length === 0) {
+        resultCode = 'LLM_UNAVAILABLE';
         const errMsg = 'AI service returned no usable response. Check model service connectivity and provider logs.';
         agentLog('ERROR', sessionId, `model:empty_response ${errMsg}`);
-        return res.status(502).json({ error: errMsg, code: 'LLM_UNAVAILABLE', usage: usageRef.v });
+        responseStatus = 502;
+        responseBody = { error: errMsg, code: 'LLM_UNAVAILABLE', usage: usageRef.v };
+        return;
       }
-      res.json({ result: textParts.join(''), usage: usageRef.v });
+      responseBody = { result: textParts.join(''), usage: usageRef.v, runId: execution.record.runId, delegateStatus };
     } catch (err: any) {
+      resultCode = 'MODEL_ERROR';
       agentLog('ERROR', sessionId, `prompt:error ${err.message}`);
-      res.status(500).json({ error: err.message });
+      responseStatus = 500;
+      responseBody = { error: err.message, code: resultCode };
     } finally {
       finished = true;
-      if (timeout) clearTimeout(timeout);
+      try { await execution.finish(resultCode); }
+      catch (error) {
+        agentLog('ERROR', sessionId, `prompt:record_failed ${error}`);
+        responseStatus = 500;
+        responseBody = { error: 'Unable to persist final run state', code: 'RUN_STATE_FAILED' };
+      }
       promptAborters.delete(sessionId);
       promptProcessingLock.delete(sessionId);
+      setSessionDelegationCapability(sessionId);
       endPromptRun(entry);
       unsubscribe();
+      if (!res.destroyed && !res.writableEnded) res.status(responseStatus).json(responseBody);
     }
   });
 
@@ -358,31 +507,42 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
     if (!entry) return res.status(404).json({ error: 'Session not found' });
 
     const { customInstructions } = req.body as { customInstructions?: string };
+    if (customInstructions !== undefined && typeof customInstructions !== 'string') return res.status(400).json({ error: 'customInstructions must be a string' });
+    if (promptProcessingLock.has(sessionId)) return res.status(409).json({ error: 'Session is busy', code: 'SESSION_BUSY' });
+    const execution = await startExecution(req, res, sessionId, entry, 'compaction');
+    if (!execution) return;
 
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
     res.flushHeaders();
 
-    const send = (data: object) => res.write(`data: ${JSON.stringify(data)}\n\n`);
-
-    // compact() 失敗時會先 emit compaction_end（含 errorMessage）再 throw。
-    // 用此旗標避免：訂閱者已送出 done、catch 又重複送 error 造成「傳送失敗」。
-    let compactionEndReceived = false;
-    let compactionWatchdog: NodeJS.Timeout | undefined;
+    let terminalEvent: Record<string, unknown> | undefined;
+    const send = (data: Record<string, unknown>) => {
+      if (data.type === 'done' || data.type === 'error') terminalEvent = data;
+      else if (!res.destroyed && !res.writableEnded) res.write(`data: ${JSON.stringify(data)}\n\n`);
+    };
+    send({ ...execution.startEvent(), agentId: AGENT_ID });
+    const abort = async (reason = 'manual') => {
+      execution.markCancellation(reason);
+      entry.session.abortCompaction();
+      await entry.session.abort();
+    };
+    promptAborters.set(sessionId, abort);
+    const signal = execution.attach(res, abort);
+    execution.observe({ type: 'compaction_start' });
+    const heartbeat = setInterval(() => {
+      if (!res.destroyed && !res.writableEnded) res.write(': heartbeat\n\n');
+    }, heartbeatMs(execution.record.policy));
 
     const unsubscribe = entry.session.subscribe((event: AgentSessionEvent) => {
+      execution.observe(event);
       if (event.type === 'compaction_start') {
         const reason = (event as any).reason ?? 'manual';
         agentLog('INFO', sessionId, `compaction:start reason=${reason}`);
         send({ type: 'compaction_start', reason, sessionId, agentId: AGENT_ID });
       }
       if (event.type === 'compaction_end') {
-        if (compactionWatchdog) {
-          clearTimeout(compactionWatchdog);
-          compactionWatchdog = undefined;
-        }
-        compactionEndReceived = true;
         const result      = (event as any).result;
         const errorMsg    = (event as any).errorMessage as string | undefined;
         const aborted     = (event as any).aborted as boolean | undefined;
@@ -409,35 +569,38 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
           agentId: AGENT_ID,
         });
         const ctxWindow: number | undefined =
+          entry.agentConfig?.contextWindow ||
           ctx.agentConfig.contextWindow ||
           ((entry.session as any).model?.contextWindow as number | undefined) ||
           undefined;
-        send({ type: 'done', sessionId, agentId: AGENT_ID, contextInputTokens: tokensAfter, contextWindow: ctxWindow });
+        send(errorMsg || aborted
+          ? { type: 'error', code: aborted ? 'CANCELLED' : 'COMPACTION_FAILED', message: errorMsg ?? 'Compaction cancelled', sessionId }
+          : { type: 'done', sessionId, agentId: AGENT_ID, contextInputTokens: tokensAfter, contextWindow: ctxWindow });
       }
     });
 
     try {
-      if (RUNNER_COMPACTION_TIMEOUT_MS > 0) {
-        compactionWatchdog = setTimeout(() => {
-          agentLog('WARN', sessionId,
-            `watchdog:manual_compaction — no compaction_end after ${RUNNER_COMPACTION_TIMEOUT_MS}ms, aborting compaction`);
-          try { (entry.session as any).abortCompaction?.(); } catch { /* best effort */ }
-        }, RUNNER_COMPACTION_TIMEOUT_MS);
-      }
-      await (entry.session as any).compact(customInstructions ?? undefined);
+      signal.throwIfAborted();
+      await entry.session.compact(customInstructions);
+      terminalEvent ??= { type: 'done', sessionId };
     } catch (err: any) {
-      if (!compactionEndReceived) {
-        // compaction_end 從未 emit（例如 model 錯誤等前置失敗），才需額外送 error
-        agentLog('ERROR', sessionId, `compact:error ${err.message}`);
-        send({ type: 'error', message: err.message, sessionId });
-      } else {
-        // compaction_end 已 emit（含 errorMessage），不需重複回報
-        agentLog('WARN', sessionId, `compact:error (already reported via compaction_end) ${err.message}`);
-      }
+      agentLog('ERROR', sessionId, `compact:error ${err.message}`);
+      send({ type: 'error', code: 'COMPACTION_FAILED', message: err.message, sessionId });
     } finally {
-      if (compactionWatchdog) clearTimeout(compactionWatchdog);
+      clearInterval(heartbeat);
+      if (execution.abortCode) terminalEvent = { type: 'error', code: execution.abortCode, message: execution.abortReason, sessionId };
+      try { await execution.finish(terminalEvent?.type === 'error' ? String(terminalEvent.code) : undefined); }
+      catch (error) {
+        agentLog('ERROR', sessionId, `compact:record_failed ${error}`);
+        terminalEvent = { type: 'error', code: 'RUN_STATE_FAILED', message: 'Unable to persist final run state', sessionId };
+      }
+      promptAborters.delete(sessionId);
+      promptProcessingLock.delete(sessionId);
       unsubscribe();
-      res.end();
+      if (!res.destroyed && !res.writableEnded) {
+        res.write(`data: ${JSON.stringify({ ...terminalEvent, runId: execution.record.runId, phase: execution.record.errorPhase })}\n\n`);
+        res.end();
+      }
     }
   });
 
@@ -449,9 +612,11 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
       const session = entry.session as any;
 
       // contextWindow 取得優先順序：
-      //   1. agentConfig.contextWindow（本地模型，最可靠）
-      //   2. session.model?.contextWindow（SDK model 定義，適用雲端模型如 claude-3-5-sonnet = 200000）
+      //   1. entry.agentConfig.contextWindow（本地模型；已依伺服器實際載入 context 收斂）
+      //   2. agentConfig.contextWindow
+      //   3. session.model?.contextWindow（SDK model 定義，適用雲端模型如 claude-3-5-sonnet = 200000）
       const contextWindow: number =
+        entry.agentConfig?.contextWindow ||
         (ctx.agentConfig.contextWindow as number | undefined) ||
         (session.model?.contextWindow as number | undefined) ||
         0;
@@ -495,7 +660,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
           }
         : null;
       const reservedTokens = contextWindow > 0
-        ? calculateReservedContextTokens(contextWindow, ctx.agentConfig.maxTokens ?? 8192)
+        ? calculateReservedContextTokens(contextWindow, entry.agentConfig?.maxTokens ?? ctx.agentConfig.maxTokens ?? 8192)
         : 0;
       const contextBudget = contextWindow > 0
         ? {
@@ -523,27 +688,30 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
     }
   });
 
-  // POST /sessions/:id/steer
-  router.post('/sessions/:sessionId/steer', async (req, res) => {
+  for (const action of ['steer', 'follow-up'] as const) {
+  router.post(`/sessions/:sessionId/${action}`, async (req, res) => {
     const entry = await getOrRestoreSession(req.params.sessionId);
     if (!entry) return res.status(404).json({ error: 'Session not found' });
+    const { message, runId } = req.body;
+    if (typeof message !== 'string' || !message.trim() || typeof runId !== 'string' || !RUN_ID_PATTERN.test(runId)) {
+      return res.status(400).json({ error: 'message and runId are required', code: 'INVALID_CONTROL' });
+    }
+    const execution = getPromptExecution(req.params.sessionId);
+    if (!execution || execution.record.runId !== runId || execution.abortReason || execution.record.kind !== 'prompt') {
+      return res.status(409).json({ error: 'Target prompt is not active', code: 'RUN_NOT_ACTIVE' });
+    }
     try {
-      await entry.session.steer(req.body.message);
+      const queued = action === 'steer' ? entry.session.steer(message) : entry.session.followUp(message);
+      const confirmed = await waitForStop(queued, Math.max(1, Math.min(execution.record.policy.connectTimeoutMs, execution.record.deadlineAt - Date.now())));
+      if (!confirmed) {
+        agentLog('WARN', req.params.sessionId, `prompt:control_timeout action=${action} runId=${runId}`);
+        return res.status(504).json({ error: 'Instruction acknowledgement timed out; do not automatically resend', code: 'CONTROL_TIMEOUT', runId });
+      }
       entry.lastUsedAt = Date.now();
       res.json({ ok: true });
     } catch (err: any) { res.status(500).json({ error: err.message }); }
   });
-
-  // POST /sessions/:id/follow-up
-  router.post('/sessions/:sessionId/follow-up', async (req, res) => {
-    const entry = await getOrRestoreSession(req.params.sessionId);
-    if (!entry) return res.status(404).json({ error: 'Session not found' });
-    try {
-      await entry.session.followUp(req.body.message);
-      entry.lastUsedAt = Date.now();
-      res.json({ ok: true });
-    } catch (err: any) { res.status(500).json({ error: err.message }); }
-  });
+  }
 
   return router;
 }

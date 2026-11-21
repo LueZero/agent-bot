@@ -1,76 +1,95 @@
 # Ch.01 — Agent 架構
 
-教學來源：[ch01-architecture.md](../claude-code-from-source/book/ch01-architecture.md)
+這篇說明一個使用者訊息從 Orchestrator 走到 pi `AgentSession`、再到工具的整條路徑，以及權限邊界目前做到哪裡。適合第一次看這個專案、想先建立整體圖像的人。
 
-## 本章判定
+對照教材：*claude-code-from-source* Ch.01 Architecture。
 
-**部分符合。** 已有清楚的 Orchestrator → Runner → pi `AgentSession` → Tool 流程，也有多 Provider 與遞迴委派；但權限模式與使用者級安全邊界沒有等效完成。
+## 本篇重點
 
-## 教學原則
+- **判定：部分符合。** Orchestrator → Runner → pi `AgentSession` → 工具的主流程完整，支援多種模型 Provider 與跨 Agent 委派。
+- **最大缺口：權限。** 沒有集中的權限模式與逐次核准；內建 `bash`／`write`／`edit` 可繞過自訂工具的路徑限制。
+- 使用者可以直接和任何已登錄的 Agent 對話；協調者 `main` 只是範例部署中的入口，不是框架內建角色。
 
-- Agent 核心由 loop、message、tool、permission、state、provider 六個抽象組成。
-- 工具應自我描述能力與安全性。
-- Permission 應集中為少數 mode，而非散落檢查。
-- Subagent 應重用相同 loop，權限提升向父層 bubble。
-- 基礎狀態與 UI reactive state 應按存取模式分層。
+## 設計原則（教材）
 
-## Runner 的 pi Agent 設計
+- Agent 核心由六個抽象組成：迴圈、訊息、工具、權限、狀態、模型 Provider。
+- 工具要自我描述能力與安全性。
+- 權限集中成少數幾種模式，不散落在各處檢查。
+- 子代理人重用同一個迴圈；需要提升權限時往父層回報（bubble），不能自行提升。
+- 基礎狀態與 UI 狀態依存取模式分層。
+
+## pi 框架提供什麼
+
+- `AgentSession`：模型迴圈、工具呼叫、事件串流、壓縮。
+- `JsonlSessionManager`：以 JSONL 保存每個 Session 的對話。
+- `ToolDefinition`：工具名稱、描述、參數 schema、`execute`。
+- 內建工具：`bash`、`read`、`write`、`edit`、`grep`、`find`、`ls`。
+- ResourceLoader：載入 `AGENTS.md`、Skills、Prompt 模板與 extensions。
+- `pi-subagents`：在同一容器內啟動子程序型子代理人。
+
+## 本平台怎麼用
 
 ```text
-HTTP/SSE/WebSocket
-      │
+Web／API 用戶端
+      │  HTTP、SSE、WebSocket
       ▼
-Orchestrator
-  ├─ Auth / Session / File / Task / Insight
-  └─ A2A Router / Agent Registry
-      │
+Orchestrator（src/）
+  ├─ 登入、Session、檔案、排程、對話洞察
+  └─ 委派路由、Agent 登錄表
+      │  本機：直連 Runner；跨主機：經對方 Orchestrator
       ▼
-Agent Runner（每個領域一個容器）
-  ├─ agent.json
-  ├─ AGENTS.md / skills / prompts
-  ├─ pi AgentSession + JsonlSessionManager
-  ├─ built-in tools + custom tools
-  └─ loop/final/compaction extensions
+Runner（container/runner/src/，每個 Agent 一個容器）
+  ├─ agent.json、AGENTS.md、skills/、prompts/
+  ├─ pi AgentSession ＋ JsonlSessionManager
+  ├─ 內建工具 ＋ 平台工具 ＋ 自訂工具
+  └─ 迴圈防護、進度、最終回覆、壓縮等 extensions
 ```
 
-配置落點：
+| 項目 | 位置 |
+|---|---|
+| Orchestrator 組裝 | [`src/index.ts`](../../src/index.ts) |
+| Runner 組裝 | [`container/runner/src/index.ts`](../../container/runner/src/index.ts) |
+| Session 建立 | [`container/runner/src/session-manager.ts`](../../container/runner/src/session-manager.ts) |
+| Agent 設定 | `agents/<id>/agent.json` |
+| 行為與領域知識 | `agents/<id>/AGENTS.md`、`agents/<id>/skills/` |
+| 容器拓樸 | [ARCHITECTURE.md](../ARCHITECTURE.md) |
 
-- Orchestrator 組裝：[`src/index.ts`](../../src/index.ts)
-- Runner 組裝：[`container/runner/src/index.ts`](../../container/runner/src/index.ts)
-- Session 建立：[`container/runner/src/session-manager.ts`](../../container/runner/src/session-manager.ts)
-- Agent manifest：`agents/<id>/agent.json`
-- 行為及領域知識：`agents/<id>/AGENTS.md`、`skills/`
-- Compose 生命週期：[`../ARCHITECTURE.md`](../ARCHITECTURE.md)
+已做到的事：
 
-## 符合項目
+- 每個 Agent 有獨立容器與設定；核心可以支援 0..N 個 worker。
+- `agent.json` 可選 `provider`、`model`、`baseUrl`，同時支援地端與雲端模型。
+- 使用者可直接對話任何 Agent（direct Session）。`agent.json` 設 `delegation.enabled: true` 的 Agent，在 direct Session 中會拿到 `list_agents`、`delegate_agent`、`delegate_parallel`。
+- 被委派的 Session 一律是 delegated：沒有上述三個工具，只能用本容器的前景 `subagent`（見 [Ch.08](08-sub-agents.md)）。
+- 每位使用者的工作目錄是 `/workspace/<userId>/agent-config`，同時當作 pi 的 cwd 與 agentDir；每輪 system prompt 都會寫明完整路徑與相對路徑基準。這是給模型的提示，不是檔案系統隔離。
 
-- Reference deployment 中的 Agent profiles 各有獨立容器與 manifest；核心可支援 0..N workers。
-- AgentSession、JSONL history、SSE event 與工具執行路徑已形成完整主流程。
-- `agent.json` 可選 provider/model/baseUrl，支援地端與雲端模型。
-- Coordinator profile 可用本機 `pi-subagents`，也可透過 A2A 建立相同 Runner Session。
-- ToolDefinition 對工具名稱、描述、參數與 execute 有自我描述基礎。
-- Session 依已驗證 userId 建立 `/workspace/<userId>/agent-config` cwd，並在每輪 system prompt 固定注入完整路徑與相對路徑基準；這是模型行為提示，不是 filesystem 硬隔離。
+## 限制與待補
 
-## 需補強／缺陷
+- **P0：** 沒有權限模式、規則解析與逐次核准。
+- **P0：** 內建 `bash`／`read`／`write`／`edit` 可用絕對路徑，讓自訂工具的路徑限制失效。
+- **P0：** 每位使用者工作目錄中的 Agent 來源（`AGENTS.md`、skills 等）是指向同一個可寫 `/agent-config` 的符號連結；任何使用者經由它修改，會影響同一 Agent 的所有使用者。
+- 範例協調者 `main` 文字上只負責協調，實際仍有寫檔與 shell 能力，角色邊界不一致。
+- Orchestrator、Runner、pi SDK、Agent 文件之間沒有 schema 與契約測試確保一致。
 
-- **P0：**沒有 Claude Code 等效的 permission mode、rule resolution 與 per-call approval。
-- **P0：**廣泛 built-in `bash/read/write/edit` 使 custom filesystem tool 的路徑限制失效。
-- **P0：**每位使用者 workspace 內的 Agent 來源 symlink 都指向同一個可寫 `/agent-config`；任何使用者經 symlink 修改 `agents/<id>` 都會影響同 Agent 的其他使用者與 Session。
-- Reference coordinator profile 文字上只負責協調，實際仍可直接寫檔與執行 shell，角色邊界不一致。
-- Orchestrator、Runner、pi SDK、Agent 文件的責任雖已分檔，但缺 schema 及契約測試確保一致。
-- vendored pi source 為 `0.79.1`，實際 package 為 `0.79.10`，設計依據可能漂移。
+## 建議方向與驗收
 
-## 應採用的設計
+建議：
 
-1. 建立 `PolicyEngine.decide(subject, agent, session, tool, args)`。
-2. 工具風險分級為 read-only、workspace-write、external-mutation、destructive、physical-control。
-3. Coordinator profile 降為協調工具集合，worker 才取得受限的操作能力。
-4. 使用者級 filesystem/secret/network boundary 由容器或 broker 強制。
-5. 每個 AgentSession 保存不可變 config/policy snapshot。
+1. 建立集中的 `PolicyEngine.decide(使用者, Agent, Session, 工具, 參數)`。
+2. 工具依風險分級：唯讀、工作區寫入、外部變更、破壞性、實體控制。
+3. 協調型 Agent 只拿協調工具，worker 才有受限的操作能力。
+4. 使用者層級的檔案、秘密、網路邊界由容器或 broker 強制。
+5. 每個 `AgentSession` 保存不可變的設定與政策快照。
 
-## 驗收
+驗收：
 
-- 新增工具未宣告風險時 fail closed。
-- 同一 request 在 Orchestrator、Runner、Tool 層的 user/session/agent identity 一致。
-- coordinator 無法直接執行 worker 操作。
-- 使用者 A 無法存取使用者 B 的任何 workspace、session 或 secret。
+- 新工具沒有宣告風險等級時拒絕啟動。
+- 同一請求在 Orchestrator、Runner、工具三層看到的使用者／Session／Agent 身分一致。
+- 協調型 Agent 無法直接執行 worker 的操作。
+- 使用者 A 無法存取使用者 B 的工作區、Session 或秘密。
+
+## 相關文件
+
+- [Ch.06 工具](06-tools.md)：權限與工具缺口細節
+- [Ch.08 子代理人](08-sub-agents.md)：委派與 subagent
+- [AGENT.md](../AGENT.md)：建立與設定 Agent
+- [ARCHITECTURE.md](../ARCHITECTURE.md)：平台與容器拓樸

@@ -41,9 +41,6 @@ services:
       - A2A_SHARED_SECRET=${A2A_SHARED_SECRET:-}
       - RUNNER_LOGS_DIR=/logs/agents/main
       - RUNNER_LOG_FULL_PROVIDER_REQUESTS=${RUNNER_LOG_FULL_PROVIDER_REQUESTS:-false}
-      - RUNNER_PROMPT_TIMEOUT_MS=${RUNNER_PROMPT_TIMEOUT_MS:-300000}
-      - RUNNER_COMPACTION_TIMEOUT_MS=${RUNNER_COMPACTION_TIMEOUT_MS:-300000}
-      - DELEGATE_TIMEOUT_MS=${DELEGATE_TIMEOUT_MS:-1740000}
     volumes:
       - ./agents/main:/agent-config:ro
       # 工作區（含每個 session 子目錄）→ data/workspace/agents/main/
@@ -51,7 +48,7 @@ services:
       # Session JSONL 記錄 → data/sessions/agents/main/
       - ./data/sessions/agents/main:/sessions
       # 讀取上傳檔案（唯讀）→ data/workspace/uploads/
-      - ./data/workspace/uploads:/shared:rw
+      - ./data/workspace/uploads:/shared:ro
       # Agent 事件日誌 → logs/agents/（與 orchestrator logs/ 同層）
       - ./logs/agents:/logs/agents
       # GitHub Copilot OAuth 認證（掛載整個目錄，讓 lockfile 可建立 .lock）

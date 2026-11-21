@@ -33,6 +33,14 @@ export interface AgentDefinition {
   skillsMounts?: Record<string, string>;
   /** 是否允許代理人被 A2A 呼叫 */
   a2aEnabled?: boolean;
+  /** 代理人是否可在直接 Session 中發起委派 */
+  delegation?: {
+    enabled: boolean;
+    allowedTargets?: string[];
+    maxParallel?: number;
+  };
+  /** delegated Session 是否可載入 pi-subagents */
+  allowSubagentWhenDelegated?: boolean;
   /**
    * 代理人 HTTP 端點（獨立 agent runner 的 URL）。
    * 設定後 orchestrator 將直接代理 session/訊息到此端點，無需 Docker 容器管理。
@@ -55,8 +63,16 @@ export interface AgentDefinition {
 
 // ── Session ────────────────────────────────────────────────────────────────
 
-/** 會話狀態 */
-export type SessionStatus = 'active' | 'idle' | 'archived';
+/** 會話狀態；deleting = 已受理刪除、仍在清理各端資料，不接受新工作。 */
+export type SessionStatus = 'active' | 'idle' | 'archived' | 'deleting';
+
+/** Pending cleanup of a session tree; kept on the deleted root until every Runner and remote node confirms. */
+export interface SessionDeletion {
+  requestedAt: number;
+  attempts: number;
+  lastAttemptAt?: number;
+  failures?: string[];
+}
 
 /** 會話記錄 */
 export interface SessionRecord {
@@ -66,6 +82,12 @@ export interface SessionRecord {
   createdAt: number;
   lastActivityAt: number;
   status: SessionStatus;
+  /** 直接 Session 可委派；delegated Session 不可再委派。 */
+  mode: 'direct' | 'delegated' | 'legacy';
+  parentSessionId?: string;
+  parentAgentId?: string;
+  /** 既有共用 ID 的委派記錄，升級後以唯讀方式保留。 */
+  legacySharedSession?: boolean;
   /** 對話輪次計數 */
   turnCount: number;
   /** 累積 token 使用量 */
@@ -78,6 +100,13 @@ export interface SessionRecord {
    * 跨主機代理人：若設定，表示此 session 實際運行在遠端 worker。
    */
   remoteOrchestrator?: string;
+  /**
+   * 跨主機委派子 Session：發起委派的來源 Orchestrator。
+   * 閒置清理前向它確認父 Session 是否仍存在。
+   */
+  originOrchestrator?: string;
+  /** 刪除清理進度（只記錄在被刪除的根記錄上）。 */
+  deletion?: SessionDeletion;
 }
 
 // ── Scheduler ──────────────────────────────────────────────────────────────
@@ -244,16 +273,39 @@ export interface UploadedFile {
   isShared: boolean;
   /** 若非公開則只有這些 sessionId 可存取 */
   accessSessions?: string[];
+  sha256?: string;
+  source?: { sessionId: string; runId: string; agentId: string; path: string };
+  /** Platform-created delegation copy; removed once none of its accessSessions exists on this node. */
+  sessionBound?: boolean;
+}
+
+export interface DelegationArtifact {
+  fileId: string;
+  originalName: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  containerPath: string;
+  sourcePath: string;
 }
 
 // ── Agent-to-Agent (A2A) ───────────────────────────────────────────────────
 
 /** A2A 呼叫請求（本機或跨主機） */
 export interface A2ARequest {
+  executionPolicy?: unknown;
   /** 來源代理人 ID */
   fromAgentId: string;
-  /** 來源代理人的 sessionId（傳給目標代理人，讓雙方共用同一個 session ID）*/
+  /** 來源代理人的父 Session ID。 */
   fromSessionId: string;
+  /** 由來源 Orchestrator 建立並沿跨主機路由固定傳遞的子 Session ID。 */
+  childSessionId?: string;
+  /** 父 Session 的 Agent ID。 */
+  parentAgentId?: string;
+  /** 跨主機只允許轉送一次，接收端不得再次轉送。 */
+  remoteForwarded?: boolean;
+  /** 跨主機轉送時，來源 Orchestrator 的 base URL（由已驗證的 X-A2A-Origin 取得）。 */
+  originOrchestrator?: string;
   /** 目標代理人 ID */
   toAgentId: string;
   /** 任務提示 */
@@ -287,16 +339,30 @@ export interface A2ARequest {
    * 用於在 log 中串接 main → sub-agent 的完整呼叫路徑。
    */
   traceId?: string;
+  runId?: string;
+  parentRunId?: string;
+  deadlineAt?: number;
 }
 
 /** A2A 呼叫結果 */
 export interface A2AResult {
+  policy?: import('./utils/execution-policy.js').ExecutionPolicy;
+  policyRevision?: string;
+  localPolicyRevision?: string;
+  errorPhase?: string;
   callId: string;
   fromAgentId: string;
+  fromSessionId?: string;
   toAgentId: string;
   status: 'pending' | 'running' | 'done' | 'error';
   result?: string;
   errorMessage?: string;
+  errorCode?: string;
+  runId?: string;
+  childSessionId?: string;
+  artifacts?: DelegationArtifact[];
+  /** 本次委派期間子代理人工作區有變動、但未列入 delegate_status.artifacts 的檔案（未交付）。 */
+  undeliveredFiles?: string[];
   startedAt: number;
   finishedAt?: number;
   usage?: TokenUsage;

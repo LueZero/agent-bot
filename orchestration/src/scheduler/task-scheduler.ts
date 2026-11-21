@@ -11,8 +11,12 @@
 import { Cron } from 'croner';
 import fetch from 'node-fetch';
 import crypto from 'crypto';
-import { SCHEDULER_MAX_CONCURRENT, A2A_SHARED_SECRET } from '../config.js';
+import { SCHEDULER_MAX_CONCURRENT } from '../config.js';
 import { eventLog } from '../logger.js';
+import { issueDelegationCapability } from '../orchestrator/delegation-capability.js';
+import { runnerAuthHeaders } from '../utils/runner-auth.js';
+import { readNodePolicy } from '../orchestrator/execution-policy.js';
+import { discardUncertainSession } from '../routes/sessions.js';
 import type { PgTaskStore } from './task-store.js';
 import type { AgentRegistry } from '../orchestrator/agent-registry.js';
 import type { SessionStore } from '../session/session-store.js';
@@ -191,18 +195,24 @@ export class TaskScheduler {
       // 使用任務擁有者的 userKey，並預先產生 sessionId（runner 必須帶此欄位）
       const newSessionId = crypto.randomBytes(12).toString('base64url');
       const ownerKey = task.ownerUserKey;
+      const discard = () => discardUncertainSession(`${agentDef.endpoint}/sessions/${newSessionId}`, runnerAuthHeaders());
       const sessResp = await fetch(`${agentDef.endpoint}/sessions`, {
         method: 'POST',
-        headers: {
+        headers: runnerAuthHeaders({
           'Content-Type': 'application/json',
-          'X-A2A-Secret': A2A_SHARED_SECRET,
           'X-Forwarded-User': ownerKey,
-        },
-        body: JSON.stringify({ sessionId: newSessionId, userId: ownerKey }),
-        signal: AbortSignal.timeout(15_000),
+        }),
+        body: JSON.stringify({ sessionId: newSessionId, userId: ownerKey, mode: 'direct' }),
+        signal: AbortSignal.timeout(readNodePolicy().connectTimeoutMs),
+      }).catch(error => {
+        // Timed out or lost: the Runner may still create it, and a retry uses a new ID.
+        discard();
+        throw error;
       });
 
       if (!sessResp.ok) {
+        // The Runner refused (4xx) or failed (5xx); a 5xx may still have created it.
+        if (sessResp.status >= 500) discard();
         throw new Error(`Create session failed: HTTP ${sessResp.status}`);
       }
 
@@ -218,20 +228,25 @@ export class TaskScheduler {
         userId: ownerKey,
         agentId: task.agentId,
         agentEndpoint: agentDef.endpoint,
+        mode: 'direct',
       });
 
       // 2. 送 prompt（使用 A2A 同步 endpoint，等待完成後取得結果）
       const timeout = task.timeoutSec > 0
         ? AbortSignal.timeout(task.timeoutSec * 1_000)
         : AbortSignal.timeout(300_000); // 預設 5 分鐘上限
+      const delegationCapability = issueDelegationCapability({
+        sessionId,
+        agentId: task.agentId,
+        userId: ownerKey,
+      });
 
       const msgResp = await fetch(`${agentDef.endpoint}/sessions/${sessionId}/prompt`, {
         method: 'POST',
-        headers: {
+        headers: runnerAuthHeaders({
           'Content-Type': 'application/json',
-          'X-A2A-Secret': A2A_SHARED_SECRET,
-          'X-Forwarded-User': ownerKey,
-        },
+          'X-Delegation-Capability': delegationCapability,
+        }),
         body: JSON.stringify({ message: task.prompt }),
         signal: timeout,
       });

@@ -15,6 +15,7 @@ import { z } from 'zod';
 import { getUserId } from '../middleware/auth.js';
 import { MAX_FILE_SIZE_BYTES } from '../config.js';
 import type { FileService } from '../files/file-service.js';
+import { FilePolicyError } from '../files/file-policy.js';
 
 // multer 使用 memory storage（由 FileService 負責寫入）
 const upload = multer({
@@ -38,6 +39,9 @@ export function buildFilesRouter(fileService: FileService) {
 
     const isShared = req.body.isShared === 'true';
     const sessionId = typeof req.body.sessionId === 'string' ? req.body.sessionId : undefined;
+    // Only orchestrators may mark a copy as owned by its delegated session.
+    const sessionBound = Boolean(sessionId) && req.body.sessionBound === 'true'
+      && ((req as any).auth?.roles ?? []).includes('service');
 
     try {
       const record = await fileService.saveFile({
@@ -47,9 +51,11 @@ export function buildFilesRouter(fileService: FileService) {
         uploadedBy: userId,
         isShared,
         accessSessions: sessionId ? [sessionId] : undefined,
+        sessionBound,
       });
       res.status(201).json(record);
     } catch (err: any) {
+      if (err instanceof FilePolicyError) return res.status(415).json({ error: err.message, code: err.code });
       res.status(400).json({ error: err.message });
     }
   });
@@ -91,6 +97,7 @@ export function buildFilesRouter(fileService: FileService) {
         'Content-Disposition',
         `attachment; filename="${encodeURIComponent(record.originalName)}"`,
       );
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       res.send(buffer);
     } catch (err: any) {
       const status = err.message.includes('Access denied') ? 403 : 404;

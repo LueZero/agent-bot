@@ -43,17 +43,19 @@ import {
 } from './config.js';
 import { loadAgentConfig } from './agent-config.js';
 import { buildAuthStorage, buildModelRegistry, loadModel, PI_AUTH_PATH } from './model-loader.js';
-import { makeDelegateAgentTool } from './tools/delegate.js';
+import { makeDelegateAgentTool, makeDelegateParallelTool } from './tools/delegate.js';
 import { makeListAgentsTool } from './tools/list-agents.js';
 import { makeDelegateStatusTool } from './tools/delegate-status.js';
 import { makeReadSharedFileTool } from './tools/read-shared-file.js';
 import { makeWriteWorkspaceFileTool } from './tools/write-workspace-file.js';
 import { makeLinkWorkspaceFileTool } from './tools/link-workspace-file.js';
-import { initSessionManager } from './session-manager.js';
+import { getSessionDelegationCapability, initSessionManager } from './session-manager.js';
 import { createSessionRouter } from './routes/session.routes.js';
 import { createWorkspaceRouter } from './routes/workspace.routes.js';
 import { createPromptRouter } from './routes/prompt.routes.js';
 import { promptGuard } from './middleware/prompt-guard.middleware.js';
+import { runnerAuth } from './middleware/runner-auth.middleware.js';
+import { isValidSessionId } from './utils/session-id.js';
 
 // ── 啟動初始化 ────────────────────────────────────────────────────────────────
 
@@ -86,10 +88,18 @@ initSessionManager({
   authStorage,
   modelRegistry,
   sourceAgentDir: AGENT_DIR,
-  makeToolsForSession: (sessionId, userId) => [
-    makeListAgentsTool(),
-    makeDelegateAgentTool(sessionId),
-    makeDelegateStatusTool(),
+  makeToolsForSession: (sessionId, userId, mode, delegation) => [
+    ...(mode === 'delegated'
+      ? [makeDelegateStatusTool(userId)]
+      : delegation.enabled
+        ? [
+            makeListAgentsTool(sessionId, () => getSessionDelegationCapability(sessionId)),
+            makeDelegateAgentTool(sessionId, () => getSessionDelegationCapability(sessionId)),
+            ...(delegation.maxParallel >= 2
+              ? [makeDelegateParallelTool(sessionId, () => getSessionDelegationCapability(sessionId), delegation.maxParallel)]
+              : []),
+          ]
+        : []),
     makeReadSharedFileTool(userId),
     makeWriteWorkspaceFileTool(userId),
     makeLinkWorkspaceFileTool(userId, sessionId),
@@ -99,7 +109,14 @@ initSessionManager({
 // ── HTTP Server ───────────────────────────────────────────────────────────────
 
 const app = express();
+app.use(runnerAuth);
 app.use(express.json({ limit: '8mb' }));
+app.use('/sessions/:sessionId', (req, res, next) => {
+  if (!isValidSessionId(req.params.sessionId)) {
+    return res.status(400).json({ error: 'Invalid sessionId' });
+  }
+  next();
+});
 
 // Prompt Injection 防禦：在所有 prompt 操作路由之前套用
 app.use('/sessions/:sessionId/prompt', promptGuard);
@@ -118,7 +135,7 @@ app.use(createPromptRouter({ agentConfig }));
 app.listen(PORT, () => {
   // 地端模型（baseUrl 存在）不需 OAuth；雲端模型才查詢對應 provider 的登入狀態
   const authLine = agentConfig.baseUrl
-    ? '✓ local (no auth required)'
+    ? '✓ local model (provider auth not required)'
     : (() => {
         const auth = authStorage.getAuthStatus(agentConfig.provider);
         return auth.configured ? `✓ ${auth.source}` : `✗ not configured (run pi login for ${agentConfig.provider})`;

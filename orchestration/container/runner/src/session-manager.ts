@@ -19,7 +19,6 @@ import {
   estimateTokens,
 } from '@earendil-works/pi-coding-agent';
 import { cleanupSessionResources } from '@earendil-works/pi-ai';
-import type { Model } from '@earendil-works/pi-ai';
 import type {
   AgentSession,
   ToolDefinition,
@@ -31,9 +30,14 @@ import { loadAgentConfig } from './agent-config.js';
 import type { AgentConfig } from './agent-config.js';
 import { SecureResourceLoader } from './secure-resource-loader.js';
 import { OperationalResourceLoader } from './operational-resource-loader.js';
-import { buildAuthStorage, buildModelRegistry, loadModel } from './model-loader.js';
+import { buildAuthStorage, buildModelRegistry, loadModel, prepareSubagentChildRuntime } from './model-loader.js';
+import { resolveModelLimits, withSharedContextBackoff } from './model-capacity.js';
 import { loadCustomTools } from './tools/loader.js';
 import { AGENT_ID, SESSIONS_DIR } from './config.js';
+import { normalizeMaxParallel } from './utils/delegation-limits.js';
+import { managedSubagentTool } from './tools/managed-subagent.js';
+import { getPromptExecution } from './services/prompt-execution.service.js';
+import os from 'node:os';
 import { ensureUserAgentDir, userAgentDir } from './workspace-layout.js';
 import { agentLog, logFullProviderRequest } from './logger.js';
 import {
@@ -51,6 +55,9 @@ export { beginPromptRun, endPromptRun } from './runtime-policy.js';
 
 // ── pi-subagents extension path（自動偵測：安裝即生效）─────────────────────────────
 const _req = createRequire(import.meta.url);
+const configuredDepth = process.env.PI_SUBAGENT_MAX_DEPTH ?? '1';
+if (!/^\d+$/.test(configuredDepth)) throw new Error('PI_SUBAGENT_MAX_DEPTH must be a nonnegative integer');
+process.env.PI_SUBAGENT_MAX_DEPTH = String(Math.min(1, Number(configuredDepth)));
 const piSubagentsDir = (() => {
   try {
     return path.dirname(_req.resolve('pi-subagents/package.json'));
@@ -64,12 +71,18 @@ const piSubagentsDir = (() => {
 export interface SessionEntry {
   session: AgentSession;
   userId: string;
+  mode: 'direct' | 'delegated' | 'legacy';
+  parentSessionId?: string;
+  parentAgentId?: string;
+  delegationCapability?: string;
   createdAt: number;
   lastUsedAt: number;
-  /** SettingsManager instance；壓縮參數在 Session 建立時設定。 */
+  /** SettingsManager instance；壓縮參數在 Session 建立時設定，地端模型於每次 prompt 前依伺服器實際 context 校正。 */
   sm?: SettingsManager;
-  /** agentConfig snapshot，供 applyOverheadToEntry 計算使用 */
+  /** Effective model limits（已依模型伺服器實際載入的 context 收斂），供壓縮與 context 預算使用 */
   agentConfig?: { contextWindow?: number; maxTokens?: number };
+  /** 地端模型的原始 agent.json 設定；每次 prompt 前用來重新核對伺服器實際 context 與 subagent 子程序模型設定 */
+  modelConfig?: AgentConfig;
   /**
    * 估算 tool definitions + system prompt 的 token overhead。
    * 由每次正常 done 事件反推：toolsAndSysOverhead =
@@ -91,8 +104,13 @@ interface SessionDeps {
   modelRegistry: ModelRegistry;
   /** Canonical deployment source. Per-user SDK agentDir values are mirrored from here. */
   sourceAgentDir: string;
-  /** 工廠函式：為每個 session 建立專屬工具組（含 delegate_agent + read_shared_file） */
-  makeToolsForSession: (sessionId: string, userId: string) => ToolDefinition[];
+  /** 工廠函式：為每個 session 建立專屬工具組（含 delegate_agent / delegate_parallel + read_shared_file） */
+  makeToolsForSession: (
+    sessionId: string,
+    userId: string,
+    mode: SessionEntry['mode'],
+    delegation: { enabled: boolean; maxParallel: number },
+  ) => ToolDefinition[];
 }
 
 // ── In-memory store ───────────────────────────────────────────────────────────
@@ -110,6 +128,13 @@ export function getSession(id: string): SessionEntry | undefined       { return 
 export function hasSession(id: string): boolean                        { return _sessions.has(id); }
 export function deleteSession(id: string): void                        { _sessions.delete(id); }
 export function sessionCount(): number                                 { return _sessions.size; }
+export function setSessionDelegationCapability(id: string, capability?: string): void {
+  const entry = _sessions.get(id);
+  if (entry) entry.delegationCapability = capability;
+}
+export function getSessionDelegationCapability(id: string): string | undefined {
+  return _sessions.get(id)?.delegationCapability;
+}
 
 function makePromptLoopGuardExtension(
   sessionId: string,
@@ -131,6 +156,7 @@ function makePromptLoopGuardExtension(
       }));
     });
     pi.on('before_provider_request', async (event) => {
+      getPromptExecution(sessionId)?.modelRequest();
       const run = getRun();
       const payload = event.payload as Record<string, unknown> | undefined;
       if (!run || !payload || typeof payload !== 'object') return;
@@ -276,7 +302,7 @@ function makePromptLoopGuardExtension(
  * 但 tool definitions（約 6,000 tokens）不在 systemPrompt 中，導致 overhead
  * 被低估，keepRecentTokens 被高估 → 壓縮後 context 仍接近 threshold → 壓縮效果差。
  *
- * 不直接修改 SettingsManager 私有欄位；壓縮設定在建立 session 時一次決定。
+ * 不直接修改 SettingsManager 私有欄位；壓縮設定由 createSession 與 refreshModelLimits 透過公開 API 設定。
  *
  * @param entry     SessionEntry（含 session 和 sm 參照）
  * @param overhead  tool_definitions + sysPrompt 的合計 token 數（從 provider prompt usage 反推）
@@ -298,6 +324,38 @@ export function applyOverheadToEntry(
   if (prevOverhead !== overhead) {
     agentLog('INFO', sessionId,
       `context:overhead:updated overhead=${overhead} ctxWindow=${agentConfig.contextWindow ?? '-'} maxTokens=${agentConfig.maxTokens ?? '-'}`);
+  }
+}
+
+function compactionSettings(contextWindow: number, maxTokens: number) {
+  return {
+    reserveTokens: calculateReservedContextTokens(contextWindow, maxTokens),
+    keepRecentTokens: Math.max(4096, Math.floor(contextWindow * 0.10)),
+  };
+}
+
+/**
+ * LM Studio 會卸載閒置模型並以自身預設 context 重新 JIT 載入；每次 prompt 前重新核對，
+ * 讓長壽 Session 的壓縮門檻與模型輸出上限跟著伺服器實際載入的 context 調整。
+ */
+export async function refreshModelLimits(entry: SessionEntry, sessionId: string): Promise<void> {
+  if (!entry.modelConfig) return;
+  const limits = await resolveModelLimits(entry.modelConfig);
+  const current = entry.agentConfig ?? {};
+  if (!limits.contextWindow || !limits.maxTokens) return;
+  if (limits.contextWindow === current.contextWindow && limits.maxTokens === current.maxTokens) return;
+  agentLog('WARN', sessionId,
+    `model:limits:changed from=${current.contextWindow ?? '-'}/${current.maxTokens ?? '-'} to=${limits.contextWindow}/${limits.maxTokens} serverContext=${limits.serverContextLength ?? 'unknown'}`);
+  entry.agentConfig = { contextWindow: limits.contextWindow, maxTokens: limits.maxTokens };
+  const model = (entry.session as any).model;
+  if (model?.baseUrl) {
+    model.contextWindow = limits.contextWindow;
+    model.maxTokens = limits.maxTokens;
+  }
+  entry.sm?.applyOverrides({ compaction: compactionSettings(limits.contextWindow, limits.maxTokens) });
+  if (_deps) {
+    await prepareSubagentChildRuntime(_deps.sourceAgentDir, { ...entry.modelConfig, contextWindow: limits.contextWindow, maxTokens: limits.maxTokens })
+      .catch((error) => agentLog('WARN', sessionId, `subagent:runtime:refresh-failed ${(error as Error).message}`));
   }
 }
 
@@ -353,12 +411,16 @@ export function getSessionAttachments(sessionId: string): ResolvedAttachment[] {
 
 // ── Core operations ───────────────────────────────────────────────────────────
 
-export async function createSession(sessionId: string, userId: string): Promise<SessionEntry> {
+export async function createSession(
+  sessionId: string,
+  userId: string,
+  options: { mode?: SessionEntry['mode']; parentSessionId?: string; parentAgentId?: string } = {},
+): Promise<SessionEntry> {
   if (!_deps) throw new Error('[SessionManager] not initialized — call initSessionManager() first');
 
   try { cleanupSessionResources(sessionId); } catch { /* ignore */ }
 
-  // 每個 session 有獨立子目錄，pi-subagents 的 subagent-artifacts 會落在其中
+  // 每個 session 有獨立子目錄，前景 subagent 的子 session（subagent-runs/）會落在其中
   // 刪除 session 時 recursive delete {sessionId}/ 即可清除所有相關產物
   const sessionDir   = path.join(SESSIONS_DIR, sessionId);
   const sessionFile  = path.join(sessionDir, `${sessionId}.jsonl`);
@@ -366,14 +428,60 @@ export async function createSession(sessionId: string, userId: string): Promise<
   const agentDir = userAgentDir(userId);
 
   await fs.mkdir(sessionDir,    { recursive: true });
+  const mode = options.mode ?? 'direct';
+  try {
+    const previous = JSON.parse(await fs.readFile(metaFile, 'utf8')) as { userId: string; mode?: string; parentSessionId?: string; parentAgentId?: string };
+    if (previous.userId !== userId || (previous.mode ?? 'direct') !== mode
+      || previous.parentSessionId !== options.parentSessionId || previous.parentAgentId !== options.parentAgentId) {
+      throw new Error('Session identity or mode does not match persisted history');
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
   await ensureUserAgentDir(userId, _deps.sourceAgentDir);
-  await fs.writeFile(metaFile, JSON.stringify({ userId, sessionId }), 'utf-8').catch(() => {});
+  {
+    const configFile = path.join(process.env.PI_CODING_AGENT_DIR ?? path.join(os.homedir(), '.pi', 'agent'), 'extensions', 'subagent', 'config.json');
+    try {
+      const config = JSON.parse(await fs.readFile(configFile, 'utf8')) as { forceTopLevelAsync?: boolean; intercomBridge?: { mode?: string } };
+      if (config.forceTopLevelAsync || (mode === 'delegated' && config.intercomBridge?.mode && config.intercomBridge.mode !== 'off')) {
+        throw new Error('Managed foreground subagents require forceTopLevelAsync=false; delegated sessions also require intercomBridge disabled');
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+  await fs.writeFile(metaFile, JSON.stringify({
+    userId, sessionId, mode, parentSessionId: options.parentSessionId, parentAgentId: options.parentAgentId,
+  }), 'utf-8');
 
   // Load the allowlist before composing operational hints. A model must never be
   // instructed to call a tool that this agent does not actually expose.
   const agentConfig = await loadAgentConfig(agentDir);
   const freshTools = await loadCustomTools(agentDir);
-  const customTools = [..._deps.makeToolsForSession(sessionId, userId), ...freshTools];
+  const delegation = {
+    enabled: agentConfig.delegation?.enabled === true,
+    maxParallel: normalizeMaxParallel(agentConfig.delegation?.maxParallel),
+  };
+  const customTools = [
+    ..._deps.makeToolsForSession(sessionId, userId, mode, delegation),
+    ...freshTools,
+  ];
+  // Delegation tools are derived from mode + agent.json delegation, never from the raw tools list.
+  const allowedTools = new Set(agentConfig.tools ?? []);
+  allowedTools.delete('delegate_agent');
+  allowedTools.delete('delegate_parallel');
+  allowedTools.delete('list_agents');
+  if (mode === 'delegated') {
+    allowedTools.delete('subagent');
+    allowedTools.add('delegate_status');
+  } else if (delegation.enabled) {
+    allowedTools.add('delegate_agent');
+    allowedTools.add('list_agents');
+    if (delegation.maxParallel >= 2) allowedTools.add('delegate_parallel');
+  }
+  if (mode === 'delegated' && agentConfig.tools?.includes('subagent') && agentConfig.allowSubagentWhenDelegated !== false) {
+    allowedTools.add('subagent');
+  }
   let entryRef: SessionEntry | undefined;
   const loopGuardExtension = makePromptLoopGuardExtension(
     sessionId,
@@ -396,13 +504,24 @@ export async function createSession(sessionId: string, userId: string): Promise<
       finalResponseGuardExtension,
     ],
     // 若 pi-subagents 已安裝（/app/node_modules/pi-subagents），自動載入 subagent 工具
-    ...(piSubagentsDir ? { additionalExtensionPaths: [piSubagentsDir] } : {}),
+    ...(piSubagentsDir && (mode !== 'delegated' || agentConfig.allowSubagentWhenDelegated !== false)
+      ? { additionalExtensionPaths: [piSubagentsDir] }
+      : {}),
   }), agentConfig.tools, {
     userId,
     workspaceDir: agentDir,
     canonicalAgentDir: _deps.sourceAgentDir,
   }));
   await loader.reload();
+  if (allowedTools.has('subagent')) {
+    const extensions = loader.getExtensions();
+    const registered = extensions.extensions.flatMap(extension => {
+      const tool = extension.tools.get('subagent');
+      return tool ? [tool] : [];
+    });
+    if (!registered.length) throw new Error(`pi-subagents failed to load: ${extensions.errors.map(error => error.error).join('; ') || 'package not installed'}`);
+    for (const tool of registered) tool.definition = managedSubagentTool(tool.definition, sessionId, delegation.maxParallel, mode === 'delegated');
+  }
 
   // 判斷是建立還是續接
   let isResume = false;
@@ -422,7 +541,15 @@ export async function createSession(sessionId: string, userId: string): Promise<
   // AGENTS.md / skills / prompts 本來就由 DefaultResourceLoader 每次重載，毋須額外處理。
   const authStorage   = buildAuthStorage(agentConfig);
   const modelRegistry = buildModelRegistry(authStorage);
-  const model         = loadModel(agentConfig, modelRegistry);
+  // Local servers may hold a smaller context than agent.json declares; compaction
+  // must be planned against the context the server actually loaded.
+  const modelLimits   = await resolveModelLimits(agentConfig);
+  if (modelLimits.contextWindow !== agentConfig.contextWindow || modelLimits.maxTokens !== agentConfig.maxTokens) {
+    agentLog('WARN', sessionId,
+      `model:limits:clamped configured=${agentConfig.contextWindow ?? '-'}/${agentConfig.maxTokens ?? '-'} effective=${modelLimits.contextWindow}/${modelLimits.maxTokens} serverContext=${modelLimits.serverContextLength ?? 'unknown'}`);
+  }
+  const model         = loadModel({ ...agentConfig, contextWindow: modelLimits.contextWindow, maxTokens: modelLimits.maxTokens }, modelRegistry);
+  await prepareSubagentChildRuntime(_deps.sourceAgentDir, { ...agentConfig, contextWindow: modelLimits.contextWindow, maxTokens: modelLimits.maxTokens });
 
   // ── SettingsManager ───────────────────────────────────────────────────────
   // 官方設計（docs/compaction.md）：
@@ -432,10 +559,10 @@ export async function createSession(sessionId: string, userId: string): Promise<
   //   壓縮後 context = systemPrompt + summary + keptRecent
   //                  必須 < threshold，否則下一輪立刻再觸發壓縮
   //
-  // 有明確 contextWindow 的模型以保守公式初始化；設定在 session 建立時一次決定。
+  // 有明確 contextWindow 的模型以保守公式初始化；地端模型取 agent.json 與伺服器實際載入 context 的較小值。
   // 雲端模型（無 contextWindow）使用 library default（reserveTokens=16384, keepRecentTokens=20000）。
-  const ctxWindowForSm = agentConfig.contextWindow;
-  const smMaxTokens    = agentConfig.maxTokens ?? 8192;
+  const ctxWindowForSm = modelLimits.contextWindow;
+  const smMaxTokens    = modelLimits.maxTokens ?? 8192;
   // reserveTokens：留足 LLM 輸出空間 + 多輪 tool-call 緩衝。
   //
   // 問題一：pi 壓縮在完整 agent run 結束後與下一次 prompt 開頭檢查，
@@ -455,12 +582,7 @@ export async function createSession(sessionId: string, userId: string): Promise<
     : undefined;
   const sm = SettingsManager.inMemory(
     ctxWindowForSm && smReserveTokens
-      ? {
-          compaction: {
-            reserveTokens: smReserveTokens,
-            keepRecentTokens: Math.max(4096, Math.floor(ctxWindowForSm * 0.10)),
-          },
-        }
+      ? { compaction: compactionSettings(ctxWindowForSm, smMaxTokens) }
       : {}
   );
   sm.setTransport('sse');
@@ -476,19 +598,26 @@ export async function createSession(sessionId: string, userId: string): Promise<
     modelRegistry,
     settingsManager: sm,
     ...(model                      ? { model }                            : {}),
-    ...(agentConfig.tools?.length  ? { tools: agentConfig.tools }         : {}),
+    ...(agentConfig.tools?.length || mode === 'delegated' || agentConfig.delegation?.enabled
+      ? { tools: [...allowedTools] }
+      : {}),
     ...(agentConfig.excludeTools   ? { excludeTools: agentConfig.excludeTools } : {}),
     ...(agentConfig.noTools        ? { noTools: agentConfig.noTools }     : {}),
     ...(customTools.length         ? { customTools }                      : {}),
   });
+  session.agent.streamFn = withSharedContextBackoff(session.agent.streamFn);
 
   const entry: SessionEntry = {
     session,
     userId,
+    mode,
+    parentSessionId: options.parentSessionId,
+    parentAgentId: options.parentAgentId,
     createdAt: Date.now(),
     lastUsedAt: Date.now(),
     sm,
-    agentConfig: { contextWindow: agentConfig.contextWindow, maxTokens: agentConfig.maxTokens },
+    agentConfig: { contextWindow: modelLimits.contextWindow, maxTokens: modelLimits.maxTokens },
+    modelConfig: agentConfig.baseUrl ? agentConfig : undefined,
   };
   entryRef = entry;
 
@@ -602,9 +731,17 @@ export async function getOrRestoreSession(sessionId: string): Promise<SessionEnt
   try {
     await fs.access(sessionFile);
     let userId = 'anonymous';
-    try { userId = JSON.parse(await fs.readFile(metaFile, 'utf-8')).userId ?? userId; } catch { /* no meta */ }
+    let meta: { userId?: string; mode?: SessionEntry['mode']; parentSessionId?: string; parentAgentId?: string } = {};
+    try {
+      meta = JSON.parse(await fs.readFile(metaFile, 'utf-8'));
+      userId = meta.userId ?? userId;
+    } catch { /* no meta */ }
     agentLog('WARN', sessionId, `session:auto-restore user=${userId}`);
-    return createSession(sessionId, userId);
+    return createSession(sessionId, userId, {
+      mode: meta.mode ?? 'direct',
+      parentSessionId: meta.parentSessionId,
+      parentAgentId: meta.parentAgentId,
+    });
   } catch {
     return null; // JSONL 不存在 → session 已被正常刪除
   }

@@ -10,6 +10,8 @@
 
 import { Router } from 'express';
 import type { AgentRegistry } from '../orchestrator/agent-registry.js';
+import { runnerAuthHeaders } from '../utils/runner-auth.js';
+import { readNodePolicy } from '../orchestrator/execution-policy.js';
 
 export function buildAgentsRouter(agentRegistry: AgentRegistry) {
   const router = Router();
@@ -34,7 +36,8 @@ export function buildAgentsRouter(agentRegistry: AgentRegistry) {
     if (!endpoint) return res.json([]);
     try {
       const upstream = await fetch(`${endpoint}/agent/prompts`, {
-        signal: AbortSignal.timeout(5000),
+        headers: runnerAuthHeaders(),
+        signal: AbortSignal.timeout(readNodePolicy().connectTimeoutMs),
       });
       const data = await upstream.json();
       res.json(data);
@@ -51,7 +54,8 @@ export function buildAgentsRouter(agentRegistry: AgentRegistry) {
     if (!endpoint) return res.json([]);
     try {
       const upstream = await fetch(`${endpoint}/agent/skills`, {
-        signal: AbortSignal.timeout(5000),
+        headers: runnerAuthHeaders(),
+        signal: AbortSignal.timeout(readNodePolicy().connectTimeoutMs),
       });
       const data = await upstream.json();
       res.json(data);

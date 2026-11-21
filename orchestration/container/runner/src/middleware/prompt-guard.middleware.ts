@@ -20,7 +20,7 @@ import type { Request, Response, NextFunction } from 'express';
 import { agentLog } from '../logger.js';
 
 // ── 可調整常數 ─────────────────────────────────────────────────────────────
-/** 單則訊息字元上限（約 8K tokens 對應 ~32K chars，已足夠正常使用） */
+/** 單則訊息字元上限（粗略防線；實際是否放得進模型 context 由 prompt route 依 token 估算判斷） */
 const MAX_MESSAGE_LENGTH = 32_000;
 
 // ── 注入模式清單 ────────────────────────────────────────────────────────────

@@ -1,4 +1,3 @@
-import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -34,6 +33,8 @@ export const SESSION_ROOT = path.resolve(
   PROJECT_ROOT,
   process.env.SESSION_ROOT ?? 'data/sessions',
 );
+// Sessions are kept until the user deletes them. This only bounds delegated children whose parent
+// is not on this node (cross-host caller reset or retired): they are removed after this many idle days.
 export const SESSION_MAX_AGE_DAYS = parseInt(
   process.env.SESSION_MAX_AGE_DAYS ?? '30',
   10,
@@ -46,12 +47,16 @@ export const DATA_DIR = path.resolve(PROJECT_ROOT, 'data');
 // ── A2A (Agent-to-Agent) ───────────────────────────────────────────────────
 export const ORCHESTRATOR_BASE_URL = process.env.ORCHESTRATOR_BASE_URL ?? `http://localhost:${PORT}`;
 export const A2A_SHARED_SECRET = process.env.A2A_SHARED_SECRET ?? 'dev-a2a-secret';
+export const DELEGATION_CAPABILITY_SECRET =
+  process.env.DELEGATION_CAPABILITY_SECRET ?? A2A_SHARED_SECRET;
 
 // ── 生產環境安全檢查 ──────────────────────────────────────────────────────
 // NODE_ENV=production 時強制要求關鍵密鑰已被替換，防止預設值洩漏
 const INSECURE_DEFAULTS = new Set([
   'dev-secret-change-me',
   'dev-a2a-secret',
+  'change-me-to-a-long-random-string',
+  'change-me-a2a-secret',
 ]);
 
 export function assertProductionSecrets(): void {
@@ -62,6 +67,9 @@ export function assertProductionSecrets(): void {
   }
   if (!process.env.A2A_SHARED_SECRET || INSECURE_DEFAULTS.has(process.env.A2A_SHARED_SECRET)) {
     failures.push('A2A_SHARED_SECRET 使用預設值或未設定');
+  }
+  if (!DELEGATION_CAPABILITY_SECRET || INSECURE_DEFAULTS.has(DELEGATION_CAPABILITY_SECRET)) {
+    failures.push('DELEGATION_CAPABILITY_SECRET 使用預設值或未設定');
   }
   if (!process.env.API_KEY) {
     failures.push('API_KEY 未設定（生產環境需明確設定或設為空字串停用）');

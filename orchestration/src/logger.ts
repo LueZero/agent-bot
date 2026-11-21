@@ -11,7 +11,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const LOGS_DIR = path.resolve(__dirname, '..', 'logs');
+export const LOGS_DIR = process.env.LOGS_DIR ? path.resolve(process.env.LOGS_DIR) : path.resolve(__dirname, '..', 'logs');
 
 // 模組載入時同步建立目錄，確保路由層可以直接 import 使用
 fsSync.mkdirSync(LOGS_DIR, { recursive: true });

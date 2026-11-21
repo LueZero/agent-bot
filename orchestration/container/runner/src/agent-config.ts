@@ -80,6 +80,12 @@ export interface AgentConfig {
   tools?: string[];
   excludeTools?: string[];
   noTools?: 'all' | 'builtin';
+  delegation?: {
+    enabled: boolean;
+    allowedTargets?: string[];
+    maxParallel?: number;
+  };
+  allowSubagentWhenDelegated?: boolean;
 }
 
 export async function loadAgentConfig(agentDir = AGENT_DIR): Promise<AgentConfig> {
