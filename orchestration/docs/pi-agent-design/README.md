@@ -1,97 +1,57 @@
-# pi Agent 設計筆記
+# pi Agent 內部設計與教材對照
 
-這個資料夾整理「pi agent 框架提供了什麼」以及「本平台如何使用它、還缺什麼」。適合第一次接觸專案、想了解 Agent 內部怎麼運作的開發者與維運人員；部署與 `agent.json` 操作請先看 [AGENT.md](../AGENT.md)。
+本系列同時回答三件事：教材提出什麼設計、pi SDK 提供什麼、平台實際怎麼使用及還缺什麼。入門先讀 [SDK 使用與程式入口](00-sdk-usage.md)，平台對話流程見 [ARCHITECTURE.md](../ARCHITECTURE.md)，配置操作見 [AGENT.md](../AGENT.md)，部署見 [DEPLOYMENT.md](../DEPLOYMENT.md)。
 
-## 這個系列是什麼
+## 參考來源與判讀方式
 
-- 本平台以 pi 套件（`@earendil-works/pi-coding-agent` 0.79.10）與 `pi-subagents` 0.34.0 為核心，外面包一層 Orchestrator 與 Runner。
-- 每一篇對照開源教材 *claude-code-from-source* 的同名章節（Ch.01～18，教材本身不隨本 repo 提供），檢查本平台做到哪裡。
-- 沒有實作的能力會明寫「未設計」，不會用「不適用」帶過。
-- 文件不綁定特定 Agent 名稱或數量；`agents/<id>/` 底下的設定都是可替換的範例。
+章節主題借鏡 Alejandro Balderas 的 [claude-code-from-source/book](https://github.com/alejandrobalderas/claude-code-from-source/tree/a6d5e452a8e0dd925c22c407c84611b1994562eb/book)。2026-11-27 核對的教材版本為 `a6d5e452a8e0dd925c22c407c84611b1994562eb`。教材描述 Claude Code 的設計，本系列以它作為比較與思考來源，不表示兩套產品的 API、能力或實作相同。
 
-## 先認識幾個名詞
+本平台固定使用 `@earendil-works/pi-coding-agent`、`pi-agent-core`、`pi-ai` **0.79.10**，搭配獨立插件 `pi-subagents` **0.34.0**。SDK 判讀以已安裝版本的程式、型別與[官方 SDK 文件](https://github.com/earendil-works/pi/blob/v0.79.10/packages/coding-agent/docs/sdk.md)為準；實際依賴見 [Runner package.json](../../container/runner/package.json)。
 
-| 名詞 | 意思 |
+| 標示 | 意思 |
 |---|---|
-| Orchestrator | 平台控制層：登入、Session、檔案、委派路由、排程。程式在 `src/` |
-| Runner | 每個 Agent 一個容器，裡面跑 pi `AgentSession`。程式在 `container/runner/src/` |
-| 協調者 `main` | 範例部署中的通用入口 Agent，負責把工作分派給其他 Agent |
-| worker | 執行專業工作的 Agent，例如本機 `worker-a`、遠端主機上的 `worker-b` |
-| direct Session | 使用者直接對話的 Session，可以委派給其他 Agent |
-| delegated Session | 被委派而建立的子 Session，不能再委派出去 |
-| Run | 一次 prompt 或一次委派的執行，有自己的 `runId` 與 deadline |
-| subagent | 在同一個 Runner 容器內啟動的子程序（`pi-subagents`），不是跨容器委派 |
+| 已實作 | 能指向目前程式或驗證；不表示整章與教材完全相同 |
+| 部分實作 | 有主要流程，但教材討論的某些能力或平台驗收仍未完成 |
+| 待設計 | 尚無平台契約、流程或對外介面；後續方向是提案，不是現有能力 |
+| 採不同方案 | 明確指出目前使用的替代方式，例如 Web UI 代替 Terminal UI |
 
-## 每篇的固定結構
-
-1. **本篇重點**：結論與判定，先看這段就知道現況。
-2. **設計原則**：教材建議的做法。
-3. **pi 框架提供什麼**：SDK 本身已有的能力。
-4. **本平台怎麼用**：平台在 pi 之外加了什麼、程式在哪裡。
-5. **限制與待補**：已知缺口，P0 表示上線前必須處理。
-6. **建議方向與驗收**：之後補強時的目標與檢查方式。
-7. **相關文件**。
-
-## 判定標準
-
-| 判定 | 意思 |
-|---|---|
-| 符合 | 已有等效機制，並由程式或測試強制 |
-| 部分符合 | 主要流程已有，但缺少硬邊界、閉環或驗證 |
-| 未設計 | 目前沒有對應機制 |
-| 不採用 | 經決策不需要，必須寫出替代方案與理由 |
-
-寫在 Prompt、`AGENTS.md` 或 Skill 裡的要求只算「行為提示」。凡是權限、隔離、刪除、外部寫入、實體控制與秘密管理，必須有程式或作業系統層的強制才能算「符合」。
+各章保留「教材對照」「pi 框架提供什麼」「本平台怎麼用」「後續改善與驗收」。尚未設計的主題仍留在索引，避免把缺口誤認為已完成；既有程式不存在的功能不寫成現況。AGENTS.md 的行為指示與作業系統強制隔離分開描述。
 
 ## 建議閱讀順序
 
-| 你想了解 | 建議順序 |
+| 目的 | 順序 |
 |---|---|
-| 整體怎麼運作（新手） | 01 → 05 → 08 → 10 → 16 |
-| 並行、逾時與取消 | 07 → 04 → 17 |
-| 安全與權限缺口 | 06 → 16 → 01 |
-| 擴充 Agent（Skills、工具） | 12 → 06 → 08 |
-| 尚未設計的能力 | 09、11、13、14、15 |
-| 整體採用決策 | 18 |
+| SDK 怎麼嵌進 Runner | [00](00-sdk-usage.md) → 01 → 02 → 05 |
+| 工作區、AGENTS.md、Skills | [12](12-extensibility.md#agentsmd-與使用者工作目錄) → 06 → [檔案管理](../ARCHITECTURE.md#檔案管理) |
+| 子代理人、委派與遠端 | 08 → 09 → 10 → 16 |
+| 尚待設計的能力 | 09 → 11 → 14 → 15 → 18 |
+| Context 與容量 | 04 → 05 → 17 |
 
-## 章節索引
+## 十八章對照索引
 
-| 章節 | 主題 | 判定 |
+每篇「教材對照」均附對應原章連結；以下現況只描述平台實作，不把 SDK 有的 API 視為平台已提供的功能。
+
+| 章節 | 教材主題／平台閱讀重點 | 平台現況 |
 |---|---|---|
-| [01 架構](01-architecture.md) | Orchestrator、Runner、AgentSession、工具與權限 | 部分符合 |
-| [02 啟動流程](02-bootstrap.md) | Orchestrator／Runner／Agent 容器如何啟動 | 部分符合 |
-| [03 狀態](03-state.md) | Session、Run、排程、Runner 記憶體狀態 | 部分符合 |
-| [04 模型 API](04-api-layer.md) | Provider、串流、逾時、重試、Prompt Cache | 部分符合 |
-| [05 Agent Loop](05-agent-loop.md) | 執行迴圈、終止、壓縮與回捲 | 部分符合（核心較完整） |
-| [06 工具](06-tools.md) | 工具註冊、權限、結果上限、檔案邊界 | 重大缺陷 |
-| [07 並行](07-concurrency.md) | Session 鎖、委派並行、逾時與取消 | 部分符合 |
-| [08 子代理人](08-sub-agents.md) | 本機 subagent 與跨 Agent 委派 | 部分符合 |
-| [09 Fork](09-fork-agents.md) | 繼承父對話與 Prompt Cache | 未設計 |
-| [10 協作](10-coordination.md) | 委派流程、排程、多 Agent 協作 | 部分符合 |
-| [11 記憶](11-memory.md) | 跨 Session 記憶 | 未設計 |
-| [12 擴充](12-extensibility.md) | Skills、自訂工具、Hooks | 部分符合 |
-| [13 串流 UI](13-terminal-ui.md) | 串流事件與前端呈現 | 部分符合（前端在另一個 repo） |
-| [14 輸入與互動](14-input-interaction.md) | 輸入驗證、使用者動作、核准流程 | 部分符合（核准流程未設計） |
-| [15 MCP](15-mcp.md) | 標準工具協定 | 未設計 |
-| [16 遠端與跨主機](16-remote.md) | 跨主機委派、SSE、遠端信任 | 部分符合，安全未閉環 |
-| [17 效能與容量](17-performance.md) | Context、模型容量、量測 | 部分符合 |
-| [18 總結](18-epilogue.md) | 採用決策與完成定義 | 有條件採用 |
+| [01 架構](01-architecture.md) | 迴圈、工具、狀態、權限分工 | 核心已實作；使用者 shell 隔離為已知邊界 |
+| [02 啟動](02-bootstrap.md) | 分階段初始化與信任來源 | 已實作服務啟動；效能基準待補 |
+| [03 狀態](03-state.md) | 程序、Session、執行與畫面狀態 | 部分實作；非多副本共用 SessionStore |
+| [04 模型 API](04-api-layer.md) | Provider、串流、重試、Prompt Cache | 主要流程已實作；快取效益量測待補 |
+| [05 Agent Loop](05-agent-loop.md) | 工具迴圈、終止、context 壓縮 | SDK 迴圈與平台防護已實作；不等同教材多層壓縮 |
+| [06 工具](06-tools.md) | 工具定義、准入、權限與輸出 | 工具註冊已實作；統一工具授權／輸出預算待設計 |
+| [07 並行](07-concurrency.md) | 安全並行、順序、取消 | Session 鎖與委派批次已實作；跨任務同檔寫入待補 |
+| [08 子代理人](08-sub-agents.md) | Context、能力、父子生命週期 | 使用 pi-subagents 與平台 A2A，部分實作 |
+| [09 Fork](09-fork-agents.md) | 繼承上下文與快取共享 | SDK 有分支／fork；平台 fork child 與快取策略待設計 |
+| [10 協作](10-coordination.md) | 任務、交接、背景與團隊協作 | 前景委派及排程已實作；持久 mailbox／swarm 待設計 |
+| [11 記憶](11-memory.md) | 跨對話擷取、召回、過期與刪除 | 動態長期記憶待設計 |
+| [12 擴充](12-extensibility.md) | Skills、hooks、配置來源 | ResourceLoader／extension 已實作；通用 hooks 與配置信任快照待設計 |
+| [13 UI](13-terminal-ui.md) | 增量呈現、更新成本與生命週期 | 採 [Web UI](13-web-interface.md)；長對話效能量測待補 |
+| [14 輸入互動](14-input-interaction.md) | 輸入到動作、焦點及狀態 | 訊息與停止已實作；通用工具核准互動待設計 |
+| [15 MCP](15-mcp.md) | 外部工具協定與連線管理 | 平台 MCP client 待設計；與 A2A 分工不同 |
+| [16 遠端](16-remote.md) | 遠端生命週期、重連與識別 | 採 A2A＋Session v1；外部發現與異質節點驗收待補 |
+| [17 效能](17-performance.md) | 啟動、token、快取與容量 | Context／usage 已實作；整體效能基準待補 |
+| [18 採用與後續](18-epilogue.md) | 取捨、可移植原則與後續驗收 | 記錄已採用方式與待設計項目 |
 
-## 和其他文件的關係
+## 與其他文件的分工
 
-| 文件 | 內容 | 與本系列的分工 |
-|---|---|---|
-| [AGENT.md](../AGENT.md) | 建立 Agent、`agent.json`、AGENTS.md、Skills、工具 | 操作手冊；設計與缺口看 01、02、06、12、17 |
-| [COMPACTION.md](../COMPACTION.md) | 壓縮、有效 context、多對話並行容量 | 設計與缺口看 05、17 |
-| [SUBAGENT.md](../SUBAGENT.md) | `pi-subagents` 用法與 `models.json` | 操作手冊；設計看 08、09、10 |
-| [SECURITY.md](../SECURITY.md) | 現行安全政策 | 政策入口；實作缺口看 06、07、16 |
-| [ARCHITECTURE.md](../ARCHITECTURE.md) | Web／Orchestrator／Runner 與 Compose 拓樸 | 平台總覽；不重複 Agent 內部設計 |
-| [需求 00001 設計規格](../requirements/00001/DESIGN-SPEC.md) | 執行政策、Run、取消與恢復 | 逾時與停止契約的正式規格 |
-
-## 共用的上線完成條件
-
-- 所有安全規則都有程式或作業系統層的強制。
-- Agent 設定、Skill 引用的工具、SDK 版本與文件由 CI 驗證一致。
-- 每個 Session、工具、背景工作、委派、Context 與輸出都有硬上限。
-- 多使用者隔離、路徑穿越、核准、競態與遠端身分都有整合測試。
-- 13～15 章若決定不採用，要留下正式的決策紀錄（ADR），而不是保持模糊。
+平台流程、Session 刪除、SMB 與日誌以 [ARCHITECTURE.md](../ARCHITECTURE.md) 為入口；A2A 契約見 [A2A.md](../A2A.md)，操作見 [AGENT.md](../AGENT.md)、[SUBAGENT.md](../SUBAGENT.md)、[COMPACTION.md](../COMPACTION.md)。已知信任邊界見 [SECURITY.md](../SECURITY.md)，檔案與刪除流程的驗證範圍及限制見[檔案管理](../ARCHITECTURE.md#檔案管理)。

@@ -12,7 +12,6 @@ import { Router, type RequestHandler } from 'express';
 import { z } from 'zod';
 import fetch from 'node-fetch';
 import { getUserId } from '../middleware/auth.js';
-import { A2A_SHARED_SECRET } from '../config.js';
 import { eventLog } from '../logger.js';
 import type { SessionStore } from '../session/session-store.js';
 import { sharedContainerPath, type FileService } from '../files/file-service.js';
@@ -26,6 +25,8 @@ import { consumeSSE, StreamFailure } from '../utils/sse.js';
 import { failureCode, fetchWithHeaderTimeout, requestLifecycle, RUN_ID_PATTERN } from '../utils/request-lifecycle.js';
 import { withExecutionPolicy, requestPolicy, policyForRun } from '../orchestrator/execution-policy.js';
 import { abortTimeoutMs, heartbeatMs, restrictPolicy, policyRevision, clientBudgets } from '../utils/execution-policy.js';
+import { directA2AClient, sessionManagement } from '../a2a/session-client.js';
+import { STORAGE_DOMAIN_ID } from '../config.js';
 
 /** session 所有權檢查：userid 不存在 = 將被 init() 就路過濰的舊 session，拒絕存取（不再用 undefined=allow 遏輯） */
 function sessionBelongsTo(sessionUserId: string | undefined, requestUserId: string): boolean {
@@ -37,6 +38,7 @@ const SendMessageSchema = z.object({
   sessionId: z.string().min(1),
   message: z.string().min(1),
   attachmentIds: z.array(z.string()).optional(),
+  fileRefs: z.array(z.object({ storageDomainId: z.string(), relativePath: z.string().min(1) })).max(32).optional(),
   modelOverride: z.string().optional(),
   /** 如果指定的 agentId 是 participant，則路由到該 participant 的 endpoint */
   agentId: z.string().optional(),
@@ -67,13 +69,6 @@ function getTargetSession(
   return requestAgentId && requestAgentId !== primarySession.agentId
     ? sessionStore.getByAgent(primarySession.sessionId, requestAgentId)
     : primarySession;
-}
-
-function getRemoteAgentId(req: import('express').Request, targetSession: SessionRecord): string {
-  const agentRegistry = (req.app as any)._agentRegistry as {
-    get(id: string): { remoteAgentId?: string } | undefined;
-  } | undefined;
-  return agentRegistry?.get(targetSession.agentId)?.remoteAgentId ?? targetSession.agentId;
 }
 
 // 從 node-fetch Response 的 SSE body 管道到 Express Response
@@ -159,7 +154,7 @@ export function buildMessagesRouter(
       return res.status(400).json({ error: parsed.error.message });
     }
 
-    const { sessionId, message, attachmentIds, modelOverride, agentId: requestAgentId } = parsed.data;
+    const { sessionId, message, attachmentIds, fileRefs, modelOverride, agentId: requestAgentId } = parsed.data;
 
     const session = sessionStore.get(sessionId);
     if (!session || !sessionBelongsTo(session.userId, userId)) {
@@ -177,10 +172,63 @@ export function buildMessagesRouter(
     if (rejectClosedSession(targetSession, res)) return;
     const effectiveEndpoint = targetSession.agentEndpoint;
     const effectiveAgentId = targetSession.agentId;
-    const remoteAgentId = getRemoteAgentId(req, targetSession);
     const runId = parsed.data.runId ?? nanoid();
     const policy = requestPolicy(res);
     const deadlineAt = Math.min(parsed.data.deadlineAt ?? Infinity, Date.now() + policy.runTimeoutMs, kind === 'compaction' ? Date.now() + policy.compactionTimeoutMs : Infinity);
+    let attachments;
+    try {
+      const owner = targetSession.storageUserId ?? userId;
+      const records = await Promise.all([
+        ...(attachmentIds ?? []).map(id => fileService.getMetadata(id, owner)),
+        ...(fileRefs ?? []).map(ref => fileService.resolveReference(ref, owner)),
+      ]);
+      attachments = [...new Map(records.map(record => [record.fileId, record])).values()].map(record => ({
+        fileId: record.fileId, fileRef: record.fileRef!, containerPath: sharedContainerPath(record.storagePath),
+        originalName: record.originalName, mimeType: record.mimeType,
+      }));
+    } catch (error: any) { return res.status(error.status ?? 400).json({ code: error.code ?? 'ATTACHMENT_FAILED', error: error.message }); }
+    if (targetSession.a2a) {
+      if (modelOverride || (attachments.length && targetSession.a2a.storageDomainId !== STORAGE_DOMAIN_ID)) {
+        return res.status(422).json({ code: 'A2A_INPUT_UNSUPPORTED', error: 'Target does not support this shared storage domain, or a model override was supplied' });
+      }
+      const lastEventId = req.get('last-event-id');
+      if (lastEventId !== undefined && (!/^\d+$/.test(lastEventId) || !Number.isSafeInteger(Number(lastEventId)))) {
+        return res.status(400).json({ error: 'Invalid Last-Event-ID' });
+      }
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Run-Id', runId);
+      res.setHeader('X-A2A-Session', '1');
+      res.flushHeaders();
+      const heartbeat = setInterval(() => {
+        if (!res.destroyed && !res.writableEnded) res.write(': heartbeat\n\n');
+      }, heartbeatMs(policy));
+      const subscriber = new AbortController();
+      const disconnect = () => subscriber.abort();
+      res.once('close', disconnect);
+      try {
+        await directA2AClient(sessionStore).send(targetSession, message, runId, deadlineAt, policy, (event, sequence) => {
+          if (!res.destroyed && !res.writableEnded) res.write(`id: ${sequence}\ndata: ${JSON.stringify(event)}\n\n`);
+        }, lastEventId === undefined ? -1 : Number(lastEventId), {
+          kind: kind === 'compaction' ? 'compaction' : 'prompt',
+          subscriberSignal: subscriber.signal,
+          fileRefs: attachments.map(file => file.fileRef),
+          ...(parsed.data.customInstructions ? { customInstructions: parsed.data.customInstructions } : {}),
+        });
+      } catch (error) {
+        eventLog.error('a2a:direct-send', `${sessionId}/${runId}: ${String(error)}`);
+        if (!res.destroyed && !res.writableEnded) res.write(`data: ${JSON.stringify({
+          type: 'error', code: error instanceof StreamFailure ? error.code : 'A2A_FAILED',
+          message: error instanceof Error ? error.message : String(error), sessionId, runId,
+        })}\n\n`);
+      } finally {
+        clearInterval(heartbeat);
+        res.off('close', disconnect);
+        if (!res.destroyed && !res.writableEnded) res.end();
+      }
+      return;
+    }
     const lifetime = requestLifecycle(res, deadlineAt);
 
     res.setHeader('Content-Type', 'text/event-stream');
@@ -189,33 +237,26 @@ export function buildMessagesRouter(
     res.setHeader('X-Run-Id', runId);
     res.flushHeaders();
 
-    const remote = targetSession.remoteOrchestrator;
-    const base = remote ?? effectiveEndpoint;
-    const headers = remote
-      ? { 'Content-Type': 'application/json', 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId }
-      : runnerAuthHeaders({
-          'Content-Type': 'application/json',
-          'X-Delegation-Capability': issueDelegationCapability({ sessionId, agentId: effectiveAgentId, userId, runId, deadlineAt }),
-        });
+    const base = effectiveEndpoint;
+    const headers = runnerAuthHeaders({
+      'Content-Type': 'application/json',
+      'X-Delegation-Capability': issueDelegationCapability({ sessionId, agentId: effectiveAgentId, userId, runId, deadlineAt }),
+    });
     const heartbeat = setInterval(() => {
       if (!res.destroyed && !res.writableEnded) res.write(': heartbeat\n\n');
     }, heartbeatMs(policy));
     let dispatched = false;
     try {
-      if (!base) throw new StreamFailure('TARGET_UNAVAILABLE', 'No agent endpoint configured');
-      const attachments = remote ? undefined : await Promise.all((attachmentIds ?? []).map(async fileId => {
-        const { record } = await fileService.readFile(fileId, userId, sessionId);
-        if (record.uploadedBy !== userId) throw new StreamFailure('ATTACHMENT_FAILED', 'Attachment belongs to another user');
-        return { fileId, containerPath: sharedContainerPath(record.storagePath), originalName: record.originalName, mimeType: record.mimeType };
-      }));
+      // A cross-host Session without an A2A binding used the removed remoteOrchestrator routing.
+      if (!base) throw new StreamFailure('TARGET_UNAVAILABLE', 'This Session has no local endpoint or A2A binding');
       const payload = kind === 'compaction'
         ? { customInstructions: parsed.data.customInstructions }
         : { message, attachmentIds, modelOverride, attachments };
       const body = JSON.stringify({
-        ...payload, sessionId, agentId: remote ? remoteAgentId : effectiveAgentId,
+        ...payload, sessionId, agentId: effectiveAgentId,
         runId, traceId: runId, deadlineAt, executionPolicy: policy,
       });
-      const url = remote ? `${base}/api/messages/${kind === 'prompt' ? 'send' : 'compact'}` : `${base}/sessions/${sessionId}/${kind === 'prompt' ? 'prompt' : 'compact'}/stream`;
+      const url = `${base}/sessions/${sessionId}/${kind === 'prompt' ? 'prompt' : 'compact'}/stream`;
       const dispatch = () => {
         lifetime.signal.throwIfAborted();
         dispatched = true;
@@ -225,13 +266,13 @@ export function buildMessagesRouter(
       if (response.status === 404) {
         dispatched = false;
         await response.text();
-        const recovery = await fetchWithHeaderTimeout(remote ? `${base}/api/sessions` : `${base}/sessions`, {
+        const recovery = await fetchWithHeaderTimeout(`${base}/sessions`, {
           method: 'POST', headers,
-          body: JSON.stringify(remote ? { agentId: remoteAgentId, sessionId } : { sessionId, userId, mode: 'direct' }),
+          body: JSON.stringify({ sessionId, userId, mode: 'direct' }),
         }, lifetime.signal, policy.connectTimeoutMs);
         if (!recovery.ok) throw new StreamFailure('SESSION_RECOVERY_FAILED', `Session recovery failed: HTTP ${recovery.status} ${await recovery.text()}`);
         await recovery.text();
-        eventLog.heal(sessionId, remote ? 'remote' : 'local');
+        eventLog.heal(sessionId, 'local');
         response = await dispatch();
       }
       if (!response.ok) dispatched = false;
@@ -243,10 +284,10 @@ export function buildMessagesRouter(
       // A refused/unresolved connection never reached the target, so there is nothing to stop.
       if (dispatched && base && code !== 'TARGET_UNAVAILABLE') {
         try {
-          const response = await fetch(remote ? `${base}/api/messages/abort` : `${base}/sessions/${sessionId}/abort`, {
+          const response = await fetch(`${base}/sessions/${sessionId}/abort`, {
             method: 'POST', headers,
-            body: JSON.stringify({ sessionId, agentId: remoteAgentId, runId, reason: code }),
-            signal: AbortSignal.timeout(abortTimeoutMs(policy, remote ? 2 : 1)),
+            body: JSON.stringify({ sessionId, agentId: effectiveAgentId, runId, reason: code }),
+            signal: AbortSignal.timeout(abortTimeoutMs(policy, 1)),
           });
           const stopped = await response.json() as { stopped?: boolean };
           stopConfirmed = response.status === 200 && stopped.stopped === true;
@@ -297,20 +338,14 @@ export function buildMessagesRouter(
       return res.status(403).json({ error: 'Delegated sessions are read-only' });
     }
 
-    if (targetSession.remoteOrchestrator) {
+    if (targetSession.a2a) {
       try {
         const policy = await policyForRun(sessionStore, sessionId, runId);
-        const remoteAgentId = getRemoteAgentId(req, targetSession);
-        const resp = await fetch(`${targetSession.remoteOrchestrator}/api/messages/abort`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId },
-          body: JSON.stringify({ sessionId, agentId: remoteAgentId, reason, runId }),
-          signal: AbortSignal.timeout(abortTimeoutMs(policy, 2)),
-        });
-        if (!resp.ok) return res.status(resp.status).json({ error: await resp.text() });
-        return res.status(resp.status).json(await resp.json());
-      } catch (err: any) {
-        return res.status(502).json({ error: err.message });
+        const result = await directA2AClient(sessionStore).cancel(targetSession, runId, abortTimeoutMs(policy));
+        return res.status(result.stopped ? 200 : 202).json({ ...result, runId, sessionId });
+      } catch (error) {
+        eventLog.error('a2a:cancel', `${sessionId}/${runId}: ${String(error)}`);
+        return res.status(502).json({ error: 'Remote cancellation is unconfirmed', code: 'STOP_UNCONFIRMED' });
       }
     }
 
@@ -351,19 +386,27 @@ export function buildMessagesRouter(
     }
     if (rejectClosedSession(targetSession, res)) return;
 
-    const remote = targetSession.remoteOrchestrator;
-    const base = remote ?? targetSession.agentEndpoint;
+    if (targetSession.a2a) {
+      try {
+        const policy = await policyForRun(sessionStore, sessionId, runId);
+        const response = await sessionManagement(targetSession, 'send', 'POST', `/${action}`, { message, runId }, policy.connectTimeoutMs);
+        return res.status(response.status).json(await response.json());
+      } catch (error) {
+        eventLog.error('a2a:control', `${sessionId}/${runId}: ${String(error)}`);
+        return res.status(502).json({ error: 'Remote control failed', code: 'CONTROL_REJECTED' });
+      }
+    }
+
+    const base = targetSession.agentEndpoint;
     if (!base) return res.status(503).json({ error: 'Agent endpoint unavailable' });
     let lifetime: ReturnType<typeof requestLifecycle> | undefined;
     try {
       const policy = await policyForRun(sessionStore, sessionId, runId);
       lifetime = requestLifecycle(res, Date.now() + policy.connectTimeoutMs);
-      const response = await fetch(remote ? `${base}/api/messages/${action}` : `${base}/sessions/${sessionId}/${action}`, {
+      const response = await fetch(`${base}/sessions/${sessionId}/${action}`, {
         method: 'POST',
-        headers: remote
-          ? { 'Content-Type': 'application/json', 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId }
-          : runnerAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ sessionId, message, runId, agentId: getRemoteAgentId(req, targetSession) }),
+        headers: runnerAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ sessionId, message, runId, agentId: targetSession.agentId }),
         signal: lifetime.signal,
       });
       if (!response.ok) return res.status(response.status).json({ error: await response.text(), code: 'CONTROL_REJECTED', runId });

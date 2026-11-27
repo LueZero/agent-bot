@@ -46,9 +46,7 @@ import { buildAuthStorage, buildModelRegistry, loadModel, PI_AUTH_PATH } from '.
 import { makeDelegateAgentTool, makeDelegateParallelTool } from './tools/delegate.js';
 import { makeListAgentsTool } from './tools/list-agents.js';
 import { makeDelegateStatusTool } from './tools/delegate-status.js';
-import { makeReadSharedFileTool } from './tools/read-shared-file.js';
-import { makeWriteWorkspaceFileTool } from './tools/write-workspace-file.js';
-import { makeLinkWorkspaceFileTool } from './tools/link-workspace-file.js';
+import { makeLinkFileTool } from './tools/link-file.js';
 import { getSessionDelegationCapability, initSessionManager } from './session-manager.js';
 import { createSessionRouter } from './routes/session.routes.js';
 import { createWorkspaceRouter } from './routes/workspace.routes.js';
@@ -56,6 +54,8 @@ import { createPromptRouter } from './routes/prompt.routes.js';
 import { promptGuard } from './middleware/prompt-guard.middleware.js';
 import { runnerAuth } from './middleware/runner-auth.middleware.js';
 import { isValidSessionId } from './utils/session-id.js';
+import { buildRunnerA2ACardJson, buildRunnerA2ARouter } from './a2a/server.js';
+import { PersistentTaskStore } from './a2a/task-store.js';
 
 // ── 啟動初始化 ────────────────────────────────────────────────────────────────
 
@@ -91,7 +91,7 @@ initSessionManager({
   makeToolsForSession: (sessionId, userId, mode, delegation) => [
     ...(mode === 'delegated'
       ? [makeDelegateStatusTool(userId)]
-      : delegation.enabled
+      : mode === 'direct' && delegation.enabled
         ? [
             makeListAgentsTool(sessionId, () => getSessionDelegationCapability(sessionId)),
             makeDelegateAgentTool(sessionId, () => getSessionDelegationCapability(sessionId)),
@@ -100,9 +100,7 @@ initSessionManager({
               : []),
           ]
         : []),
-    makeReadSharedFileTool(userId),
-    makeWriteWorkspaceFileTool(userId),
-    makeLinkWorkspaceFileTool(userId, sessionId),
+    makeLinkFileTool(userId),
   ],
 });
 
@@ -126,9 +124,19 @@ app.use('/sessions/:sessionId/follow-up', promptGuard);
 // /agent/prompts 需要知道 agentDir，透過 res.locals 傳入
 app.use((_, res, next) => { res.locals.agentDir = AGENT_DIR; next(); });
 
-app.use(createSessionRouter());
+const a2aTaskStore = new PersistentTaskStore();
+await a2aTaskStore.ready;
+const a2aRouter = buildRunnerA2ARouter(a2aTaskStore, `http://127.0.0.1:${PORT}`, AGENT_ID, agentConfig);
+
+app.use(createSessionRouter({ cleanupA2ATasks: a2aRouter.cleanupSession }));
 app.use(createWorkspaceRouter());
 app.use(createPromptRouter({ agentConfig }));
+
+app.get('/.well-known/agent-card.json', (req, res) => {
+  res.setHeader('Cache-Control', 'public, max-age=300');
+  res.json(buildRunnerA2ACardJson(`${req.protocol}://${req.get('host')}`, AGENT_ID, agentConfig));
+});
+app.use('/a2a', a2aRouter);
 
 // ── Listen ────────────────────────────────────────────────────────────────────
 

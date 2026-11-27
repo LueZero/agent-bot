@@ -8,3 +8,9 @@ if (!process.env.LOGS_DIR) {
   process.env.LOGS_DIR = logsDir;
   process.on('exit', () => fs.rmSync(logsDir, { recursive: true, force: true }));
 }
+if (!process.env.FILE_ROOT) {
+  process.env.FILE_ROOT = path.join(process.env.LOGS_DIR, 'shared-files');
+  fs.mkdirSync(process.env.FILE_ROOT, { recursive: true });
+  fs.writeFileSync(path.join(process.env.FILE_ROOT, '.agent-storage.json'), JSON.stringify({ storageDomainId: process.env.STORAGE_DOMAIN_ID ?? 'shared-main', version: 1 }));
+}
+process.env.SESSION_ROOT ??= path.join(process.env.LOGS_DIR, 'sessions');

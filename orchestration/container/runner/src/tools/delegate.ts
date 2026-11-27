@@ -5,8 +5,6 @@
  * 實際平行上限由 Orchestrator 依 agent.json 的 delegation.maxParallel 強制執行。
  */
 import { nanoid } from 'nanoid';
-import { Readable } from 'stream';
-import { StringDecoder } from 'string_decoder';
 import { Type } from '@earendil-works/pi-ai';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { ORCHESTRATOR_URL, AGENT_ID } from '../config.js';
@@ -31,11 +29,38 @@ function buildDelegationPrompt(taskPrompt: string): string {
     `This transport protocol is not part of the task. When work ends, call delegate_status exactly once; a valid report immediately terminates this delegated run:\n` +
     `- success: delegated work is fully complete.\n` +
     `- needs_confirmation: work, a blocker, or a decision remains; explain it in remaining.\n` +
-    `If you created files the caller should receive, list them in delegate_status.artifacts; unlisted files stay in your workspace and are not delivered.\n` +
+    `Write deliverables into the current user's shared file root. List completed relative paths in delegate_status.artifacts so the caller receives their handoff references; other files remain available in that same user's file management.\n` +
     `Do not report status only in ordinary response text, and do not emit more output or call another tool after delegate_status.`;
 }
 
 const text = (msg: string) => [{ type: 'text' as const, text: msg }];
+
+async function* readDelegationEvents(response: Response): AsyncGenerator<Record<string, unknown>> {
+  if (!response.body) throw new Error('Delegation response has no event stream');
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let boundary = buffer.indexOf('\n\n');
+      while (boundary >= 0) {
+        const frame = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        const data = frame.split(/\r?\n/).find(line => line.startsWith('data:'))?.slice(5).trim();
+        if (data) {
+          const parsed: unknown = JSON.parse(data);
+          if (parsed && typeof parsed === 'object') yield parsed as Record<string, unknown>;
+        }
+        boundary = buffer.indexOf('\n\n');
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
 
 function blockedByTurnGate(fromSessionId: string, nextTarget: string) {
   const gate = _delegationTurnGates.get(fromSessionId);
@@ -63,13 +88,13 @@ interface DelegationRequest {
   capability: string;
   toAgentId: string;
   prompt: string;
-  shareFileIds?: string[];
+  filePaths?: string[]; shareFileIds?: string[];
   timeoutMs?: number;
   signal?: AbortSignal;
   onProgress: (progress: string) => void;
 }
 
-/** Run one A2A delegation over the Orchestrator SSE endpoint. Never throws. */
+/** Run one A2A Task through the Orchestrator gateway. Never throws. */
 async function runDelegation(req: DelegationRequest): Promise<DelegationOutcome> {
   const { fromSessionId, toAgentId, timeoutMs } = req;
   const preview = req.prompt.length > 80 ? req.prompt.slice(0, 80) + '...' : req.prompt;
@@ -84,6 +109,7 @@ async function runDelegation(req: DelegationRequest): Promise<DelegationOutcome>
   }
   const runId = nanoid();
   const deadlineAt = Date.now() + effectiveTimeout;
+  const prompt = buildDelegationPrompt(req.prompt);
   agentLog('INFO', fromSessionId, `delegate:start to=${toAgentId} traceId=${traceId} prompt="${preview}"`);
 
   // 自動帶入當前 session 的附件 fileId
@@ -91,40 +117,28 @@ async function runDelegation(req: DelegationRequest): Promise<DelegationOutcome>
   const mergedFileIds = [...new Set([...(req.shareFileIds ?? []), ...storedFileIds])];
 
   const lifetime = timeoutSignal(effectiveTimeout, req.signal, 'TIMEOUT');
-  const connection = timeoutSignal(policy.connectTimeoutMs, lifetime.signal);
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-Delegation-Capability': req.capability,
+  };
   try {
-    // ── 使用 SSE 串流端點，即時轉傳子代理人的思考與工具進度 ────────────────
-    const resp = await fetch(`${ORCHESTRATOR_URL}/a2a/call/stream`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Delegation-Capability': req.capability,
-      },
-      body: JSON.stringify({
-        fromAgentId: AGENT_ID,
-        fromSessionId,
-        toAgentId,
-        prompt: buildDelegationPrompt(req.prompt),
-        shareFileIds: mergedFileIds.length > 0 ? mergedFileIds : undefined,
-        waitForResult: true,
-        timeoutMs: effectiveTimeout,
-        deadlineAt, runId, parentRunId: parentExecution?.record.runId,
-        traceId,
-        executionPolicy: policy,
-      }),
-      // 同時使用 framework signal（使用者主動取消）和獨立 timeout signal，
-      // 任一觸發都中止連線，避免 signal 無 timeout 時永久掛起
-      signal: connection.signal,
+    const requestBody = JSON.stringify({
+      fromAgentId: AGENT_ID,
+      fromSessionId,
+      toAgentId,
+      prompt,
+      filePaths: req.filePaths,
+      shareFileIds: mergedFileIds.length > 0 ? mergedFileIds : undefined,
+      timeoutMs: effectiveTimeout,
+      deadlineAt,
+      runId,
+      parentRunId: parentExecution.record.runId,
+      traceId,
+      executionPolicy: policy,
+      depth: 0,
     });
-    connection.dispose();
+    const url = `${ORCHESTRATOR_URL.replace(/\/+$/, '')}/a2a/delegations/stream`;
 
-    if (!resp.ok || !resp.body) {
-      const body = await resp.text().catch(() => '');
-      agentLog('WARN', fromSessionId, `delegate:fail to=${toAgentId} http=${resp.status}`);
-      return { kind: 'error', toAgentId, message: `Delegation failed: HTTP ${resp.status} — ${body}` };
-    }
-
-    // ── 解析 SSE 串流，把子代理人事件轉為進度 ───────────────────────────────
     const textParts: string[] = [];
     const progress = new DelegateProgress(req.onProgress);
     const toolArgs = new Map<string, unknown>();
@@ -135,61 +149,88 @@ async function runDelegation(req: DelegationRequest): Promise<DelegationOutcome>
     let toolCallAfterDelegateStatus = false;
     let terminalReceived = false;
     let undeliveredFiles: string[] = [];
+    const seenEventSequences = new Set<number>();
 
-    const sseStream = Readable.fromWeb(resp.body as import('node:stream/web').ReadableStream<Uint8Array>);
-
-    let sseBuf = '';
-    const sseDecoder = new StringDecoder('utf8');
-    for await (const chunk of sseStream) {
-        sseBuf += typeof chunk === 'string' ? chunk : sseDecoder.write(chunk);
-        if (sseBuf.length > 8 * 1024 * 1024) throw new Error('STREAM_INVALID: event exceeds 8 MB');
-        const lines = sseBuf.split('\n');
-        sseBuf = lines.pop() ?? '';
-        for (const line of lines) {
-          if (!line.startsWith('data: ')) continue;
-            const evt = JSON.parse(line.slice(6)) as Record<string, unknown>;
-            if (evt.type === 'delegation_end') {
-              terminalReceived = true;
-              if (Array.isArray(evt.artifacts)) {
-                const artifacts = evt.artifacts as Array<{ fileId: string; containerPath: string; originalName: string; mimeType: string }>;
-                setSessionAttachments(fromSessionId, [...getSessionAttachments(fromSessionId), ...artifacts]);
-              }
-              if (Array.isArray(evt.undeliveredFiles)) {
-                undeliveredFiles = evt.undeliveredFiles.filter((item): item is string => typeof item === 'string').slice(0, 20);
-              }
-            }
-            if (evt.type === 'tool_start') {
-              if (delegateStatus && evt.toolName !== 'delegate_status') toolCallAfterDelegateStatus = true;
-            }
-            if (evt.type === 'tool_end' && evt.toolName === 'delegate_status' && evt.isError !== true) {
-              const report = (evt.details as any)?.delegateStatus as Parameters<typeof normalizeDelegateStatusReport>[0] | undefined;
-              // First valid handoff wins. This also protects a newer parent
-              // from an older delegated runner that repeats the status call.
-              if (report && !delegateStatus) delegateStatus = normalizeDelegateStatusReport(report);
-            }
-            // Ignore stray model text after an accepted handoff (e.g. a remote
-            // node on an older runner that does not terminate immediately).
-            if (!(delegateStatus && evt.type === 'text_delta')) {
-              handleDelegateEvent(evt, textParts, progress, toolArgs);
-            }
-            if (evt.type === 'done') {
-              usageData = (evt as any).usage;
-              if ((evt as any).paused === true) {
-                delegationPaused = {
-                  reason: String((evt as any).continuation?.reason ?? (evt as any).taskBudget?.stopReason ?? 'policy_pause'),
-                  instruction: (evt as any).continuation?.instruction,
-                };
-              }
-            }
-            if (evt.type === 'delegation_error' || evt.type === 'error') {
-              const message = String(evt.message ?? evt.errorMessage ?? 'Unknown error');
-              const code = evt.code ?? evt.errorCode;
-              delegationError = typeof code === 'string' && code && !message.startsWith(code) ? `${code}: ${message}` : message;
-            }
+    const processEvent = (evt: Record<string, unknown>) => {
+      if (typeof evt.eventSequence === 'number') {
+        if (seenEventSequences.has(evt.eventSequence)) return;
+        seenEventSequences.add(evt.eventSequence);
+      }
+      if (evt.type === 'delegation_end') {
+        terminalReceived = true;
+        if (Array.isArray(evt.artifacts)) {
+          const artifacts = evt.artifacts as Array<{ fileId: string; containerPath: string; originalName: string; mimeType: string }>;
+          setSessionAttachments(fromSessionId, [...getSessionAttachments(fromSessionId), ...artifacts]);
         }
+        if (Array.isArray(evt.undeliveredFiles)) {
+          undeliveredFiles = evt.undeliveredFiles.filter((item): item is string => typeof item === 'string').slice(0, 20);
+        }
+      }
+      if (evt.type === 'tool_start' && delegateStatus && evt.toolName !== 'delegate_status') {
+        toolCallAfterDelegateStatus = true;
+      }
+      if (evt.type === 'tool_end' && evt.toolName === 'delegate_status' && evt.isError !== true) {
+        const report = (evt.details as any)?.delegateStatus as Parameters<typeof normalizeDelegateStatusReport>[0] | undefined;
+        if (report && !delegateStatus) delegateStatus = normalizeDelegateStatusReport(report);
+      }
+      if (!(delegateStatus && evt.type === 'text_delta')) {
+        handleDelegateEvent(evt, textParts, progress, toolArgs);
+      }
+      if (evt.type === 'done') {
+        usageData = (evt as any).usage;
+        if ((evt as any).paused === true) {
+          delegationPaused = {
+            reason: String((evt as any).continuation?.reason ?? (evt as any).taskBudget?.stopReason ?? 'policy_pause'),
+            instruction: (evt as any).continuation?.instruction,
+          };
+        }
+      }
+      if (evt.type === 'delegation_error' || evt.type === 'error') {
+        if (evt.type === 'delegation_error') terminalReceived = true;
+        const message = String(evt.message ?? evt.errorMessage ?? 'Unknown error');
+        const code = evt.code ?? evt.errorCode;
+        delegationError = typeof code === 'string' && code && !message.startsWith(code) ? `${code}: ${message}` : message;
+      }
+    };
+
+    let reconnectAttempts = 0;
+    while (!terminalReceived) {
+      const connection = timeoutSignal(policy.connectTimeoutMs, lifetime.signal);
+      try {
+        const response = await fetch(url, {
+          method: 'POST',
+          headers,
+          body: requestBody,
+          signal: connection.signal,
+        });
+        connection.dispose();
+        if (!response.ok) {
+          const body = await response.text();
+          let code = `HTTP_${response.status}`;
+          try {
+            const parsed = JSON.parse(body) as { code?: unknown };
+            if (typeof parsed.code === 'string') code = parsed.code;
+          } catch { /* use HTTP status */ }
+          throw new Error(`${code}: ${body || response.statusText}`);
+        }
+        for await (const event of readDelegationEvents(response)) {
+          processEvent(event);
+          lifetime.signal.throwIfAborted();
+        }
+      } catch (streamError) {
+        connection.dispose();
+        lifetime.signal.throwIfAborted();
+        if (reconnectAttempts >= 3) throw streamError;
+      }
+
+      if (!terminalReceived && reconnectAttempts >= 3) {
+        throw new Error('STREAM_INCOMPLETE: delegation stream ended before its final handoff.');
+      }
+      if (!terminalReceived) {
+        await new Promise(resolve => setTimeout(resolve, Math.min(250 * 2 ** reconnectAttempts, 1000)));
+        reconnectAttempts += 1;
+      }
     }
-    sseBuf += sseDecoder.end();
-    if (sseBuf.trim()) throw new Error('STREAM_INCOMPLETE: truncated event frame');
 
     const result = textParts.join('');
     if (delegationError !== null) {
@@ -241,12 +282,27 @@ async function runDelegation(req: DelegationRequest): Promise<DelegationOutcome>
       : '';
     return { kind: 'completed', toAgentId, result: handoff + undeliveredNote, report };
   } catch (err: any) {
+    if (lifetime.signal.aborted) {
+      try {
+        const response = await fetch(
+          `${ORCHESTRATOR_URL.replace(/\/+$/, '')}/a2a/delegations/${encodeURIComponent(runId)}/cancel`,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ fromSessionId }),
+            signal: AbortSignal.timeout(abortTimeoutMs(policy)),
+          },
+        );
+        if (!response.ok) throw new Error(`HTTP ${response.status}: ${await response.text()}`);
+      } catch (cancelError) {
+        agentLog('WARN', fromSessionId, `delegate:cancel_unconfirmed to=${toAgentId} run=${runId} error="${String(cancelError)}"`);
+      }
+    }
     const code = failureCode(err, lifetime.signal);
     const message = /^STREAM_[A-Z_]+:/.test(String(err?.message)) ? String(err.message) : `${code}: ${failureMessage(code, err)}`;
     agentLog('ERROR', fromSessionId, `delegate:exception to=${toAgentId} traceId=${traceId} code=${code} err=${err?.message}`);
     return { kind: 'error', toAgentId, message: `Delegation failed: ${message}` };
   } finally {
-    connection.dispose();
     lifetime.dispose();
   }
 }
@@ -265,13 +321,13 @@ export function makeDelegateAgentTool(
         description: 'Exact target agent ID, including any project prefix returned by list_agents.',
       }),
       prompt: Type.String({ description: 'Self-contained task instructions for the target agent.' }),
-      shareFileIds: Type.Optional(Type.Array(Type.String(), {
-        description: 'Optional uploaded-file IDs (or their /shared/... read_shared_file paths) to make available to the target agent.',
+      filePaths: Type.Optional(Type.Array(Type.String(), {
+        description: 'Optional exact file paths relative to the current user shared file root.',
       })),
       timeoutMs: Type.Optional(Type.Number({ description: 'Optional shorter timeout in milliseconds; bounded by the active execution policy and parent deadline.' })),
     }),
     async execute(_toolCallId, params, signal, onUpdate) {
-      const p = params as { toAgentId: string; prompt: string; shareFileIds?: string[]; timeoutMs?: number };
+      const p = params as { toAgentId: string; prompt: string; filePaths?: string[]; shareFileIds?: string[]; timeoutMs?: number };
 
       const blocked = blockedByTurnGate(fromSessionId, p.toAgentId);
       if (blocked) return blocked;
@@ -285,6 +341,7 @@ export function makeDelegateAgentTool(
         capability,
         toAgentId: p.toAgentId,
         prompt: p.prompt,
+        filePaths: p.filePaths,
         shareFileIds: p.shareFileIds,
         timeoutMs: p.timeoutMs,
         signal,
@@ -323,7 +380,7 @@ export function makeDelegateAgentTool(
   };
 }
 
-type ParallelTask = { toAgentId: string; prompt: string; shareFileIds?: string[] };
+type ParallelTask = { toAgentId: string; prompt: string; filePaths?: string[]; shareFileIds?: string[] };
 type ParallelTaskStatus = 'success' | 'needs_confirmation' | 'error' | 'empty';
 
 const PARALLEL_STATUS_LABEL: Record<ParallelTaskStatus, string> = {
@@ -363,8 +420,8 @@ export function makeDelegateParallelTool(
           description: 'Exact target agent ID returned by list_agents. Each task must use a different agent.',
         }),
         prompt: Type.String({ description: 'Self-contained task instructions for this agent.' }),
-        shareFileIds: Type.Optional(Type.Array(Type.String(), {
-          description: 'Optional uploaded-file IDs (or their /shared/... read_shared_file paths) to make available to this agent.',
+        filePaths: Type.Optional(Type.Array(Type.String(), {
+          description: 'Optional exact file paths relative to the current user shared file root.',
         })),
       }), {
         minItems: 2,
@@ -419,6 +476,7 @@ export function makeDelegateParallelTool(
           capability,
           toAgentId: task.toAgentId,
           prompt: task.prompt,
+          filePaths: task.filePaths,
           shareFileIds: task.shareFileIds,
           timeoutMs,
           signal,

@@ -10,12 +10,12 @@
  * 設計原則：
  *   - 全程只建立 1 個臨時 session（所有分析跑在同一 session）
  *   - 刪除操作 await + 記錄失敗，不再 fire-and-forget
- *   - 跨主機（remoteOrchestrator）透過代理路由處理
+ *   - 跨主機 A2A Session 讀取入口端保存的 A2A 對話紀錄；分析本身需在本機 Runner 執行
  *   - onProgress callback 供串流進度回傳
  */
 
 import fetch from 'node-fetch';
-import { A2A_SHARED_SECRET } from '../config.js';
+import { a2aTranscript } from '../a2a/session-client.js';
 import { runnerAuthHeaders } from '../utils/runner-auth.js';
 import { readNodePolicy } from '../orchestrator/execution-policy.js';
 import { abortTimeoutMs } from '../utils/execution-policy.js';
@@ -100,28 +100,6 @@ async function fetchMessagesFromRunner(endpoint: string, sessionId: string): Pro
     { headers: runnerAuthHeaders(), signal: AbortSignal.timeout(readNodePolicy().connectTimeoutMs) },
   );
   if (resp.status === 401 || resp.status === 403) throw new Error(`Runner rejected transcript request: HTTP ${resp.status}`);
-  if (!resp.ok) return [];
-  const data = await resp.json() as any;
-  return Array.isArray(data) ? data : (data.messages ?? []);
-}
-
-/** 從遠端 Orchestrator 取對話訊息 */
-async function fetchMessagesFromRemote(
-  remoteOrchestrator: string,
-  sessionId: string,
-  userId: string,
-): Promise<unknown[]> {
-  const resp = await fetch(
-    `${remoteOrchestrator}/api/sessions/${sessionId}/messages`,
-    {
-      headers: {
-        'X-A2A-Secret': A2A_SHARED_SECRET,
-        'X-Forwarded-User': userId,
-      },
-      signal: AbortSignal.timeout(readNodePolicy().connectTimeoutMs),
-    },
-  );
-  if (resp.status === 401 || resp.status === 403) throw new Error(`Remote Orchestrator rejected transcript request: HTTP ${resp.status}`);
   if (!resp.ok) return [];
   const data = await resp.json() as any;
   return Array.isArray(data) ? data : (data.messages ?? []);
@@ -231,8 +209,8 @@ export class InsightAnalyzer {
     const transcripts = await Promise.all(
       records.map(async (r): Promise<AgentTranscript | null> => {
         try {
-          const messages = r.remoteOrchestrator
-            ? await fetchMessagesFromRemote(r.remoteOrchestrator, r.sessionId, userId)
+          const messages = r.a2a
+            ? await a2aTranscript(r)
             : r.agentEndpoint
               ? await fetchMessagesFromRunner(r.agentEndpoint, r.sessionId)
               : [];

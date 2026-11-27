@@ -31,6 +31,7 @@ import remarkGfm from 'remark-gfm'
 import rehypeHighlight from 'rehype-highlight'
 import { getStorage, setStorage, STORAGE_KEYS } from '../../lib/storage'
 import { delegationDisplayName } from '../../lib/delegation'
+import { openMessageStream } from '../../lib/message-stream'
 
 // ── Trace types ──────────────────────────────────────────────────────────────
 
@@ -53,7 +54,7 @@ export interface FileCardMeta {
   relativePath: string
   mimeType: string
   sizeBytes: number
-  /** 由 link_workspace_file 工具產生的直接下載路徑（含 sessionId + agentId） */
+  /** 由 link_file 工具產生的入口檔案下載路徑 */
   downloadPath?: string
   /** 圖片類型由工具設為 true，前台收到後直接載入預覽。 */
   previewByDefault?: boolean
@@ -101,7 +102,7 @@ function formatBytes(bytes: number): string {
  * ReactMarkdown components factory
  *
  * 攔截 ```file-card 程式碼區塊，渲染為可互動的 FileCard 元件。
- * sessionId / agentId 用於組成 workspace 下載 URL。
+ * 相對檔案路徑由入口使用者檔案 API 提供下載。
  */
 function makeAiMarkdownComponents(sessionId: string, agentId: string) {
   return {
@@ -189,6 +190,7 @@ export default function ChatPage() {
   const [fileList, setFileList] = useState<UploadedFileMeta[]>([])
   // Workspace files (AI-generated, downloadable)
   const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFile[] | null>(null)
+  useEffect(() => { setWorkspaceFiles(fileList.map(f => ({ name: f.originalName, relativePath: f.relativePath ?? f.originalName, size: f.sizeBytes, modifiedAt: f.uploadedAt }))) }, [fileList])
 
   // Prompt templates autocomplete
   // 分離的提示詞與技能 state
@@ -381,18 +383,17 @@ export default function ChatPage() {
     if (distanceFromBottom <= 4) shouldAutoFollowRef.current = true
   }, [])
 
-  // 切換 session 時重新載入 workspace 檔案
+  // All Sessions and Agents share the same user file tree.
   useEffect(() => {
     // null = 載入中；[] = 無檔案（含無 session）
-    if (!activeSession) { setWorkspaceFiles([]); return }
     setWorkspaceFiles(null)
-    api.piWorkspaceFiles(activeSession.id, activeSession.agentId).then(setWorkspaceFiles).catch(() => setWorkspaceFiles([]))
+    api.piFiles().then(files => { setFileList(files); setWorkspaceFiles(files.map(f => ({ name: f.originalName, relativePath: f.relativePath ?? f.originalName, size: f.sizeBytes, modifiedAt: f.uploadedAt }))) }).catch(() => setWorkspaceFiles([]))
   }, [activeSession?.id])
 
   // 載入已上傳的檔案清單（依 session 查詢：跨主機 session 自動返回遠端檔案）
   useEffect(() => {
     if (activeSession) {
-      api.piSessionFiles(activeSession.id, activeSession.agentId).then(setFileList).catch(() => setFileList([]))
+      api.piFiles().then(setFileList).catch(() => setFileList([]))
     } else {
       // 尚未建立 session 時回視本機所有檔案
       api.piFiles().then(setFileList).catch(() => setFileList([]))
@@ -430,12 +431,9 @@ export default function ChatPage() {
     e.target.value = ''
     setUploading(true)
     try {
-      // session-bound 上傳：根據 session 類型自動路由（本機存 Pi、跨主機 proxy 到遠端）
+      // 使用者共用檔案上傳，與目前 Session 或 Agent 所在主機無關。
       const settled = await Promise.allSettled(
-        files.map(f => activeSession
-          ? api.piSessionFileUpload(activeSession.id, f, activeSession.agentId)
-          : api.piFileUpload(f)
-        )
+        files.map(f => api.piFileUpload(f))
       )
       const results = settled.flatMap(r => r.status === 'fulfilled' ? [r.value] : [])
       const failed = settled.flatMap((r, i) => r.status === 'rejected'
@@ -505,7 +503,8 @@ export default function ChatPage() {
     if (!text || sending || !activeSession) return
     setInput('')
     setSelectedCmd(null)
-    const attachmentIds = pendingFiles.map(f => f.fileId)
+    const fileRefs = pendingFiles.flatMap(f => f.fileRef ? [f.fileRef] : [])
+    const attachmentIds = pendingFiles.filter(f => !f.fileRef).map(f => f.fileId)
     setPendingFiles([])
     shouldAutoFollowRef.current = true
     setSending(true)
@@ -539,13 +538,13 @@ export default function ChatPage() {
       const { client } = await api.piRuntimePolicy(abort.signal)
       if (lastRunRef.current?.runId === runId) lastRunRef.current.budgets = client
       watchdog = watchExecutionStream(abort, client.controlTimeoutMs)
-      const res = await fetch('/api/orchestration/api/messages/send', {
+      const res = await openMessageStream('/api/orchestration/api/messages/send', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${token}`,
         },
-        body: JSON.stringify({ sessionId: activeSession.id, message: text, attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined, agentId: selectedAgentId, runId }),
+        body: JSON.stringify({ sessionId: activeSession.id, message: text, attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined, fileRefs: fileRefs.length > 0 ? fileRefs : undefined, agentId: selectedAgentId, runId }),
         signal: abort.signal,
       })
 
@@ -920,7 +919,7 @@ export default function ChatPage() {
                   setStreamError('⚠️ 回應達到模型輸出長度上限，或可用 Context 不足。若 Context 接近門檻，系統會在下一輪自動壓縮；你也可以要求接續回答。')
                 }
                 // AI 回應完畢：刷新工作區檔案 + 會話清單（更新 turnCount / tokenUsage）
-                api.piWorkspaceFiles(activeSession.id, activeSession.agentId).then(setWorkspaceFiles).catch(() => {})
+                api.piFiles().then(files => { setFileList(files); setWorkspaceFiles(files.map(f => ({ name: f.originalName, relativePath: f.relativePath ?? f.originalName, size: f.sizeBytes, modifiedAt: f.uploadedAt }))) }).catch(() => {})
                 loadSessions(selectedAgentId || undefined)
                 return
               }
@@ -1162,7 +1161,7 @@ export default function ChatPage() {
     try {
       const result = await api.piSessionDelete(id)
       // Accepted but a target has not confirmed yet: the session is already closed and cleanup is retried server-side.
-      if (result?.status === 'deleting') setStreamError('刪除已受理：對話已關閉，部分節點尚未回應，系統會自動完成清理。')
+      if (result?.status === 'deleting') setStreamError('刪除已受理：對話已關閉，部分節點清理尚未確認，系統會持續重試；不支援刪除的目標需由管理者處理。')
     } catch (error) {
       setStreamError(`刪除尚未完成，已保留對話供重試：${error instanceof Error ? error.message : String(error)}`)
       return
@@ -1335,7 +1334,7 @@ export default function ChatPage() {
         {/* ── 上傳檔案（送給 AI 參考）──────────────────────── */}
         <div className="border-t border-th-border">
           <div className="flex items-center justify-between px-3 py-2 border-b border-th-border">
-            <span className="text-xs font-semibold text-th-text">上傳檔案</span>
+            <span className="text-xs font-semibold text-th-text">本輪附件</span>
             <button
               onClick={() => fileInputRef.current?.click()}
               disabled={uploading}
@@ -1346,18 +1345,15 @@ export default function ChatPage() {
             </button>
           </div>
           <div className="max-h-32 overflow-y-auto py-1">
-            {fileList.length === 0 && (
-              <p className="px-3 py-2 text-[11px] text-th-text-3">尚無上傳檔案</p>
+            {pendingFiles.length === 0 && (
+              <p className="px-3 py-2 text-[11px] text-th-text-3">上傳檔案，或從下方使用者檔案選取</p>
             )}
-            {fileList.map(f => (
+            {pendingFiles.map(f => (
               <div key={f.fileId} className="group flex items-center gap-1.5 px-3 py-1.5 hover:bg-th-hover transition-colors">
                 <FileText size={12} className="flex-shrink-0 text-th-text-3" />
                 <span className="flex-1 text-[11px] text-th-text truncate min-w-0">{f.originalName}</span>
                 <button
-                  onClick={() => activeSession
-                    ? downloadWithAuth(api.piSessionFileDownloadUrl(activeSession.id, f.fileId, activeSession.agentId), f.originalName)
-                    : downloadWithAuth(api.piFileDownloadUrl(f.fileId), f.originalName)
-                  }
+                  onClick={() => downloadWithAuth(api.piFileDownloadUrl(f.fileId), f.originalName)}
                   className="opacity-0 group-hover:opacity-100 p-0.5 rounded text-th-text-3 hover:text-th-primary transition-all flex-shrink-0"
                   title="下載"
                 >
@@ -1365,12 +1361,6 @@ export default function ChatPage() {
                 </button>
                 <button
                   onClick={async () => {
-                    if (activeSession) {
-                      await api.piSessionFileDelete(activeSession.id, f.fileId, activeSession.agentId).catch(() => {})
-                    } else {
-                      await api.piFileDelete(f.fileId).catch(() => {})
-                    }
-                    setFileList(prev => prev.filter(x => x.fileId !== f.fileId))
                     setPendingFiles(prev => prev.filter(x => x.fileId !== f.fileId))
                   }}
                   className="opacity-0 group-hover:opacity-100 p-0.5 rounded text-th-text-3 hover:text-red-500 transition-all flex-shrink-0"
@@ -1386,10 +1376,9 @@ export default function ChatPage() {
         {/* ── 工作區檔案（AI 產出，可下載）────────────────── */}
         <div className="border-t border-th-border">
           <div className="flex items-center justify-between px-3 py-2 border-b border-th-border">
-            <span className="text-xs font-semibold text-th-text">檔案輸出區</span>
+            <span className="text-xs font-semibold text-th-text">使用者檔案</span>
             <button
-              onClick={() => activeSession && api.piWorkspaceFiles(activeSession.id, activeSession.agentId).then(setWorkspaceFiles).catch(() => {})}
-              disabled={!activeSession}
+              onClick={() => api.piFiles().then(files => { setFileList(files); setWorkspaceFiles(files.map(f => ({ name: f.originalName, relativePath: f.relativePath ?? f.originalName, size: f.sizeBytes, modifiedAt: f.uploadedAt }))) }).catch(() => {})}
               className="p-1 rounded-lg hover:bg-th-hover text-th-text-3 hover:text-th-primary transition-colors"
               title="重新整理"
             >
@@ -1399,22 +1388,20 @@ export default function ChatPage() {
           <div className="max-h-48 overflow-y-auto py-1">
             {(!workspaceFiles || workspaceFiles.length === 0) && (
               <p className="px-3 py-2 text-[11px] text-th-text-3">
-                {workspaceFiles === null ? '載入中…' : !activeSession ? '請先建立會話' : 'AI 尚未產出任何檔案'}
+                {workspaceFiles === null ? '載入中…' : '尚無檔案'}
               </p>
             )}
-            {workspaceFiles && workspaceFiles.length > 0 && activeSession && (
+            {workspaceFiles && workspaceFiles.length > 0 && (
               <WorkspaceFileTree
                 files={workspaceFiles}
-                sessionId={activeSession.id}
-                agentId={activeSession.agentId ?? ''}
+                sessionId={activeSession?.id ?? ''}
+                agentId={activeSession?.agentId ?? ''}
+                onSelect={relativePath => { const file = fileList.find(f => (f.relativePath ?? f.originalName) === relativePath); if (file) setPendingFiles(prev => prev.some(f => f.fileId === file.fileId) ? prev : [...prev, file]) }}
                 onDelete={(deletedPath, isDir) => {
-                  if (isDir) {
-                    setWorkspaceFiles(prev => prev
-                      ? prev.filter(x => !x.relativePath.startsWith(deletedPath + '/') && x.relativePath !== deletedPath)
-                      : prev)
-                  } else {
-                    setWorkspaceFiles(prev => prev ? prev.filter(x => x.relativePath !== deletedPath) : prev)
-                  }
+                  const keep = (relative: string) => relative !== deletedPath && !(isDir && relative.startsWith(deletedPath + '/'))
+                  setWorkspaceFiles(prev => prev ? prev.filter(x => keep(x.relativePath)) : prev)
+                  setFileList(prev => prev.filter(x => keep(x.relativePath ?? x.originalName)))
+                  setPendingFiles(prev => prev.filter(x => keep(x.relativePath ?? x.originalName)))
                 }}
                 onError={msg => setStreamError(msg)}
               />
@@ -2104,10 +2091,8 @@ function FileCard({
   const isImage = card.mimeType.startsWith('image/')
   const isText  = card.mimeType.startsWith('text/') || ['application/json', 'application/xml'].includes(card.mimeType)
 
-  // 優先使用工具回傳的 downloadPath（含 sessionId+agentId），fallback 到動態組合
-  const downloadUrl = card.downloadPath
-    ? `/api/orchestration${card.downloadPath}`
-    : api.piWorkspaceDownloadUrl(sessionId, card.relativePath, agentId)
+  // 檔案卡一律使用登入者入口的檔案 API，與遠端主機／Session 無關。
+  const downloadUrl = api.piWorkspaceDownloadUrl(sessionId, card.relativePath, agentId)
 
   const ext = card.name.split('.').pop()?.toLowerCase() ?? ''
 
@@ -2422,8 +2407,9 @@ function buildFileTree(files: WorkspaceFile[]): FileTreeNode[] {
   return result
 }
 
-function WorkspaceFileTree({ files, sessionId, agentId, onDelete, onError }: {
+function WorkspaceFileTree({ files, sessionId, agentId, onDelete, onError, onSelect }: {
   files: WorkspaceFile[]
+  onSelect?: (path: string) => void
   sessionId: string
   agentId: string
   onDelete: (path: string, isDir: boolean) => void
@@ -2441,14 +2427,16 @@ function WorkspaceFileTree({ files, sessionId, agentId, onDelete, onError }: {
           agentId={agentId}
           onDelete={onDelete}
           onError={onError}
+          onSelect={onSelect}
         />
       ))}
     </div>
   )
 }
 
-function WorkspaceTreeNode({ node, depth, sessionId, agentId, onDelete, onError }: {
+function WorkspaceTreeNode({ node, depth, sessionId, agentId, onDelete, onError, onSelect }: {
   node: FileTreeNode
+  onSelect?: (path: string) => void
   depth: number
   sessionId: string
   agentId: string
@@ -2467,6 +2455,7 @@ function WorkspaceTreeNode({ node, depth, sessionId, agentId, onDelete, onError 
         <FileText size={11} className="flex-shrink-0 text-th-primary" />
         <span className="flex-1 text-[11px] text-th-text truncate min-w-0" title={node.relativePath}>{node.name}</span>
         <span className="text-[10px] text-th-text-3 flex-shrink-0 tabular-nums">{formatBytes(node.size)}</span>
+        {onSelect && <button onClick={() => onSelect(node.relativePath)} className="p-0.5 text-th-text-3 hover:text-th-primary" title="加入本輪附件"><Paperclip size={10} /></button>}
         <button
           onClick={() => downloadWithAuth(api.piWorkspaceDownloadUrl(sessionId, node.relativePath, agentId), node.name)}
           className="opacity-0 group-hover:opacity-100 p-0.5 rounded text-th-text-3 hover:text-th-primary transition-all flex-shrink-0"
@@ -2530,6 +2519,7 @@ function WorkspaceTreeNode({ node, depth, sessionId, agentId, onDelete, onError 
           agentId={agentId}
           onDelete={onDelete}
           onError={onError}
+          onSelect={onSelect}
         />
       ))}
     </div>

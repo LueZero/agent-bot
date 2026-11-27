@@ -22,9 +22,11 @@ import { httpLog, LOGS_DIR } from './logger.js';
 
 import { WebSocketServer, WebSocket } from 'ws';
 import { AgentRegistry } from './orchestrator/agent-registry.js';
-import { A2ARouter } from './orchestrator/a2a-router.js';
+import { A2AClient } from './a2a/client.js';
 import { SessionStore } from './session/session-store.js';
 import { FileService } from './files/file-service.js';
+import { assertStorageRoot } from './files/shared-storage.js';
+import { STORAGE_DOMAIN_ID } from './config.js';
 import { buildAgentsRouter } from './routes/agents.js';
 import { buildSessionsRouter, purgeOrphanedDelegations, reconcileRuns, retryPendingDeletions } from './routes/sessions.js';
 import { storageProbe } from './utils/storage-probe.js';
@@ -37,7 +39,7 @@ import { buildComposeRouter, adminOnlyMiddleware } from './routes/compose.js';
 import { buildTasksRouter } from './routes/tasks.js';
 import { PgTaskStore } from './scheduler/task-store.js';
 import { TaskScheduler } from './scheduler/task-scheduler.js';
-import { HOST, PORT, SESSION_ROOT, UPLOAD_ROOT, API_KEY } from './config.js';
+import { HOST, PORT, SESSION_ROOT, FILE_ROOT, API_KEY } from './config.js';
 import { assertProductionSecrets } from './config.js';
 import { PG_CONFIG, PG_ENABLED } from './config.js';
 import { buildInsightsRouter } from './routes/insights.js';
@@ -56,7 +58,7 @@ async function bootstrap() {
 
   // ── 確保必要目錄存在 ─────────────────────────────────────────────────────
   await fs.mkdir(SESSION_ROOT, { recursive: true });
-  await fs.mkdir(UPLOAD_ROOT, { recursive: true });
+  // The shared root must have been explicitly initialized; never create a missing SMB mount.
   // LOGS_DIR 由 logger.ts 模組載入時同步建立
   await fs.mkdir(LOGS_DIR, { recursive: true }); // 確保 mkdir 前置作業完成
 
@@ -80,10 +82,10 @@ async function bootstrap() {
     if (maintaining) return;
     maintaining = true;
     try {
-      await reconcileRuns(sessionStore, PROCESS_STARTED_AT, agentRegistry);
+      await reconcileRuns(sessionStore, PROCESS_STARTED_AT);
       if (sessionStore.indexLoaded) {
         await retryPendingDeletions(sessionStore, fileService);
-        await purgeOrphanedDelegations(sessionStore, fileService, agentRegistry);
+        await purgeOrphanedDelegations(sessionStore, fileService);
       }
     } catch (error) {
       console.warn('[maintenance] Session housekeeping failed:', error);
@@ -106,7 +108,7 @@ async function bootstrap() {
       retryingDeletions = false;
     }
   }, 5 * 60 * 1000).unref();
-  const a2aRouter = new A2ARouter(agentRegistry, sessionStore, fileService);
+  const a2aClient = new A2AClient(agentRegistry, sessionStore, fileService);
 
   // ── 任務排程子系統（需 PG_URL）──────────────────────────────────────────
   let taskStore: PgTaskStore | null = null;
@@ -138,7 +140,7 @@ async function bootstrap() {
   //             上限 1000/15min ≈ 1.1 req/s，正常監控頁重整不受影響
   //
   // 舊設定 300/15min 全 IP 共用會導致：多位使用者 + A2A 內部呼叫 + 監控頁重整
-  // 短時間打爆限制 → 前端全部變「載入中」，被委派代理人收到 429 無法執行委派任務
+  // 短時間打爆限制 → 前端全部變「載入中」，Agent 收到 429 無法執行委派任務
 
   /** 從 Authorization header 安全解析 JWT sub/id（失敗回退 IP） */
   function extractRateLimitKey(req: import('express').Request): string {
@@ -186,9 +188,9 @@ async function bootstrap() {
   });
 
   // 健康檢查（不需鑑權）
-  const storageHealthy = storageProbe([SESSION_ROOT, UPLOAD_ROOT]);
+  const storageHealthy = storageProbe([SESSION_ROOT, FILE_ROOT], 5000, [FILE_ROOT]);
   app.get('/health', async (_req, res) => {
-    if (!await storageHealthy()) {
+    if (!await assertStorageRoot(FILE_ROOT, STORAGE_DOMAIN_ID).then(() => storageHealthy()).catch(() => false)) {
       return res.status(503).json({ status: 'error', code: 'STORAGE_UNAVAILABLE', ts: Date.now() });
     }
     res.json({ status: 'ok', ts: Date.now() });
@@ -207,8 +209,8 @@ async function bootstrap() {
   app.use('/api/messages', authMiddleware, buildMessagesRouter(sessionStore, fileService));
   app.use('/api/files', authMiddleware, buildFilesRouter(fileService));
   // A2A 路由（不使用 JWT，使用 X-A2A-Secret）
-  app.use('/a2a', buildA2ARouter(a2aRouter, agentRegistry, sessionStore, fileService));
-  (app as any)._a2aRouter = a2aRouter;
+  app.use('/a2a', buildA2ARouter(a2aClient, agentRegistry, sessionStore, fileService));
+  (app as any)._a2aClient = a2aClient;
   // Compose 控制 API（管理員限定）
   app.use('/api/compose', authMiddleware, adminOnlyMiddleware, buildComposeRouter());
 

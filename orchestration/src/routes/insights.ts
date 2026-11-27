@@ -80,8 +80,8 @@ export function buildInsightsRouter(
       allRecords.find((r) => !!(r.agentEndpoint)) ??
       allRecords[0];
 
-    if (!mainRecord.agentEndpoint && !mainRecord.remoteOrchestrator) {
-      return res.status(503).json({ error: 'Main agent endpoint not available' });
+    if (!mainRecord.agentEndpoint) {
+      return res.status(503).json({ error: 'Insight analysis requires a local main agent endpoint' });
     }
 
     const totalTurns  = allRecords.reduce((s, r) => s + (r.turnCount ?? 0), 0);

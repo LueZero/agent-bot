@@ -11,8 +11,8 @@ export const PORT            = parseInt(process.env.PORT ?? '3000', 10);
 export const AGENT_ID        = process.env.AGENT_ID ?? 'default';
 export const AGENT_DIR       = process.env.AGENT_DIR ?? path.join(process.cwd(), 'agent-config');
 export const SESSIONS_DIR    = process.env.SESSIONS_DIR ?? path.join(process.cwd(), 'sessions');
-export const WORKSPACE_BASE  = process.env.WORKSPACE_DIR ?? path.join(process.cwd(), 'workspace');
-export const SHARED_DIR      = process.env.SHARED_DIR ?? '/shared';
+export const FILE_ROOT       = path.resolve(process.env.FILE_ROOT ?? '/agent-data');
+export const STORAGE_DOMAIN_ID = process.env.STORAGE_DOMAIN_ID ?? 'shared-main';
 export const A2A_SHARED_SECRET = process.env.A2A_SHARED_SECRET ?? '';
 export const RUNNER_LOGS_DIR = process.env.RUNNER_LOGS_DIR ?? path.join(SESSIONS_DIR, 'logs');
 /** Debug only: persist the complete provider payload before each LLM request. */

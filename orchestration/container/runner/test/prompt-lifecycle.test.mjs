@@ -142,11 +142,13 @@ test('child workspace remains readable after a runner restart without restoring 
   }
 });
 
-test('per-user setup prunes stale pi-subagents artifacts but keeps recent ones', async () => {
+test('per-user setup preserves user files and does not mirror Agent source or create platform folders', async () => {
   const { ensureUserAgentDir, userAgentDir } = await import('../dist/workspace-layout.js');
   const { SESSIONS_DIR } = await import('../dist/config.js');
   const source = path.join(path.dirname(SESSIONS_DIR), 'prune-source');
   await fs.mkdir(source, { recursive: true });
+  await fs.writeFile(path.join(source, 'AGENTS.md'), 'Agent instructions');
+  await fs.mkdir(path.join(source, 'skills'), { recursive: true });
   const artifacts = path.join(userAgentDir('prune-user'), '.pi-subagents', 'artifacts');
   await fs.mkdir(path.join(artifacts, 'outputs', 'old-run'), { recursive: true });
   const stale = path.join(artifacts, 'outputs', 'old-run', 'out.md');
@@ -156,8 +158,9 @@ test('per-user setup prunes stale pi-subagents artifacts but keeps recent ones',
   const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
   await fs.utimes(stale, old, old);
   await ensureUserAgentDir('prune-user', source);
-  await assert.rejects(fs.stat(stale));
+  assert.equal(await fs.readFile(stale, 'utf8'), 'old');
   assert.equal(await fs.readFile(recent, 'utf8'), 'new');
+  assert.deepEqual(await fs.readdir(userAgentDir('prune-user')), ['.pi-subagents']);
 });
 
 test('delegated local subagents stay foreground and within their owning run budget', async () => {

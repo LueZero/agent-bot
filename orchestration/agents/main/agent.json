@@ -3,7 +3,19 @@
   "name": "主要代理人",
   "description": "通用型 pi 代理人，擁有讀寫、指令執行等基本工具",
   "endpoint": "http://localhost:8001",
-  "tools": ["subagent", "read", "write", "edit", "bash", "grep", "find", "ls", "list_agents", "delegate_agent", "read_shared_file", "write_workspace_file", "link_workspace_file"],
+  "tools": [
+    "subagent",
+    "read",
+    "write",
+    "edit",
+    "bash",
+    "grep",
+    "find",
+    "ls",
+    "list_agents",
+    "delegate_agent",
+    "link_file"
+  ],
   "provider": "github-copilot",
   "model": "gpt-4o",
   "contextWindow": 128000,
@@ -19,5 +31,24 @@
   "delegation": {
     "enabled": true,
     "maxParallel": 2
+  },
+  "a2a": {
+    "skills": [
+      {
+        "id": "general-assistance",
+        "name": "一般任務協助",
+        "description": "處理一般問題、協調專業 Agent，並整合回覆結果。",
+        "tags": [
+          "general-assistance",
+          "coordination"
+        ],
+        "inputModes": [
+          "text/plain"
+        ],
+        "outputModes": [
+          "text/plain"
+        ]
+      }
+    ]
   }
 }

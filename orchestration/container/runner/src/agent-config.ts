@@ -21,7 +21,7 @@
  *
  * vLLM（不需 apiKey）：
  *   { "provider": "vllm", "model": "nvidia/Gemma-4-26B-A4B-NVFP4",
- *     "baseUrl": "http://192.168.71.24:8000/v1", "apiKey": "none",
+ *     "baseUrl": "http://192.0.2.10:8000/v1", "apiKey": "none",
  *     "compat": { "supportsDeveloperRole": false, "supportsStore": false } }
  *
  * Ollama（不需 apiKey）：
@@ -34,11 +34,22 @@
  */
 import fs from 'fs/promises';
 import path from 'path';
+import type { AgentProvider, AgentSkill } from '@a2a-js/sdk';
 import { AGENT_DIR } from './config.js';
+
+export type AgentCardSkillConfig = Pick<AgentSkill, 'id' | 'name' | 'description'>
+  & Partial<Omit<AgentSkill, 'id' | 'name' | 'description' | 'securityRequirements'>>;
 
 export interface AgentConfig {
   id?: string;
   name?: string;
+  description?: string;
+  a2a?: {
+    cardUrl?: string;
+    version?: string;
+    provider?: AgentProvider;
+    skills?: AgentCardSkillConfig[];
+  };
   /** Provider ID（github-copilot / anthropic / openai / groq / openrouter...） */
   provider: string;
   /** Model ID，依 provider 而定 */
@@ -88,6 +99,83 @@ export interface AgentConfig {
   allowSubagentWhenDelegated?: boolean;
 }
 
+function validateStringList(value: unknown, field: string): void {
+  if (value === undefined) return;
+  if (!Array.isArray(value) || value.some(item => typeof item !== 'string' || !item.trim())) {
+    throw new Error(`[agent-config] ${field} must be an array of non-empty strings`);
+  }
+}
+
+function validateA2AConfig(value: unknown, configPath: string): void {
+  if (value === undefined) return;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`[agent-config] a2a must be an object in ${configPath}`);
+  }
+
+  const a2a = value as Record<string, unknown>;
+  if (a2a.cardUrl !== undefined) {
+    if (typeof a2a.cardUrl !== 'string' || !URL.canParse(a2a.cardUrl)) {
+      throw new Error('[agent-config] a2a.cardUrl must be an absolute HTTP(S) URL');
+    }
+    const url = new URL(a2a.cardUrl);
+    if (
+      (url.protocol !== 'http:' && url.protocol !== 'https:')
+      || url.username
+      || url.password
+      || url.hash
+    ) {
+      throw new Error('[agent-config] a2a.cardUrl must be an absolute HTTP(S) URL');
+    }
+  }
+  if (a2a.version !== undefined && (typeof a2a.version !== 'string' || !a2a.version.trim())) {
+    throw new Error('[agent-config] a2a.version must be a non-empty string');
+  }
+  if (a2a.provider !== undefined) {
+    const provider = a2a.provider as Record<string, unknown> | null;
+    if (
+      !provider
+      || typeof provider !== 'object'
+      || typeof provider.organization !== 'string'
+      || !provider.organization.trim()
+      || typeof provider.url !== 'string'
+      || !URL.canParse(provider.url)
+      || !['http:', 'https:'].includes(new URL(provider.url).protocol)
+      || Boolean(new URL(provider.url).username || new URL(provider.url).password || new URL(provider.url).hash)
+    ) {
+      throw new Error('[agent-config] a2a.provider requires organization and an absolute HTTP(S) URL');
+    }
+  }
+  if (a2a.skills === undefined) return;
+  if (!Array.isArray(a2a.skills)) {
+    throw new Error('[agent-config] a2a.skills must be an array');
+  }
+
+  const ids = new Set<string>();
+  for (const [index, rawSkill] of a2a.skills.entries()) {
+    if (!rawSkill || typeof rawSkill !== 'object' || Array.isArray(rawSkill)) {
+      throw new Error(`[agent-config] a2a.skills[${index}] must be an object`);
+    }
+    const skill = rawSkill as Record<string, unknown>;
+    for (const key of ['id', 'name', 'description']) {
+      if (typeof skill[key] !== 'string' || !skill[key].trim()) {
+        throw new Error(`[agent-config] a2a.skills[${index}].${key} must be a non-empty string`);
+      }
+    }
+    const id = skill.id as string;
+    if (ids.has(id)) throw new Error(`[agent-config] duplicate a2a skill id: ${id}`);
+    ids.add(id);
+    for (const key of ['tags', 'examples', 'inputModes', 'outputModes']) {
+      validateStringList(skill[key], `a2a.skills[${index}].${key}`);
+    }
+    for (const key of ['inputModes', 'outputModes']) {
+      const modes = skill[key] as unknown[] | undefined;
+      if (modes?.some(mode => mode !== 'text/plain')) {
+        throw new Error(`[agent-config] a2a.skills[${index}].${key} currently supports text/plain only`);
+      }
+    }
+  }
+}
+
 export async function loadAgentConfig(agentDir = AGENT_DIR): Promise<AgentConfig> {
   const configPath = path.join(agentDir, 'agent.json');
   let raw: string;
@@ -99,6 +187,7 @@ export async function loadAgentConfig(agentDir = AGENT_DIR): Promise<AgentConfig
   const config = JSON.parse(raw) as AgentConfig;
   if (!config.provider) throw new Error('[agent-config] agent.json is missing required field: provider');
   if (!config.model)    throw new Error('[agent-config] agent.json is missing required field: model');
+  validateA2AConfig(config.a2a, configPath);
   return config;
 }
 

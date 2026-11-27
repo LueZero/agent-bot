@@ -51,7 +51,7 @@ export function normalizeDelegateStatusReport(
 }
 
 /**
- * Convert artifact paths to the workspace-relative form the Orchestrator downloads,
+ * Convert completed file paths to user-relative references the Orchestrator verifies,
  * so the agent can fix a missing or out-of-workspace file before the run terminates.
  */
 export async function resolveArtifactPaths(
@@ -97,7 +97,7 @@ export function makeDelegateStatusTool(userId: string): ToolDefinition {
       remaining: Type.Optional(Type.String({ description: 'Decision required, blocker, or work that remains.' })),
       artifacts: Type.Optional(Type.Array(Type.String(), {
         maxItems: 8,
-        description: 'Completed files to deliver back to the caller, as paths relative to the current working directory (absolute paths inside it are accepted). Files not listed here are not delivered. Do not include directories or files that are still being written.',
+        description: 'Completed files to deliver back to the caller, as paths relative to the current working directory (absolute paths inside it are accepted). Other completed files remain visible in the user file list; this list records the current handoff. Do not include directories or files that are still being written.',
       })),
     }),
     async execute(_toolCallId, params) {

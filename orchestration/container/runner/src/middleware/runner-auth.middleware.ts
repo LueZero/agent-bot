@@ -3,7 +3,7 @@ import type { NextFunction, Request, Response } from 'express';
 import { A2A_SHARED_SECRET } from '../config.js';
 
 export function runnerAuth(req: Request, res: Response, next: NextFunction): void {
-  if (req.path === '/health') {
+  if (req.path === '/health' || req.path === '/.well-known/agent-card.json') {
     next();
     return;
   }

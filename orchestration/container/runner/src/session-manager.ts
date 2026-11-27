@@ -33,7 +33,8 @@ import { OperationalResourceLoader } from './operational-resource-loader.js';
 import { buildAuthStorage, buildModelRegistry, loadModel, prepareSubagentChildRuntime } from './model-loader.js';
 import { resolveModelLimits, withSharedContextBackoff } from './model-capacity.js';
 import { loadCustomTools } from './tools/loader.js';
-import { AGENT_ID, SESSIONS_DIR } from './config.js';
+import { AGENT_ID, SESSIONS_DIR, STORAGE_DOMAIN_ID } from './config.js';
+import { type StorageBinding } from './shared-storage.js';
 import { normalizeMaxParallel } from './utils/delegation-limits.js';
 import { managedSubagentTool } from './tools/managed-subagent.js';
 import { getPromptExecution } from './services/prompt-execution.service.js';
@@ -71,7 +72,8 @@ const piSubagentsDir = (() => {
 export interface SessionEntry {
   session: AgentSession;
   userId: string;
-  mode: 'direct' | 'delegated' | 'legacy';
+  storageUserId?: string;
+  mode: 'direct' | 'delegated' | 'legacy' | 'a2a';
   parentSessionId?: string;
   parentAgentId?: string;
   delegationCapability?: string;
@@ -102,9 +104,9 @@ interface SessionDeps {
   model?: any;
   authStorage: AuthStorage;
   modelRegistry: ModelRegistry;
-  /** Canonical deployment source. Per-user SDK agentDir values are mirrored from here. */
+  /** Canonical deployment source. Resources load directly from here, independently of user cwd. */
   sourceAgentDir: string;
-  /** 工廠函式：為每個 session 建立專屬工具組（含 delegate_agent / delegate_parallel + read_shared_file） */
+  /** 工廠函式：為每個 session 建立專屬工具組（含 delegate_agent / delegate_parallel + link_file） */
   makeToolsForSession: (
     sessionId: string,
     userId: string,
@@ -414,7 +416,7 @@ export function getSessionAttachments(sessionId: string): ResolvedAttachment[] {
 export async function createSession(
   sessionId: string,
   userId: string,
-  options: { mode?: SessionEntry['mode']; parentSessionId?: string; parentAgentId?: string } = {},
+  options: { mode?: SessionEntry['mode']; parentSessionId?: string; parentAgentId?: string; storageBinding?: StorageBinding } = {},
 ): Promise<SessionEntry> {
   if (!_deps) throw new Error('[SessionManager] not initialized — call initSessionManager() first');
 
@@ -425,20 +427,24 @@ export async function createSession(
   const sessionDir   = path.join(SESSIONS_DIR, sessionId);
   const sessionFile  = path.join(sessionDir, `${sessionId}.jsonl`);
   const metaFile     = path.join(sessionDir, `${sessionId}.meta.json`);
-  const agentDir = userAgentDir(userId);
+  if (options.storageBinding && (options.storageBinding.storageDomainId !== STORAGE_DOMAIN_ID || !options.storageBinding.storageUserId)) throw new Error('Storage binding does not match this Runner');
+  const storageUserId = options.storageBinding?.storageUserId ?? userId;
+  const workspaceDir = userAgentDir(storageUserId);
+  const agentDir = _deps.sourceAgentDir;
 
   await fs.mkdir(sessionDir,    { recursive: true });
   const mode = options.mode ?? 'direct';
   try {
-    const previous = JSON.parse(await fs.readFile(metaFile, 'utf8')) as { userId: string; mode?: string; parentSessionId?: string; parentAgentId?: string };
+    const previous = JSON.parse(await fs.readFile(metaFile, 'utf8')) as { userId: string; storageUserId?: string; mode?: string; parentSessionId?: string; parentAgentId?: string };
     if (previous.userId !== userId || (previous.mode ?? 'direct') !== mode
-      || previous.parentSessionId !== options.parentSessionId || previous.parentAgentId !== options.parentAgentId) {
+      || previous.parentSessionId !== options.parentSessionId || previous.parentAgentId !== options.parentAgentId
+      || (previous.storageUserId ?? previous.userId) !== storageUserId) {
       throw new Error('Session identity or mode does not match persisted history');
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
-  await ensureUserAgentDir(userId, _deps.sourceAgentDir);
+  await ensureUserAgentDir(storageUserId, _deps.sourceAgentDir);
   {
     const configFile = path.join(process.env.PI_CODING_AGENT_DIR ?? path.join(os.homedir(), '.pi', 'agent'), 'extensions', 'subagent', 'config.json');
     try {
@@ -451,7 +457,7 @@ export async function createSession(
     }
   }
   await fs.writeFile(metaFile, JSON.stringify({
-    userId, sessionId, mode, parentSessionId: options.parentSessionId, parentAgentId: options.parentAgentId,
+    userId, storageUserId, sessionId, mode, parentSessionId: options.parentSessionId, parentAgentId: options.parentAgentId,
   }), 'utf-8');
 
   // Load the allowlist before composing operational hints. A model must never be
@@ -463,22 +469,25 @@ export async function createSession(
     maxParallel: normalizeMaxParallel(agentConfig.delegation?.maxParallel),
   };
   const customTools = [
-    ..._deps.makeToolsForSession(sessionId, userId, mode, delegation),
+    ..._deps.makeToolsForSession(sessionId, storageUserId, mode, delegation),
     ...freshTools,
   ];
   // Delegation tools are derived from mode + agent.json delegation, never from the raw tools list.
   const allowedTools = new Set(agentConfig.tools ?? []);
+  for (const removed of ['read_shared_file', 'write_workspace_file', 'link_workspace_file']) allowedTools.delete(removed);
+  if (!agentConfig.noTools) allowedTools.add('link_file');
   allowedTools.delete('delegate_agent');
   allowedTools.delete('delegate_parallel');
   allowedTools.delete('list_agents');
   if (mode === 'delegated') {
     allowedTools.delete('subagent');
     allowedTools.add('delegate_status');
-  } else if (delegation.enabled) {
+  } else if (mode === 'direct' && delegation.enabled) {
     allowedTools.add('delegate_agent');
     allowedTools.add('list_agents');
     if (delegation.maxParallel >= 2) allowedTools.add('delegate_parallel');
   }
+  if (mode === 'a2a') allowedTools.delete('subagent');
   if (mode === 'delegated' && agentConfig.tools?.includes('subagent') && agentConfig.allowSubagentWhenDelegated !== false) {
     allowedTools.add('subagent');
   }
@@ -495,9 +504,22 @@ export async function createSession(
     sessionId,
     () => entryRef?.promptRun,
   );
+  const readSourcePrompt = (name: string) => fs.readFile(path.join(agentDir, name), 'utf8').catch(error => { if (error.code === 'ENOENT') return ''; throw error; });
+  const [instructions, sourceSystem, sourceAppend] = await Promise.all(['AGENTS.md', 'SYSTEM.md', 'APPEND_SYSTEM.md'].map(readSourcePrompt));
   const loader = new SecureResourceLoader(new OperationalResourceLoader(new DefaultResourceLoader({
-    cwd: agentDir,
+    cwd: workspaceDir,
     agentDir,
+    settingsManager: SettingsManager.inMemory(),
+    noContextFiles: true,
+    // Disable SDK discovery of uploaded .pi/SYSTEM.md and APPEND_SYSTEM.md.
+    systemPrompt: sourceSystem,
+    appendSystemPrompt: sourceAppend ? [sourceAppend] : [],
+    agentsFilesOverride: () => ({ agentsFiles: instructions ? [{ path: path.join(agentDir, 'AGENTS.md'), content: instructions }] : [] }),
+    noSkills: true,
+    additionalSkillPaths: [path.join(agentDir, 'skills')],
+    noPromptTemplates: true,
+    additionalPromptTemplatePaths: [path.join(agentDir, 'prompts')],
+    noExtensions: true,
     extensionFactories: [
       loopGuardExtension,
       publicProgressExtension,
@@ -507,9 +529,9 @@ export async function createSession(
     ...(piSubagentsDir && (mode !== 'delegated' || agentConfig.allowSubagentWhenDelegated !== false)
       ? { additionalExtensionPaths: [piSubagentsDir] }
       : {}),
-  }), agentConfig.tools, {
+  }), [...allowedTools], {
     userId,
-    workspaceDir: agentDir,
+    workspaceDir,
     canonicalAgentDir: _deps.sourceAgentDir,
   }));
   await loader.reload();
@@ -538,7 +560,8 @@ export async function createSession(
   // 每次新 session 從磁碟重新讀取 agent.json 與 tools/
   // 修改 agent.json（model / maxTokens / provider）或新增/修改自訂工具後，
   // 開新對話即可生效，不需重建或重啟容器。
-  // AGENTS.md / skills / prompts 本來就由 DefaultResourceLoader 每次重載，毋須額外處理。
+  // AGENTS.md / skills / prompts 在此建立 AgentSession 時讀取並交給 ResourceLoader；
+  // 已快取的 Session 不會在每輪 prompt 自動重新讀取磁碟上的角色內容。
   const authStorage   = buildAuthStorage(agentConfig);
   const modelRegistry = buildModelRegistry(authStorage);
   // Local servers may hold a smaller context than agent.json declares; compaction
@@ -590,7 +613,7 @@ export async function createSession(
     sm.setDefaultThinkingLevel(agentConfig.thinkingLevel as any);
 
   const { session } = await createAgentSession({
-    cwd:             agentDir,
+    cwd:             workspaceDir,
     agentDir,
     resourceLoader:  loader,
     sessionManager,
@@ -610,6 +633,7 @@ export async function createSession(
   const entry: SessionEntry = {
     session,
     userId,
+    storageUserId,
     mode,
     parentSessionId: options.parentSessionId,
     parentAgentId: options.parentAgentId,
@@ -731,7 +755,7 @@ export async function getOrRestoreSession(sessionId: string): Promise<SessionEnt
   try {
     await fs.access(sessionFile);
     let userId = 'anonymous';
-    let meta: { userId?: string; mode?: SessionEntry['mode']; parentSessionId?: string; parentAgentId?: string } = {};
+    let meta: { userId?: string; storageUserId?: string; mode?: SessionEntry['mode']; parentSessionId?: string; parentAgentId?: string } = {};
     try {
       meta = JSON.parse(await fs.readFile(metaFile, 'utf-8'));
       userId = meta.userId ?? userId;
@@ -741,6 +765,7 @@ export async function getOrRestoreSession(sessionId: string): Promise<SessionEnt
       mode: meta.mode ?? 'direct',
       parentSessionId: meta.parentSessionId,
       parentAgentId: meta.parentAgentId,
+      ...(meta.storageUserId ? { storageBinding: { storageDomainId: STORAGE_DOMAIN_ID, storageUserId: meta.storageUserId } } : {}),
     });
   } catch {
     return null; // JSONL 不存在 → session 已被正常刪除

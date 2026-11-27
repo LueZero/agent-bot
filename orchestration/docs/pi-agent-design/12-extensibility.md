@@ -1,25 +1,14 @@
-# Ch.12 — Skills、自訂工具與 Hooks
+# 資源載入與擴充
 
-這篇說明怎麼替 Agent 增加知識與能力：`AGENTS.md`、Skills、自訂工具、子代理人定義與 pi extension，以及目前缺少的檢查與治理。適合要新增或修改 Agent 設定的人。
-
-對照教材：*claude-code-from-source* Ch.12 Extensibility。
+這篇說明怎麼替 Agent 增加知識與能力：`AGENTS.md`、Skills、自訂工具、子代理人定義與 pi extension。適合要新增或修改 Agent 設定的人。
 
 ## 本篇重點
 
-- **判定：部分符合。**
-- 擴充點齊全：每個 Agent 的 `AGENTS.md`、`skills/`、`tools/`、`agents/` 都能被 pi 的 ResourceLoader 或 Runner 載入。
-- 缺少：設定檔的契約檢查（lint）、Hooks 機制、多來源優先序、資源快照，以及共用設定被模型修改的防護。
+- 每個 Agent 的 `AGENTS.md`、`skills/`、`tools/`、`agents/` 可由 ResourceLoader、Runner 或 pi-subagents 載入；通用 hooks 管理並未完成。
 
-## 設計原則（教材）
+## 教材對照
 
-- Skills 提供內容與能力；Hooks 控制生命週期與政策，兩者不要混用。
-- Skill 分兩階段載入：先載描述，觸發時才載全文。
-- 多個來源要有明確優先序。
-- frontmatter 是可驗證的契約。
-- 對外部來源建立安全邊界。
-- Hook 設定在同意時就快照，避免「檢查後被換掉」（TOCTOU）。
-- 阻擋型的結束碼必須刻意且明確。
-- 拒絕與安全政策永遠優先於行為型 Hook。
+[教材第 12 章](https://github.com/alejandrobalderas/claude-code-from-source/blob/a6d5e452a8e0dd925c22c407c84611b1994562eb/book/ch12-extensibility.md) 分開處理 Skills 的知識內容與 hooks 的執行控制，並討論配置的信任時機。本平台使用 Pi 的 ResourceLoader 與 extension 事件作為組裝點；目前的內建防護不能直接視為教材完整的 hooks 系統。
 
 ## pi 框架提供什麼
 
@@ -32,48 +21,54 @@
 
 | 類型 | 位置 | 說明 |
 |---|---|---|
-| Agent 指示 | `agents/<id>/AGENTS.md` | 角色、硬邊界、路由規則 |
+| Agent 指示 | `agents/<id>/AGENTS.md` | 角色、行為規則與路由指引；本身不是權限隔離 |
 | Skills | `agents/<id>/skills/*/SKILL.md` | 領域知識與操作步驟 |
-| Prompt 範本 | `agents/<id>/prompts/*.md` | pi 支援，範例 Agent 目前未使用 |
+| Prompt 範本 | `agents/<id>/prompts/*.md` | 提供可依名稱展開的輸入範本 |
 | 子代理人定義 | `agents/<id>/agents/*.md` | 範例協調者 `main` 使用 |
 | 自訂工具 | `agents/<id>/tools/*.js`、`*.mjs` | 建立 Session 時動態載入 |
 | 平台 extension | Runner 內建 | 執行政策（迴圈防護、回合上限）、進度、`pi-subagents` 包裝 |
 | 資源包裝 | `OperationalResourceLoader`、`SecureResourceLoader` | 把安全與操作提示附加到 system prompt |
 
-- 每次建立新 Session 時，Runner 會重新讀取 `agent.json` 與 `tools/`，修改後新 Session 即生效。
-- 範例協調者 `main` 沒有 `skills/`；路由規則寫在 `AGENTS.md`，並以 `list_agents` 動態查詢可用 Agent。
-- 工作目錄 `/workspace/<userId>/agent-config` 同時是 cwd 與 agentDir；Agent 來源以符號連結提供，`output/`、`files/`、`temp/` 是使用者自己的真實目錄。
+- 新 Session 讀取 agent.json 與配置資源；既有自訂工具模組的更新須考慮 Node import cache，操作方式見 [設定手冊](../AGENT.md#custom-tools--自訂工具)。
+- 範例協調者 `main` 的路由規則寫在 `AGENTS.md`，並以 `list_agents` 查詢已登錄且允許委派的 Agent。
+- 目前 cwd 為 `/agent-data/<userId>`，所有 Agent／Session 共用已驗證使用者檔案樹。AGENTS.md／Skills／工具從 `/agent-config` 載入，程式依 Dockerfile 放置；使用者交付物直接寫入共用根目錄，再以 `link_file` 取得入口下載連結。平台不建立固定分類目錄，詳見[檔案管理](../ARCHITECTURE.md#檔案管理)。
 
-## 限制與待補
+## AGENTS.md 與使用者工作目錄
 
-- `/agent/skills` 用正規表示式解析 frontmatter，無法正確處理 YAML 多行字串。
-- 沒有統一的 Schema 檢查名稱唯一、引用的工具存在、路徑與版本。
-- 自訂工具載入失敗只會警告，必要工具缺失時 Runner 仍會啟動。
-- 正式部署以讀寫方式掛載 `agents/<id>` 且由所有使用者共用；模型可能透過工作區符號連結修改 Skill、工具或 Agent 設定，缺少審核、版本快照與回滾。
-- 沒有定義全域／專案／使用者／Agent 等多來源的優先序與拒絕優先規則。
-- Session 中途修改 Skill 的行為（快照或熱更新）沒有正式定義。
-- 沒有使用者可設定的 Hook 執行器，也沒有 Hook 逾時、結束碼語意與輸出上限。
-- 部分範例 `AGENTS.md`／Skill 過大，不符合漸進揭露；也有引用不存在工具（例如 `subagent_type`）的 Skill，顯示缺少 lint。
-- Skill 內的 shell 指令可能變成隱藏的權限提升。
+**會載入，不依賴在每個使用者工作區放一份 AGENTS.md。** `createSession()` 明確將「檔案 cwd」與「角色配置來源」分開。
 
-## 建議方向與驗收
+```mermaid
+flowchart LR
+    A["Agent 配置來源<br/>/agent-config/AGENTS.md"] -->|建立 Session 時讀取| L["DefaultResourceLoader<br/>agentsFilesOverride"]
+    K["/agent-config/skills"] -->|additionalSkillPaths| L
+    L --> P["AgentSession system prompt<br/>角色＋Skill 清單＋平台提示"]
+    U[("/agent-data/使用者<br/>本輪上傳與產出")] <-->|cwd、檔案工具| S["同一個 AgentSession"]
+    P --> S
+```
 
-- 建立 `agent-manifest.schema.json`、`skill.schema.json`、`tool.schema.json`。
-- CI 檢查：名稱唯一、引用存在、frontmatter 是合法 YAML、檔案大小、不含秘密、不含危險命令。
-- 常駐的 `AGENTS.md` 只保留角色、硬邊界、路由；長篇 API 與範例移到 `references/`。
-- 建立 Session 時記錄資源快照的雜湊值。
-- 若導入 Hooks，只允許簽章或管理者核准的來源，並設逾時、輸入 Schema、輸出上限與阻擋碼。
+| 問題 | SDK 預設與本平台的實際處理 |
+|---|---|
+| SDK 預設從哪裡找指示？ | DefaultResourceLoader 會讀 agentDir，並沿 cwd 的祖先目錄尋找 context 檔案 |
+| 平台是否使用這個預設搜尋？ | 設 `noContextFiles: true`，再用 `agentsFilesOverride` 只注入可信任來源的 AGENTS.md |
+| Skills 跟著使用者 cwd 變嗎？ | 設 `noSkills: true` 關閉一般搜尋，以 `additionalSkillPaths` 明確指定來源 `skills/`；metadata 進 prompt，全文按需讀取 |
+| 使用者上傳 AGENTS.md／.pi/SYSTEM.md 呢？ | 不自動當角色或系統配置載入；Runner 另明確設定 SYSTEM.md 與 APPEND_SYSTEM.md 的來源 |
+| 兩個 Agent 使用同一使用者目錄會混用角色嗎？ | 各 Runner 的配置來源與每個 AgentSession 的 ResourceLoader 各自組裝；cwd 共用不代表角色檔共用 |
+| 修改後何時生效？ | 新建／重新建立 AgentSession 時讀取；已有記憶體 Session 沒有每輪自動重讀機制。新對話或 Runner 重啟後重新建立 Session 才能確認新內容 |
+| 沒有來源 AGENTS.md 呢？ | 不注入該角色檔；SDK 基底與平台提示仍存在，不會改去採信使用者上傳的同名檔案 |
 
-驗收：
+實際參數位於 [session-manager.ts](../../container/runner/src/session-manager.ts)：`cwd: workspaceDir`、`agentDir`、`noContextFiles`、`agentsFilesOverride` 與 `additionalSkillPaths`。SDK 透過 `getAgentsFiles()` 把內容組進 system prompt；`SecureResourceLoader` 與 `OperationalResourceLoader` 保留這個來源，再附加平台提示。
 
-- 任一 Skill 引用不存在的工具時 CI 失敗。
-- 必要 extension 或工具載入失敗時，就緒檢查失敗。
-- Session 中途修改 Skill 不會造成未經同意的變更。
-- 安全拒絕永遠優先於 Skill／Hook 的允許。
-- 可量測常駐 Prompt 大小與每個 Skill 載入的 token。
+此處指 Runner 建立的 direct／delegated AgentSession。同容器 subagent 的額外 context 繼承由插件及定義控制，見 [08](08-sub-agents.md)，不能直接推定為複製父 Session 的全部 prompt。
+
+驗證使用 [resource-loading.test.mjs](../../container/runner/test/resource-loading.test.mjs) 與其真實 SDK probe：在使用者目錄放入不同的 AGENTS.md、SYSTEM.md 及 Skill，確認 Session 只載入可信任來源的指示與 Skill，且輸出提示包含正確使用者 cwd。
+
+## 後續改善與驗收
+
+- 通用使用者 hooks 的設定格式、事件、阻擋回應與期限仍待設計；目前是平台內建 extension。
+- 若要支援運行中配置重載，先定義信任快照、版本與 Session 切換時機，避免修改配置後無聲改變執行中的權限。
+- 驗收新舊 Session 的配置版本、擴充載入失敗及上傳目錄不被當程式配置；不把 AGENTS.md 的文字規範當成工具核准或 shell 隔離。
 
 ## 相關文件
 
-- [Ch.06 工具](06-tools.md)：工具集合與權限
-- [Ch.15 MCP](15-mcp.md)：外部工具來源
+- [工具](06-tools.md)：工具集合與權限
 - [AGENT.md](../AGENT.md)：Agent 目錄結構與設定

@@ -35,6 +35,9 @@ function verifyHmacJwt(token: string, secret: string): AuthPayload | null {
 
   try {
     const payload = JSON.parse(base64urlDecode(payloadB64)) as AuthPayload;
+    const userId = payload.userId ?? payload.sub;
+    if (typeof userId !== 'string' || !userId.trim() || userId.includes('\0')) return null;
+    payload.userId = userId;
     if (payload.exp && Date.now() / 1000 > payload.exp) return null;
     return payload;
   } catch {
@@ -90,7 +93,7 @@ export function authMiddleware(
         ? ['admin', 'user']
         : ['user'];
     (req as any).auth = {
-      userId: memberPayload.userId ?? memberPayload.sub ?? 'unknown',
+      userId: memberPayload.userId,
       sub: memberPayload.sub,
       roles: memberRoles,
       isAdmin: (memberPayload as any).isAdmin ?? false,
@@ -99,15 +102,15 @@ export function authMiddleware(
     return next();
   }
 
-  // JWT_SECRET 路徑同樣需要支援 pi-api 的 isAdmin 欄位
-  // （當 MEMBER_JWT_SECRET 未設定時兩個 secret 相同，pi-api token 會在這裡過）
+  // JWT_SECRET 路徑同樣需要支援 會員 API 的 isAdmin 欄位
+  // （當 MEMBER_JWT_SECRET 未設定時兩個 secret 相同，會員 API token 會在這裡過）
   const roles = (payload as any).roles
     ? (payload as any).roles
     : (payload as any).isAdmin
       ? ['admin', 'user']
       : ['user'];
   (req as any).auth = {
-    userId: payload.userId ?? payload.sub ?? 'unknown',
+    userId: payload.userId,
     sub: payload.sub,
     roles,
     isAdmin: (payload as any).isAdmin ?? false,

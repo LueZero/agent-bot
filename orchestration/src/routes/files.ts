@@ -10,18 +10,15 @@
  */
 
 import { Router } from 'express';
-import multer from 'multer';
+import { singleFileUpload } from '../utils/upload.js';
 import { z } from 'zod';
 import { getUserId } from '../middleware/auth.js';
 import { MAX_FILE_SIZE_BYTES } from '../config.js';
 import type { FileService } from '../files/file-service.js';
 import { FilePolicyError } from '../files/file-policy.js';
+import { StorageError } from '../files/shared-storage.js';
 
-// multer 使用 memory storage（由 FileService 負責寫入）
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: MAX_FILE_SIZE_BYTES },
-});
+const upload = singleFileUpload(MAX_FILE_SIZE_BYTES);
 
 const ShareSchema = z.object({
   sessionId: z.string().min(1),
@@ -31,7 +28,7 @@ export function buildFilesRouter(fileService: FileService) {
   const router = Router();
 
   // 上傳檔案
-  router.post('/upload', upload.single('file'), async (req, res) => {
+  router.post('/upload', upload, async (req, res) => {
     const userId = getUserId(req);
     if (!req.file) {
       return res.status(400).json({ error: 'No file provided' });
@@ -39,37 +36,63 @@ export function buildFilesRouter(fileService: FileService) {
 
     const isShared = req.body.isShared === 'true';
     const sessionId = typeof req.body.sessionId === 'string' ? req.body.sessionId : undefined;
-    // Only orchestrators may mark a copy as owned by its delegated session.
-    const sessionBound = Boolean(sessionId) && req.body.sessionBound === 'true'
-      && ((req as any).auth?.roles ?? []).includes('service');
 
     try {
       const record = await fileService.saveFile({
         buffer: req.file.buffer,
         originalName: req.file.originalname,
+        relativePath: typeof req.body.relativePath === 'string' ? req.body.relativePath : undefined,
+        overwrite: req.body.overwrite === 'true',
         mimeType: req.file.mimetype,
         uploadedBy: userId,
         isShared,
         accessSessions: sessionId ? [sessionId] : undefined,
-        sessionBound,
       });
       res.status(201).json(record);
     } catch (err: any) {
       if (err instanceof FilePolicyError) return res.status(415).json({ error: err.message, code: err.code });
+      if (err instanceof StorageError) return res.status(err.status).json({ error: err.message, code: err.code });
       res.status(400).json({ error: err.message });
     }
   });
 
   // 列出使用者檔案
-  router.get('/', (req, res) => {
+  router.get('/', async (req, res) => {
     const userId = getUserId(req);
-    res.json(fileService.listByUser(userId));
+    try { res.json(await fileService.listByUser(userId)); }
+    catch (err: any) { res.status(err.status ?? 503).json({ error: err.message, code: err.code }); }
+  });
+
+  router.post('/directories', async (req, res) => {
+    try { await fileService.createDirectory(req.body.relativePath, getUserId(req)); res.status(201).json({ ok: true }); }
+    catch (err: any) { res.status(err.status ?? 400).json({ error: err.message, code: err.code }); }
+  });
+
+  router.delete('/path/*', async (req, res) => {
+    try { await fileService.deletePath((req.params as any)[0], getUserId(req), req.query.recursive === 'true'); res.json({ ok: true }); }
+    catch (err: any) { res.status(err.status ?? 404).json({ error: err.message, code: err.code }); }
+  });
+  router.get('/path/*', async (req, res) => {
+    const userId = getUserId(req);
+    try {
+      const record = await fileService.describePath((req.params as any)[0], userId);
+      const { buffer } = await fileService.readFile(record.fileId, userId);
+      res.setHeader('Content-Type', record.mimeType);
+      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(record.originalName)}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(buffer);
+    } catch (err: any) { res.status(err.status ?? 404).json({ error: err.message, code: err.code }); }
+  });
+
+  router.patch('/:id', async (req, res) => {
+    try { res.json(await fileService.renameFile(req.params.id, req.body.relativePath, getUserId(req))); }
+    catch (err: any) { res.status(err.status ?? 400).json({ error: err.message, code: err.code }); }
   });
 
   // 取得 metadata
-  router.get('/:id/meta', (req, res) => {
+  router.get('/:id/meta', async (req, res) => {
     const userId = getUserId(req);
-    const meta = fileService.getMetadata(req.params.id);
+    const meta = await fileService.getMetadata(req.params.id, userId).catch(() => undefined);
     if (!meta) return res.status(404).json({ error: 'File not found' });
     // 只允許上傳者或有存取權的使用者查看 metadata
     if (
@@ -100,7 +123,7 @@ export function buildFilesRouter(fileService: FileService) {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.send(buffer);
     } catch (err: any) {
-      const status = err.message.includes('Access denied') ? 403 : 404;
+      const status = err instanceof StorageError ? err.status : err instanceof FilePolicyError ? 415 : 404;
       res.status(status).json({ error: err.message });
     }
   });

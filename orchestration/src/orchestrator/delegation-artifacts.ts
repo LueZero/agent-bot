@@ -1,88 +1,39 @@
-import path from 'node:path';
-import { createHash } from 'node:crypto';
-import { A2A_SHARED_SECRET, MAX_FILE_SIZE_BYTES } from '../config.js';
 import { sharedContainerPath, type FileService } from '../files/file-service.js';
-import { FilePolicyError } from '../files/file-policy.js';
 import type { A2ARequest, DelegationArtifact } from '../types.js';
-import { runnerAuthHeaders } from '../utils/runner-auth.js';
 import { StreamFailure } from '../utils/sse.js';
-import { fetchWithHeaderTimeout } from '../utils/request-lifecycle.js';
-import { parsePolicy } from '../utils/execution-policy.js';
 
-export async function receiveArtifacts(
-  files: FileService,
-  req: A2ARequest,
-  endpoint: string,
-  paths: string[],
-  remoteArtifacts: DelegationArtifact[] | undefined,
-  signal: AbortSignal,
-): Promise<DelegationArtifact[]> {
-  const artifacts: DelegationArtifact[] = [];
-  const inputs = remoteArtifacts ?? paths.map(sourcePath => ({ sourcePath, fileId: '' }));
-  if (inputs.length > 8) throw new StreamFailure('ARTIFACT_FAILED', 'At most eight artifacts may be returned per delegation');
-  for (const input of inputs) {
-    const relative = input.sourcePath.replace(/\\/g, '/');
-    if (!relative || relative.startsWith('/') || /^[A-Za-z]:/.test(relative)
-      || relative.split('/').some(part => part === '..' || !part)) {
-      throw new StreamFailure('ARTIFACT_FAILED', 'Artifact must be an exact workspace-relative file path');
-    }
-    const headers = remoteArtifacts
-      ? { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': req.forwardedUserId! }
-      : runnerAuthHeaders();
-    const url = remoteArtifacts
-      ? `${endpoint}/api/files/${encodeURIComponent(input.fileId)}`
-      : `${endpoint}/sessions/${req.childSessionId}/workspace/${relative.split('/').map(encodeURIComponent).join('/')}`;
-    const response = await fetchWithHeaderTimeout(url, { headers, size: MAX_FILE_SIZE_BYTES }, signal, req.executionPolicy ? parsePolicy(req.executionPolicy).connectTimeoutMs : undefined);
-    if (!response.ok) throw new StreamFailure('ARTIFACT_FAILED', `Artifact download failed: HTTP ${response.status} (${relative})`);
-    const buffer = Buffer.from(await response.arrayBuffer());
-    const sha256 = createHash('sha256').update(buffer).digest('hex');
-    if ('sha256' in input && input.sha256 !== sha256) throw new StreamFailure('ARTIFACT_FAILED', `Artifact checksum mismatch: ${relative}`);
-    const record = await files.saveFile({
-      buffer,
-      originalName: 'originalName' in input ? String(input.originalName) : path.posix.basename(relative),
-      mimeType: response.headers.get('content-type') ?? 'application/octet-stream',
-      uploadedBy: req.forwardedUserId!,
-      accessSessions: [req.fromSessionId, req.childSessionId!],
-      sessionBound: true,
-      source: { sessionId: req.childSessionId!, runId: req.runId!, agentId: req.toAgentId, path: relative },
-    }).catch((error: unknown) => {
-      if (error instanceof FilePolicyError) throw new StreamFailure('ARTIFACT_FAILED', `${error.message} (${relative})`);
-      throw error;
-    });
-    artifacts.push({
-      fileId: record.fileId, originalName: record.originalName, mimeType: record.mimeType,
-      sizeBytes: record.sizeBytes, sha256, containerPath: sharedContainerPath(record.storagePath), sourcePath: relative,
-    });
+/** Resolve completed files already in the common share. No Runner download or content copy. */
+export async function receiveArtifacts(files: FileService, req: A2ARequest, _endpoint: string,
+  paths: string[], remoteArtifacts: DelegationArtifact[] | undefined, signal: AbortSignal): Promise<DelegationArtifact[]> {
+  const inputs = [...new Set(remoteArtifacts?.map(file => file.sourcePath) ?? paths)];
+  if (inputs.length > 8) throw new StreamFailure('ARTIFACT_FAILED', 'At most eight artifacts may be returned');
+  const userId = req.storageBinding?.storageUserId ?? req.forwardedUserId;
+  if (!userId) throw new StreamFailure('ARTIFACT_FAILED', 'Storage owner is missing');
+  const result: DelegationArtifact[] = [];
+  for (const relative of inputs) {
+    signal.throwIfAborted();
+    const record = await files.describePath(relative, userId, true);
+    const expected = remoteArtifacts?.find(file => file.sourcePath === relative)?.sha256;
+    if (expected && expected !== record.sha256) throw new StreamFailure('ARTIFACT_FAILED', 'Artifact checksum mismatch');
+    result.push({ fileId: record.fileId, originalName: record.originalName, mimeType: record.mimeType,
+      sizeBytes: record.sizeBytes, sha256: record.sha256!, containerPath: sharedContainerPath(record.storagePath), sourcePath: record.relativePath! });
   }
-  return artifacts;
+  return result;
 }
-
-export function rewriteArtifactCards(text: string, req: A2ARequest, artifacts: DelegationArtifact[]): string {
-  return text.replace(/```file-card\s*\n([\s\S]*?)\n```/g, (block: string, json: string) => {
-    let card: Record<string, unknown>;
+export function rewriteArtifactCards(text: string, _req: A2ARequest, artifacts: DelegationArtifact[]): string {
+  return text.replace(/```file-card\s*\n([\s\S]*?)\n```/g, (block, json) => {
     try {
-      card = JSON.parse(json);
-    } catch {
-      console.warn('[artifacts] Unable to rewrite an invalid file-card');
-      return block;
-    }
-    if (!card || typeof card.relativePath !== 'string') return block;
-    const file = artifacts.find(artifact => artifact.sourcePath === String(card.relativePath).replace(/\\/g, '/'));
-    if (!file) return block;
-    return '```file-card\n' + JSON.stringify({
-      ...card, downloadPath: `/api/sessions/${encodeURIComponent(req.fromSessionId)}/files/${encodeURIComponent(file.fileId)}`,
-    }) + '\n```';
+      const card = JSON.parse(json);
+      const artifact = artifacts.find(file => file.sourcePath === card.relativePath);
+      return artifact ? '```file-card\n' + JSON.stringify({ ...card, downloadPath: '/api/files/' + artifact.fileId }) + '\n```' : block;
+    } catch { return block; }
   });
 }
-
-export function artifactHandoff(req: A2ARequest, artifacts: DelegationArtifact[]): string {
+export function artifactHandoff(_req: A2ARequest, artifacts: DelegationArtifact[]): string {
   if (!artifacts.length) return '';
-  return '\n\n[Delivered artifacts]\n' + artifacts.map(file => {
-    const downloadPath = `/api/sessions/${encodeURIComponent(req.fromSessionId)}/files/${encodeURIComponent(file.fileId)}`;
-    return `${file.originalName}: fileId=${file.fileId}; read_shared_file path=${file.containerPath}; sha256=${file.sha256}\n`
-      + '```file-card\n' + JSON.stringify({
-        name: file.originalName, relativePath: file.sourcePath, mimeType: file.mimeType,
-        sizeBytes: file.sizeBytes, downloadPath,
-      }) + '\n```';
-  }).join('\n');
+  return '\n\n[Delivered artifacts]\n' + artifacts.map(file =>
+    file.originalName + ': path=' + file.containerPath + '; sha256=' + file.sha256 + '\n```file-card\n' + JSON.stringify({
+      name: file.originalName, relativePath: file.sourcePath, mimeType: file.mimeType,
+      sizeBytes: file.sizeBytes, downloadPath: '/api/files/' + file.fileId,
+    }) + '\n```').join('\n');
 }

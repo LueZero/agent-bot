@@ -1,4 +1,4 @@
-// Shared helpers and configuration for the two-node end-to-end suite (see docs/requirements/00001/TEST-REPORT.md).
+// Shared helpers and configuration for the two-node end-to-end suite (see docs/DEPLOYMENT.md; both nodes use the same FILE_ROOT share).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -18,7 +18,7 @@ export const NODEB_DIR = process.env.NODEB_DIR ?? path.join(os.tmpdir(), 'pi-e2e
 /** Docker container that runs Node B's worker Runner. */
 export const NODEB_RUNNER = process.env.NODEB_RUNNER_CONTAINER ?? 'agent-nodeb-worker';
 /** Runner ports probed by the authentication case (Node A Runners and Node B's worker). */
-export const RUNNER_PORTS = (process.env.E2E_RUNNER_PORTS ?? '8001,8002,10108').split(',').map(Number);
+export const RUNNER_PORTS = (process.env.E2E_RUNNER_PORTS ?? '8001,10108').split(',').map(Number);
 
 function requiredEnv(name, meaning) {
   const value = process.env[name]?.trim();
@@ -32,7 +32,7 @@ function requiredEnv(name, meaning) {
  */
 export const AGENTS = {
   get local() { return requiredEnv('E2E_LOCAL_WORKER', 'ID of a worker agent hosted by Node A'); },
-  get remote() { return requiredEnv('E2E_REMOTE_WORKER', 'ID of the worker agent hosted by Node B (routed via remoteOrchestrator on Node A)'); },
+  get remote() { return requiredEnv('E2E_REMOTE_WORKER', 'ID of the worker agent hosted by Node B (registered on Node A with a2a.cardUrl)'); },
 };
 
 export async function api(node, p, { method = 'GET', body, headers = {}, raw = false, timeout = 60000, auth = true } = {}) {

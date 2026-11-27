@@ -17,12 +17,9 @@ export const MEMBER_JWT_SECRET = process.env.MEMBER_JWT_SECRET ?? JWT_SECRET;
 export const API_KEY = process.env.API_KEY ?? '';
 
 // ── File sharing ───────────────────────────────────────────────────────────
-// 上傳檔案存放於 data/workspace/uploads/<userId>/<fileId>_<name>
-// Agent 容器透過 /shared 目錄以唯讀方式存取
-export const UPLOAD_ROOT = path.resolve(
-  PROJECT_ROOT,
-  process.env.UPLOAD_ROOT ?? 'data/workspace/uploads',
-);
+// All file content lives in the same user-scoped mounted share.
+export const FILE_ROOT = path.resolve(PROJECT_ROOT, process.env.FILE_ROOT ?? 'data/agent-data');
+export const STORAGE_DOMAIN_ID = process.env.STORAGE_DOMAIN_ID ?? 'shared-main';
 export const MAX_FILE_SIZE_BYTES = parseInt(
   process.env.MAX_FILE_SIZE_MB ?? '10',
   10,
@@ -82,32 +79,22 @@ export function assertProductionSecrets(): void {
   console.log('[SECURITY] 生產環境密鑰驗證通過');
 }
 
-// 遠端 orchestrator 節點（逗號分隔的 URL）
-export const REMOTE_ORCHESTRATORS: string[] = (
-  process.env.REMOTE_ORCHESTRATORS ?? ''
-)
-  .split(',')
-  .map((s) => s.trim())
-  .filter(Boolean);
-
 // ── pi agent config dir ────────────────────────────────────────────────────
 // Inside container, pi agent dir lives at /agent-config (mounted per agent type)
 export const CONTAINER_AGENT_CONFIG_DIR = '/agent-config';
-// Inside container, shared files are mounted at /shared
-export const CONTAINER_SHARED_DIR = '/shared';
+// Root visible to Runner; override when Orchestrator runs directly on the host.
+export const CONTAINER_FILE_ROOT = process.env.CONTAINER_FILE_ROOT ?? FILE_ROOT;
 // Inside container, per-session pi session dir
 export const CONTAINER_SESSION_DIR = '/sessions';
-// Inside container, workspace dir
-export const CONTAINER_WORKSPACE_DIR = '/workspace';
 
 // ── PostgreSQL (Scheduler) ──────────────────────────────────────────────────
-// 比照 api-main 使用分離的 DB_* 環境變數
+// 使用分離的 DB_* 環境變數
 export const PG_CONFIG = {
-  host:     process.env.DB_HOST     ?? '192.168.71.29',
+  host:     process.env.DB_HOST     ?? 'localhost',
   port:     parseInt(process.env.DB_PORT ?? '5432', 10),
   user:     process.env.DB_USER     ?? 'postgres',
-  password: process.env.DB_PASSWORD ?? 'postgres',
-  database: process.env.DB_NAME     ?? 'xxx',
+  password: process.env.DB_PASSWORD ?? '',
+  database: process.env.DB_NAME ?? 'agent-bot',
 };
 // DB_HOST 若明確設定才啟用排程器（避免開發環境誤連）
 export const PG_ENABLED = !!process.env.DB_HOST;

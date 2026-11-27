@@ -13,13 +13,13 @@
 
 ## 功能
 
-- **多使用者隔離** — JWT 鑑權，每位使用者僅能存取自己的對話與工作目錄
+- **多使用者管理** — JWT 鑑權，對話與檔案 API 按登入者檢查歸屬；Agent shell 的共用掛載邊界見安全文件
 - **多代理人** — 多個 Docker 容器代理人並行，各自獨立，可動態新增
 - **Agent-to-Agent（A2A）協作** — 代理人可將子任務委派給本機或跨主機的其他代理人
 - **子代理人（Subagent）** — 同容器內 spawn 角色進程（規劃師、偵察員）分工執行
 - **跨主機部署** — 透過統一 Orchestrator 代理，使用者感受不到代理人部署位置的差異
 - **即時串流（SSE）** — 思考過程與工具呼叫即時顯示，不需等全部完成
-- **檔案管理** — Session-bound 上傳、跨主機傳遞、工作區產出下載
+- **檔案管理** — 同一 SMB 使用者目錄，上傳與產出共用，本機／跨主機 A2A 傳遞檔案參照
 - **對話壓縮** — 自動 / 手動壓縮長對話 context，兼容各模型視窗限制
 - **會話洞察** — AI 自動分析多代理人對話，產生結構化洞察並可公開至排行榜
 - **多 LLM Provider** — GitHub Copilot、OpenAI、Anthropic、Gemini、Groq、DeepSeek、xAI，以及 Ollama / vLLM / LM Studio 地端模型
@@ -80,10 +80,12 @@ cd ../web && npm install
 
 ### 開發模式
 
+先將 `orchestration/.env` 的 `ORCHESTRATOR_URL` 設為 `http://host.docker.internal:9000`、`CONTAINER_FILE_ROOT=/agent-data`，讓容器內 Runner 連回主機 Orchestrator。Linux 的連線方式見部署文件。
+
 分三個終端分別執行：
 
 ```bash
-cd orchestration && npm run dev   # Orchestrator :9000
+cd orchestration && npm run storage:init -- --root ./data/agent-data --domain shared-main && npm run dev   # Orchestrator :9000
 cd api && npm run dev             # Member API :8000
 cd web && npm run dev             # Web :5174
 ```
@@ -98,7 +100,10 @@ cd orchestration
 # 建置共用基礎映像（首次或 Dockerfile 變更後執行）
 npm run build:agent-base
 
-# 啟動所有服務
+# 新的共用目錄初始化一次；既有分享及遠端節點不必重做
+npm run storage:init -- --root ./data/agent-data --domain shared-main
+
+# 啟動所有服務（ORCHESTRATOR_URL 使用 .env.example 的容器預設值）
 docker compose up -d
 
 # 停止
@@ -111,7 +116,7 @@ docker compose down
 
 1. 建立 `orchestration/agents/<id>/agent.json`（模型、工具、endpoint）
 2. 建立 `orchestration/agents/<id>/AGENTS.md`（系統提示）
-3. 建立 `orchestration/agents/<id>/Dockerfile`（`FROM agent-bot-base:latest`）
+3. 建立 `orchestration/agents/<id>/Dockerfile`（`FROM agent-base:latest`）
 4. 在 `docker-compose.yml` 複製 `agent-main` 服務區塊，修改 `AGENT_ID` 與 host port
 5. 重啟 Orchestrator — 自動掃描並載入，無需其他設定
 
@@ -125,7 +130,8 @@ docker compose down
   "model": "gpt-4o",
   "contextWindow": 128000,
   "maxTokens": 4096,
-  "tools": ["read", "write", "bash", "grep", "find", "ls", "delegate_agent"],
+  "tools": ["read", "write", "bash", "grep", "find", "ls"],
+  "delegation": { "enabled": true, "maxParallel": 2 },
   "a2aEnabled": true
 }
 ```
@@ -148,7 +154,10 @@ docker compose down
 
 | 文件 | 說明 |
 |------|------|
-| [orchestration/docs/ARCHITECTURE.md](orchestration/docs/ARCHITECTURE.md) | 完整架構、API 路由、環境變數參考 |
+| [orchestration/docs/ARCHITECTURE.md](orchestration/docs/ARCHITECTURE.md) | 對話流程、檔案與對話管理、日誌 |
+| [orchestration/docs/DEPLOYMENT.md](orchestration/docs/DEPLOYMENT.md) | 本機／遠端 SMB 配置與部署 |
+| [orchestration/docs/A2A.md](orchestration/docs/A2A.md) | Card、Task、遠端對話及委派 |
+| [orchestration/docs/pi-agent-design/README.md](orchestration/docs/pi-agent-design/README.md) | SDK 使用、教材對照與後續設計 |
 | [orchestration/docs/AGENT.md](orchestration/docs/AGENT.md) | 代理人配置、模型設定、自訂工具與技能 |
 | [orchestration/docs/SECURITY.md](orchestration/docs/SECURITY.md) | 威脅模型、防禦架構、生產部署要求 |
 | [orchestration/docs/SUBAGENT.md](orchestration/docs/SUBAGENT.md) | 子代理人機制與定義格式 |

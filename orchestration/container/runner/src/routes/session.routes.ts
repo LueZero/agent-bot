@@ -16,7 +16,8 @@ import fs from 'fs/promises';
 import path from 'path';
 import { cleanupSessionResources } from '@earendil-works/pi-ai';
 
-import { AGENT_ID, SESSIONS_DIR, WORKSPACE_BASE } from '../config.js';
+import { AGENT_ID, SESSIONS_DIR, FILE_ROOT, STORAGE_DOMAIN_ID } from '../config.js';
+import { assertStorageRoot } from '../shared-storage.js';
 import { storageProbe } from '../utils/storage-probe.js';
 import { agentLog } from '../logger.js';
 import {
@@ -27,9 +28,14 @@ import { promptAborters, promptProcessingLock } from '../services/prompt-lock.se
 import { loadSessionHistory } from '../services/session-history.service.js';
 import { isValidSessionId } from '../utils/session-id.js';
 import { getPromptExecution, readPromptExecution, RUN_ID_PATTERN } from '../services/prompt-execution.service.js';
+import { SessionTombstones } from '../utils/session-tombstones.js';
 
-export function createSessionRouter(): express.Router {
+export function createSessionRouter(options: {
+  cleanupA2ATasks?: (sessionId: string, sessionOwner?: string) => Promise<void>;
+  tombstones?: SessionTombstones;
+} = {}): express.Router {
   const router = express.Router();
+  const tombstones = options.tombstones ?? new SessionTombstones(path.join(SESSIONS_DIR, 'deleted-sessions.log'));
   // A slow create can outlive the Orchestrator's connect timeout; its compensating
   // DELETE (or a retried POST) must wait for it, otherwise the session is recreated after deletion.
   const creating = new Map<string, Promise<unknown>>();
@@ -37,18 +43,6 @@ export function createSessionRouter(): express.Router {
   // The compensating DELETE can also be handled before a delayed POST reaches this router
   // (two sockets, no ordering guarantee). Remember such IDs so the late POST cannot recreate them;
   // session IDs are never reused after deletion, so refusing them is safe.
-  const deletedBeforeCreate = new Map<string, number>();
-  const TOMBSTONE_MS = 10 * 60_000;
-  const tombstoned = (sessionId: string) => {
-    const at = deletedBeforeCreate.get(sessionId);
-    if (at !== undefined && Date.now() - at > TOMBSTONE_MS) deletedBeforeCreate.delete(sessionId);
-    return deletedBeforeCreate.has(sessionId);
-  };
-  const tombstone = (sessionId: string) => {
-    const now = Date.now();
-    for (const [id, at] of deletedBeforeCreate) if (now - at > TOMBSTONE_MS) deletedBeforeCreate.delete(id);
-    deletedBeforeCreate.set(sessionId, now);
-  };
   router.get('/runtime-policy', async (_req, res) => {
     try { res.json(await resolveExecutionPolicy()); }
     catch (error) {
@@ -58,10 +52,10 @@ export function createSessionRouter(): express.Router {
   });
 
   // GET /health
-  const storageHealthy = storageProbe([SESSIONS_DIR, WORKSPACE_BASE]);
+  const storageHealthy = storageProbe([SESSIONS_DIR, FILE_ROOT], 5000, [FILE_ROOT]);
   router.get('/health', async (_req, res) => {
     // Session history and workspaces must be writable, otherwise every prompt would fail after admission.
-    if (!await storageHealthy()) {
+    if (!await assertStorageRoot(FILE_ROOT, STORAGE_DOMAIN_ID).then(() => storageHealthy()).catch(() => false)) {
       return res.status(503).json({ ok: false, code: 'STORAGE_UNAVAILABLE', agentId: AGENT_ID });
     }
     res.json({ ok: true, agentId: AGENT_ID, sessions: sessionCount(), uptime: process.uptime() });
@@ -70,37 +64,46 @@ export function createSessionRouter(): express.Router {
   // POST /sessions
   router.post('/sessions', async (req, res) => {
     const {
-      sessionId, userId = 'anonymous', mode = 'direct', parentSessionId, parentAgentId,
+      sessionId, userId = 'anonymous', mode = 'direct', parentSessionId, parentAgentId, storageBinding,
     } = req.body as {
-      sessionId: string; userId?: string; mode?: 'direct' | 'delegated' | 'legacy';
+      sessionId: string; userId?: string; mode?: 'direct' | 'delegated' | 'legacy' | 'a2a';
       parentSessionId?: string; parentAgentId?: string;
+      storageBinding?: import('../shared-storage.js').StorageBinding;
     };
     if (!sessionId || !isValidSessionId(sessionId)) return res.status(400).json({ error: 'Valid sessionId required' });
-    if (mode !== 'direct' && mode !== 'delegated' && mode !== 'legacy') {
+    if (mode !== 'direct' && mode !== 'delegated' && mode !== 'legacy' && mode !== 'a2a') {
       return res.status(400).json({ error: 'Invalid session mode' });
     }
     if (parentSessionId && !isValidSessionId(parentSessionId)) {
       return res.status(400).json({ error: 'Invalid parentSessionId' });
     }
-    await settled(sessionId);
-    if (tombstoned(sessionId)) {
+    try {
+      await tombstones.ready;
+      await settled(sessionId);
+    } catch (error) {
+      agentLog('ERROR', sessionId, `session:create tombstone load failed ${error}`);
+      return res.status(500).json({ error: 'Unable to verify Session deletion state', code: 'TOMBSTONE_UNAVAILABLE' });
+    }
+    if (tombstones.has(sessionId)) {
       return res.status(409).json({ error: 'Session was deleted before it was created', code: 'SESSION_DELETED' });
     }
     if (hasSession(sessionId)) {
       const existing = getSession(sessionId)!;
       if (existing.userId !== userId || existing.mode !== mode
+        || (existing.storageUserId ?? existing.userId) !== (storageBinding?.storageUserId ?? userId)
+        || (storageBinding && storageBinding.storageDomainId !== STORAGE_DOMAIN_ID)
         || existing.parentSessionId !== parentSessionId || existing.parentAgentId !== parentAgentId) {
         return res.status(409).json({ error: 'Session identity or mode does not match', code: 'SESSION_IDENTITY_CONFLICT' });
       }
       return res.json({ sessionId, status: 'existing' });
     }
-    const pending = createSession(sessionId, userId, { mode, parentSessionId, parentAgentId });
+    const pending = createSession(sessionId, userId, { mode, parentSessionId, parentAgentId, storageBinding });
     creating.set(sessionId, pending);
     try {
       await pending;
       res.json({ sessionId, agentId: AGENT_ID, status: 'created' });
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      res.status(err.status ?? 500).json({ error: err.message, code: err.code });
     } finally {
       if (creating.get(sessionId) === pending) creating.delete(sessionId);
     }
@@ -110,8 +113,14 @@ export function createSessionRouter(): express.Router {
   router.delete('/sessions/:sessionId', async (req, res) => {
     const { sessionId } = req.params;
     if (!isValidSessionId(sessionId)) return res.status(400).json({ error: 'Invalid session ID' });
-    await settled(sessionId);
-    if (!hasSession(sessionId)) tombstone(sessionId);
+    try {
+      await tombstones.ready;
+      await tombstones.add(sessionId);
+      await settled(sessionId);
+    } catch (error) {
+      agentLog('ERROR', sessionId, `session:delete tombstone failed ${error}`);
+      return res.status(500).json({ error: 'Unable to persist Session deletion state', code: 'TOMBSTONE_UNAVAILABLE' });
+    }
     const execution = getPromptExecution(sessionId);
     const abortPrompt = promptAborters.get(sessionId);
     if (execution) {
@@ -129,7 +138,22 @@ export function createSessionRouter(): express.Router {
         return res.status(500).json({ error: 'Unable to stop active run', code: 'STOP_UNCONFIRMED' });
       }
     }
-    try { cleanupSessionResources(sessionId); } catch { /* ignore */ }
+    try {
+      let owner = getSession(sessionId)?.userId;
+      if (!owner) {
+        try {
+          const metadata = JSON.parse(await fs.readFile(path.join(SESSIONS_DIR, sessionId, sessionId + '.meta.json'), 'utf8'));
+          if (typeof metadata.userId === 'string' && metadata.userId) owner = metadata.userId;
+        } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      }
+      await options.cleanupA2ATasks?.(sessionId, owner);
+    } catch (error) {
+      agentLog('ERROR', sessionId, `session:delete A2A task cleanup failed ${error}`);
+      return res.status(500).json({ error: 'Unable to clean A2A tasks', code: 'TASK_CLEANUP_FAILED' });
+    }
+    try { cleanupSessionResources(sessionId); } catch (error) {
+      agentLog('WARN', sessionId, `session:delete resource cleanup failed ${error}`);
+    }
     deleteSession(sessionId);
     // {SESSIONS_DIR}/{sessionId}/ 包含 JSONL、meta、subagent-runs、run session 目錄，一次清除
     await fs.rm(path.join(SESSIONS_DIR, sessionId), { recursive: true, force: true });

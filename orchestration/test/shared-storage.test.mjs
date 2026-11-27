@@ -1,0 +1,108 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { once } from 'node:events';
+import express from 'express';
+import { FileService } from '../src/files/file-service.ts';
+import { buildFilesRouter } from '../src/routes/files.ts';
+import { receiveArtifacts } from '../src/orchestrator/delegation-artifacts.ts';
+import { initializeStorageRoot, assertStorageRoot, storageUserRoot, resolveStoragePath, relativeFilePath,
+  issueStorageGrant, verifyStorageGrant, fileIdForPath, pathForFileId, safeUserId } from '../src/files/shared-storage.ts';
+
+async function fixture(t) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'shared-files-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await initializeStorageRoot(root, 'shared-main');
+  return { root, files: new FileService(root) };
+}
+test('storage is explicitly provisioned and a missing share is never recreated', async t => {
+  const { root } = await fixture(t);
+  const absent = path.join(root, 'absent');
+  await assert.rejects(assertStorageRoot(absent, 'shared-main'), { code: 'STORAGE_UNAVAILABLE' });
+  await assert.rejects(fs.stat(absent), { code: 'ENOENT' });
+  await assert.rejects(assertStorageRoot(root, 'another-share'), { code: 'STORAGE_UNAVAILABLE' });
+  await fs.unlink(path.join(root, '.agent-storage.json'));
+  await assert.rejects(storageUserRoot(root, 'shared-main', 'u1'), { code: 'STORAGE_UNAVAILABLE' });
+  await assert.rejects(fs.stat(path.join(root, 'u1')), { code: 'ENOENT' });
+});
+test('uploads and direct Agent output are visible across nodes without an index or copies', async t => {
+  const { root, files } = await fixture(t);
+  const peer = new FileService(root);
+  const upload = await files.saveFile({ uploadedBy: 'u1', originalName: '資料.csv', buffer: Buffer.from('a,b\n1,2') });
+  assert.equal(upload.relativePath, '資料.csv');
+  assert.deepEqual((await peer.readFile(upload.fileId, 'u1')).buffer, Buffer.from('a,b\n1,2'));
+  const user = await storageUserRoot(root, 'shared-main', 'u1');
+  await fs.mkdir(path.join(user, 'reports'));
+  await fs.writeFile(path.join(user, 'reports', 'result.txt'), 'agent result');
+  assert.deepEqual(new Set((await files.listByUser('u1')).map(f => f.relativePath)), new Set(['資料.csv', 'reports/result.txt']));
+  const artifacts = await receiveArtifacts(peer, { forwardedUserId: 'u1', storageBinding: { storageDomainId: 'shared-main', storageUserId: 'u1' } }, 'http://127.0.0.1:1', ['reports/result.txt'], undefined, new AbortController().signal);
+  assert.equal(artifacts[0].sourcePath, 'reports/result.txt');
+  assert.equal(await files.releaseSessions(() => false), 0);
+  assert.equal((await peer.listByUser('u1')).length, 2);
+  assert.deepEqual(await fs.readdir(root), ['.agent-storage.json', 'u1']);
+  assert.deepEqual((await fs.readdir(user)).sort(), ['reports', '資料.csv'].sort());
+  await assert.rejects(files.readFile(upload.fileId, 'u2'), { code: 'ENOENT' });
+});
+test('uploads reject collisions, validate paths, and never follow source or user links', async t => {
+  const { root, files } = await fixture(t);
+  const save = () => files.saveFile({ uploadedBy: 'u1', originalName: 'same.txt', buffer: Buffer.from('original') });
+  const attempts = await Promise.allSettled([save(), save()]);
+  assert.equal(attempts.filter(r => r.status === 'fulfilled').length, 1);
+  assert.equal(attempts.filter(r => r.status === 'rejected')[0].reason.code, 'FILE_CONFLICT');
+  for (const invalid of ['../x', '/x', 'C:\\x', '..\\x', 'a/../b', 'a//b', 'a/.. /b', 'a:b']) assert.throws(() => relativeFilePath(invalid));
+  const user = await storageUserRoot(root, 'shared-main', 'u1');
+  const other = await storageUserRoot(root, 'shared-main', 'u2');
+  await fs.writeFile(path.join(other, 'private.txt'), 'private');
+  try { await fs.symlink(other, path.join(user, 'linked'), process.platform === 'win32' ? 'junction' : 'dir'); }
+  catch (e) { if (e.code === 'EPERM') { t.diagnostic('Host forbids creating links; lexical path checks passed'); return; } throw e; }
+  await assert.rejects(resolveStoragePath(root, 'shared-main', 'u1', 'linked/private.txt'), { code: 'ACCESS_DENIED' });
+  await assert.rejects(files.saveFile({ uploadedBy: 'u1', originalName: 'x', relativePath: 'linked/new.txt', buffer: Buffer.from('x') }), { code: 'ACCESS_DENIED' });
+  assert.equal(safeUserId('a@b') === safeUserId('a_b'), false);
+  assert.notEqual(safeUserId('Alice').toLowerCase(), safeUserId('alice').toLowerCase());
+  assert.notEqual(safeUserId('CON'), 'CON');
+});
+test('references and signed storage grants bind domain, identity, context and target', () => {
+  const binding = { storageDomainId: 'shared-main', storageUserId: 'user@example.com' };
+  const token = issueStorageGrant(binding, 'ctx', 'worker', 'https://origin.example', Date.now() + 60_000, 'secret');
+  assert.deepEqual(verifyStorageGrant(token, 'ctx', 'worker', 'shared-main', 'secret'), binding);
+  for (const args of [['other', 'worker', 'shared-main', 'secret'], ['ctx', 'other', 'shared-main', 'secret'], ['ctx', 'worker', 'other', 'secret'], ['ctx', 'worker', 'shared-main', 'bad']]) assert.throws(() => verifyStorageGrant(token, ...args), { code: 'STORAGE_GRANT_INVALID' });
+  const id = fileIdForPath('報告/result.pdf', 'shared-main');
+  assert.equal(pathForFileId(id, 'shared-main'), '報告/result.pdf');
+  assert.throws(() => pathForFileId(id, 'other'), { code: 'STORAGE_DOMAIN_MISMATCH' });
+});
+test('file APIs upload, list direct Agent output, download without a Session and enforce ownership', async t => {
+  const { root, files } = await fixture(t);
+  const app = express(); app.use(express.json());
+  app.use((req, _res, next) => { req.auth = { userId: req.get('x-test-user') ?? 'u-api', roles: ['user'] }; next(); });
+  app.use('/api/files', buildFilesRouter(files));
+  const server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
+  t.after(() => new Promise(resolve => { server.closeAllConnections(); server.close(resolve); }));
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const form = new FormData(); form.append('file', new Blob(['uploaded']), 'input.txt');
+  const uploaded = await fetch(base + '/api/files/upload', { method: 'POST', body: form });
+  assert.equal(uploaded.status, 201);
+  const record = await uploaded.json();
+  assert.deepEqual(record.fileRef, { storageDomainId: 'shared-main', relativePath: 'input.txt' });
+  const user = await storageUserRoot(root, 'shared-main', 'u-api');
+  await fs.writeFile(path.join(user, 'report.txt'), 'generated');
+  const listing = await (await fetch(base + '/api/files')).json();
+  assert.equal(listing.length, 2);
+  const report = listing.find(f => f.relativePath === 'report.txt');
+  const result = await fetch(base + '/api/files/' + report.fileId);
+  assert.equal(result.status, 200); assert.equal(await result.text(), 'generated');
+  assert.match(result.headers.get('content-disposition'), /attachment/);
+  assert.equal((await fetch(base + '/api/files/' + report.fileId, { headers: { 'x-test-user': 'other' } })).status, 404);
+  const rename = await fetch(base + '/api/files/' + report.fileId, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ relativePath: 'renamed.txt' }) });
+  assert.equal(rename.status, 200);
+  assert.equal((await files.listByUser('u-api')).some(f => f.relativePath === 'renamed.txt'), true);
+});
+
+test('readiness checks never create a missing mount root', async t => {
+  const { root } = await fixture(t);
+  const { storageProbe } = await import('../src/utils/storage-probe.ts');
+  const missing = path.join(root, 'missing-share');
+  assert.equal(await storageProbe([missing], 0, [missing])(), false);
+  await assert.rejects(fs.stat(missing), { code: 'ENOENT' });
+});

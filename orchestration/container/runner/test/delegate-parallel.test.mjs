@@ -1,44 +1,33 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createServer } from 'node:http';
-import './helpers/test-env.mjs';
+import { startA2aTestServer } from './helpers/a2a-test-server.mjs';
 
-const sse = events => events.map(event => `data: ${JSON.stringify(event)}\n\n`).join('');
+const DELEGATION_EXTENSION = 'urn:iotbot:delegation:v1';
 const statusEvents = report => [
   { type: 'tool_start', toolName: 'delegate_status' },
   { type: 'tool_end', toolName: 'delegate_status', isError: false, details: { delegateStatus: report } },
 ];
 
-test('delegate_parallel fans out concurrently, aggregates results, and validates tasks', async () => {
+test('delegate_parallel fans out concurrently, aggregates results, and validates tasks', async t => {
   const { makeDelegateParallelTool, makeDelegateAgentTool, beginDelegationTurn } =
     await import('../dist/tools/delegate.js');
-  const { setOrchestratorUrl, AGENT_ID } = await import('../dist/config.js');
+  const { AGENT_ID } = await import('../dist/config.js');
   const { startPromptExecution } = await import('../dist/services/prompt-execution.service.js');
-  const execution = await startPromptExecution('parent-session', { runId: 'parallel-parent' });
 
-  const requests = [];
   let active = 0;
   let maxActive = 0;
   let expectedConcurrent = 1;
   const held = [];
   const releaseHeld = () => held.splice(0).forEach(release => release());
-
-  const server = createServer(async (req, res) => {
-    let body = '';
-    for await (const chunk of req) body += chunk;
-    const data = JSON.parse(body);
-    requests.push({ ...data, capability: req.headers['x-delegation-capability'] });
-
-    if (data.toAgentId === 'gamma') {
-      res.writeHead(429, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'limit reached', code: 'DELEGATION_LIMIT' }));
+  const { requests } = await startA2aTestServer(t, async ({ envelope, publish, complete, fail }) => {
+    if (envelope.toAgentId === 'gamma') {
+      fail('DELEGATION_LIMIT: limit reached');
       return;
     }
 
     active += 1;
     maxActive = Math.max(maxActive, active);
-    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-    res.write(sse([{ type: 'delegation_start' }]));
+    publish([{ type: 'delegation_start' }]);
     // Hold every stream until the expected number of calls overlap; a sequential
     // implementation would only ever reach one and fall through on the timeout.
     await new Promise(resolve => {
@@ -46,19 +35,19 @@ test('delegate_parallel fans out concurrently, aggregates results, and validates
       if (held.length >= expectedConcurrent) releaseHeld();
       setTimeout(resolve, 1500);
     });
-    const report = data.toAgentId === 'beta'
+    const report = envelope.toAgentId === 'beta'
       ? { status: 'needs_confirmation', summary: 'beta drafted a plan', remaining: 'beta needs approval' }
-      : { status: 'success', summary: `${data.toAgentId} done` };
-    res.end(sse([
-      { type: 'text_delta', delta: `result from ${data.toAgentId}` },
+      : { status: 'success', summary: `${envelope.toAgentId} done` };
+    publish([
+      { type: 'text_delta', delta: `result from ${envelope.toAgentId}` },
       ...statusEvents(report),
       { type: 'done' },
       { type: 'delegation_end' },
-    ]));
+    ]);
+    complete('');
     active -= 1;
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  setOrchestratorUrl(`http://127.0.0.1:${server.address().port}`);
+  const execution = await startPromptExecution('parent-session', { runId: 'parallel-parent' });
 
   const sessionId = 'parent-session';
   const capability = () => 'cap-token';
@@ -78,12 +67,13 @@ test('delegate_parallel fans out concurrently, aggregates results, and validates
     const text = result.content[0].text;
 
     assert.equal(maxActive, 2);
-    assert.deepEqual(requests.map(r => r.toAgentId).sort(), ['alpha', 'beta']);
+    assert.deepEqual(requests.map(r => r.message.metadata[DELEGATION_EXTENSION].toAgentId).sort(), ['alpha', 'beta']);
     for (const request of requests) {
+      const envelope = request.message.metadata[DELEGATION_EXTENSION];
       assert.equal(request.capability, 'cap-token');
-      assert.equal(request.fromAgentId, AGENT_ID);
-      assert.equal(request.fromSessionId, sessionId);
-      assert.match(request.prompt, /\[Delegation handoff protocol\]/);
+      assert.equal(envelope.fromAgentId, AGENT_ID);
+      assert.equal(envelope.fromSessionId, sessionId);
+      assert.match(envelope.prompt, /\[Delegation handoff protocol\]/);
     }
     assert.match(text, /## alpha — completed\nresult from alpha/);
     // The success summary is kept even when the delegated run also streamed text.
@@ -113,7 +103,7 @@ test('delegate_parallel fans out concurrently, aggregates results, and validates
         { toAgentId: 'gamma', prompt: 'task C' },
       ],
     });
-    assert.match(partial.content[0].text, /## gamma — failed\nDelegation failed: HTTP 429/);
+    assert.match(partial.content[0].text, /## gamma — failed\nDelegation failed: DELEGATION_LIMIT/);
     assert.equal(partial.details.isError, false);
     assert.equal(partial.details.requiresMainDecision, true);
     beginDelegationTurn(sessionId);
@@ -141,26 +131,18 @@ test('delegate_parallel fans out concurrently, aggregates results, and validates
     assert.equal(requests.length, 0);
     const self = await makeDelegateAgentTool(sessionId, capability).execute('self-child', { toAgentId: AGENT_ID, prompt: 'independent child session' });
     assert.equal(self.details.requiresMainDecision, false);
-    assert.equal(requests[0].toAgentId, AGENT_ID);
+    assert.equal(requests[0].message.metadata[DELEGATION_EXTENSION].toAgentId, AGENT_ID);
   } finally {
     await execution.finish();
-    setOrchestratorUrl('http://127.0.0.1:1');
     releaseHeld();
-    server.closeAllConnections?.();
-    await new Promise(resolve => server.close(resolve));
   }
 });
 
-test('delegate_agent progress keeps tool steps visible when the child streams blank text', async () => {
+test('delegate_agent progress keeps tool steps visible when the child streams blank text', async t => {
   const { makeDelegateAgentTool } = await import('../dist/tools/delegate.js');
-  const { setOrchestratorUrl } = await import('../dist/config.js');
-  const { startPromptExecution } = await import('../dist/services/prompt-execution.service.js');
   const sessionId = 'progress-session';
-  const execution = await startPromptExecution(sessionId, { runId: 'progress-parent' });
-  const server = createServer(async (req, res) => {
-    for await (const _ of req);
-    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-    res.end(sse([
+  await startA2aTestServer(t, async ({ publish, complete }) => {
+    publish([
       { type: 'delegation_start' },
       { type: 'model_retry', attempt: 1, maxAttempts: 3, message: 'Model server overloaded' },
       // Older Runners emitted agent_error before pi retried; it is not terminal.
@@ -174,10 +156,11 @@ test('delegate_agent progress keeps tool steps visible when the child streams bl
       { type: 'tool_end', toolName: 'delegate_status', toolCallId: 't2', isError: false, details: { delegateStatus: { status: 'success', summary: 'listed files' } } },
       { type: 'done' },
       { type: 'delegation_end' },
-    ]));
+    ]);
+    complete('workspace is empty');
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  setOrchestratorUrl(`http://127.0.0.1:${server.address().port}`);
+  const { startPromptExecution } = await import('../dist/services/prompt-execution.service.js');
+  const execution = await startPromptExecution(sessionId, { runId: 'progress-parent' });
   const updates = [];
   try {
     const outcome = await makeDelegateAgentTool(sessionId, () => 'cap-token')
@@ -193,31 +176,24 @@ test('delegate_agent progress keeps tool steps visible when the child streams bl
     assert.match(last, /workspace is empty$/);
   } finally {
     await execution.finish();
-    setOrchestratorUrl('http://127.0.0.1:1');
-    server.closeAllConnections?.();
-    await new Promise(resolve => server.close(resolve));
   }
 });
 
-test('delegate_agent tells the caller which changed files were not delivered', async () => {
+test('delegate_agent tells the caller which changed files were not delivered', async t => {
   const { makeDelegateAgentTool } = await import('../dist/tools/delegate.js');
-  const { setOrchestratorUrl } = await import('../dist/config.js');
-  const { startPromptExecution } = await import('../dist/services/prompt-execution.service.js');
   const sessionId = 'undelivered-session';
-  const execution = await startPromptExecution(sessionId, { runId: 'undelivered-parent' });
-  const server = createServer(async (req, res) => {
-    for await (const _ of req);
-    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-    res.end(sse([
+  await startA2aTestServer(t, async ({ publish, complete }) => {
+    publish([
       { type: 'delegation_start' },
       { type: 'text_delta', delta: 'wrote the report' },
       { type: 'tool_end', toolName: 'delegate_status', toolCallId: 't1', isError: false, details: { delegateStatus: { status: 'success', summary: 'done' } } },
       { type: 'done' },
       { type: 'delegation_end', undeliveredFiles: ['out/report.md', 42] },
-    ]));
+    ]);
+    complete('');
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  setOrchestratorUrl(`http://127.0.0.1:${server.address().port}`);
+  const { startPromptExecution } = await import('../dist/services/prompt-execution.service.js');
+  const execution = await startPromptExecution(sessionId, { runId: 'undelivered-parent' });
   try {
     const result = await makeDelegateAgentTool(sessionId, () => 'cap-token').execute('call-u', { toAgentId: 'alpha', prompt: 'write' });
     const text = result.content.map(part => part.text).join('');
@@ -225,8 +201,5 @@ test('delegate_agent tells the caller which changed files were not delivered', a
     assert.doesNotMatch(text, /42/);
   } finally {
     await execution.finish();
-    setOrchestratorUrl('http://127.0.0.1:1');
-    server.closeAllConnections?.();
-    await new Promise(resolve => server.close(resolve));
   }
 });

@@ -1,65 +1,25 @@
-# Ch.09 — Fork 與 Prompt Cache
+# Fork、對話分支與 Prompt Cache
 
-這篇說明「讓子代理人繼承父對話完整內容」（fork）這種做法，以及本平台目前為什麼沒有採用。適合在評估是否要讓子工作共用父對話、或想利用模型前綴快取的人。
+## 教材對照
 
-對照教材：*claude-code-from-source* Ch.09 Fork Agents。
+[教材第 09 章](https://github.com/alejandrobalderas/claude-code-from-source/blob/a6d5e452a8e0dd925c22c407c84611b1994562eb/book/ch09-fork-agents.md) 討論子工作繼承父上下文，並透過穩定的提示前綴降低重複請求成本。這與從任務說明建立獨立 child 是不同設計；成本是否下降取決於實際 Provider 快取與上下文大小。
 
-## 本篇重點
+## Pi SDK 提供什麼
 
-- **判定：未設計。**
-- 跨 Agent 委派一律送「全新的結構化任務說明」，不帶父對話；本機 subagent 依定義檔決定 context，範例設定為全新（`fresh`）。
-- 沒有父子前綴逐位元組相同的保證、沒有 fork 防遞迴規則，也沒有快取成本量測。
-- 建議先量測再決定；若收益不明，正式記錄為「不採用」。
-
-## 設計原則（教材）
-
-- Fork 子代理人繼承父層的 system prompt、工具、訊息與 context，重用逐位元組相同的快取前綴。
-- 只能在繼承的前綴之後附加內容，不能改動前綴。
-- 明確禁止遞迴 fork。
-- Fork 可從同步轉為背景，但需要獨立的生命週期。
-- Context 差異大、權限不同、或不需要父歷史時，不應 fork。
-- 是否 fork 依 token 與快取成本決定，而不是圖方便。
-
-## pi 框架提供什麼
-
-- `pi-subagents` 子代理人定義可設 `defaultContext`（例如 `fresh`）與 `inheritProjectContext`。
-- `inheritProjectContext: true` 只繼承專案層 context（例如 `AGENTS.md`），不等於完整的父對話前綴。
+0.79.10 的 `SessionManager` 有分支樹與 `forkFrom()`，`AgentSession.navigateTree()` 可在目前歷史檔切換有效分支；替換整個 Session 的 `fork()` 位於 `AgentSessionRuntime`。這些是歷史管理 API，不會自動替產品建立受管子工作、A2A Task 或快取命中保證。[SDK 使用](00-sdk-usage.md)說明 API 層級。
 
 ## 本平台怎麼用
 
-- 範例 `plan` 子代理人設 `defaultContext: fresh`。
-- 跨 Agent 委派由 `delegate_agent` 組出新的任務說明與交接規則，不保留父層的 API 請求前綴。這是刻意的「非 fork」模式：只傳必要資訊，避免洩漏無關的父 context。
-- 子代理人子程序以 `/agent-config/models.json` 解析模型；沒有提供時，Runner 依 `agent.json` 與父 Session 的有效 context 上限自動產生（見 [SUBAGENT.md](../SUBAGENT.md)）。範例協調者 `main` 自帶的 `models.json` 宣告 24576／4096，比父 Session 保守。
+Runner 以 `SessionManager.open()` 保存／恢復自己的 JSONL；Context overflow 失敗回合可回捲有效分支。A2A 委派 child 從明確任務與授權附件開始，同一父 Session 對同一 Agent 的後續委派會沿用該 child 歷史，但不自動複製父對話。`pi-subagents` 的 context 繼承依插件與定義控制，也不等同教材的穩定前綴 fork。
 
-## 限制與待補
+目前沒有對外的 fork endpoint、前台操作、父歷史快照契約或快取共享策略；狀態為**待設計**，不應把 SDK 已有 `fork` 視為平台已完成此能力。
 
-- 沒有 fork context 快照與父子訊息身分。
-- 沒有穩定 prompt 前綴逐位元組相同的測試。
-- 沒有平台層的遞迴 fork 防護規則。
-- 沒有子代理人的 cacheRead／cacheWrite 成本追蹤。
-- 沒有「同步轉背景」與父層取消關係的明確契約。
-- 沒有「何時用 fresh、inherit、fork」的路由政策。
+## 後續改善與驗收
 
-## 建議方向與驗收
+- 先定義用途：使用者另開分支，或 Agent 建立受管子工作；兩者的所有權、父子刪除及結果交接分開處理。
+- 明確選擇可繼承的訊息、工具結果、附件與角色指示；重驗證同一使用者及儲存綁定，保留現行 delegated 工具限制。
+- 若採 `AgentSessionRuntime`，替換後重綁事件與 extension，不能沿用舊 Session 訂閱。
+- 量測實際 token、cacheRead、延遲與費用，再決定是否值得繼承大段歷史；不要為快取省略授權限制。
+- 驗收父子歷史互不覆寫、跨使用者拒絕、取消／刪除連動及不同 Provider 的快取行為。
 
-目前地端模型的快取能力與成本都沒有量測，因此不應直接照搬 fork。先量測：
-
-1. 模型伺服器是否支援前綴快取；
-2. 父 context 平均大小，以及子工作實際需要的比例；
-3. 快取命中對延遲與 GPU KV cache 的實際收益；
-4. fork 對資料最小化與權限隔離的負面影響。
-
-若收益不明，可用正式決策記錄：「跨 Agent 委派一律使用全新的結構化交接；本機 subagent 只在明確需要時繼承」，並把 fork 標為不採用。
-
-若決定採用，驗收：
-
-- Fork 前後的穩定前綴逐位元組相同。
-- 子代理人不可再 fork，除非設定明確允許且有深度上限。
-- Fork 子代理人的工具與權限不可超過父層。
-- 指標可比較 fresh 與 fork 的延遲、快取 token 與總成本。
-
-## 相關文件
-
-- [Ch.08 子代理人](08-sub-agents.md)：委派與 subagent
-- [Ch.17 效能與容量](17-performance.md)：context 與快取成本
-- [SUBAGENT.md](../SUBAGENT.md)：子代理人定義與 `models.json`
+相關文件：[子代理人](08-sub-agents.md)、[狀態](03-state.md)、[模型容量](17-performance.md)。

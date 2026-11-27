@@ -10,15 +10,27 @@
 import fs from 'fs/promises';
 import { existsSync, watch as fsWatch, type FSWatcher } from 'fs';
 import path from 'path';
-import { AGENTS_DIR, ORCHESTRATOR_BASE_URL } from '../config.js';
+import { AGENTS_DIR } from '../config.js';
 import type { AgentDefinition } from '../types.js';
 
-function isSameOrchestrator(target: string, local: string): boolean {
-  if (!URL.canParse(target) || !URL.canParse(local)) return false;
-  const a = new URL(target);
-  const b = new URL(local);
-  const port = (url: URL) => url.port || (url.protocol === 'https:' ? '443' : '80');
-  return a.hostname === b.hostname && port(a) === port(b);
+const LOOPBACK = ['localhost', '127.0.0.1', '[::1]'];
+
+/**
+ * A Catalog entry is either local (`endpoint`: direct SSE chat, delegation reads the endpoint Card) or remote
+ * (`a2a.cardUrl` only: chat and delegation both use A2A). Returns why a definition cannot be loaded.
+ */
+export function catalogError(def: Record<string, unknown>): string | undefined {
+  if ('remoteOrchestrator' in def || 'remoteAgentId' in def) {
+    return 'remoteOrchestrator/remoteAgentId were removed; register the remote agent with a2a.cardUrl only';
+  }
+  const cardUrl = (def.a2a as { cardUrl?: unknown } | undefined)?.cardUrl;
+  if (def.endpoint !== undefined && cardUrl !== undefined) {
+    return 'endpoint (local agent) and a2a.cardUrl (remote agent) are mutually exclusive';
+  }
+  if (cardUrl !== undefined && (typeof cardUrl !== 'string' || !URL.canParse(cardUrl) || !/^https?:$/.test(new URL(cardUrl).protocol))) {
+    return 'a2a.cardUrl must be an absolute HTTP(S) URL';
+  }
+  return undefined;
 }
 
 export class AgentRegistry {
@@ -26,7 +38,6 @@ export class AgentRegistry {
   private _watcher: FSWatcher | null = null;
   constructor(
     private readonly agentsDir = AGENTS_DIR,
-    private readonly orchestratorUrl = ORCHESTRATOR_BASE_URL,
     private readonly inDocker = existsSync('/.dockerenv'),
   ) {}
 
@@ -69,21 +80,27 @@ export class AgentRegistry {
         def.id = entry;
       }
 
-      // Resolve the shared deployment definition from this node's perspective.
-      if (def.remoteOrchestrator && isSameOrchestrator(def.remoteOrchestrator, this.orchestratorUrl)) {
-        delete def.remoteOrchestrator;
-        delete def.remoteAgentId;
-      } else if (def.remoteOrchestrator) {
-        def.remoteOrchestrator = def.remoteOrchestrator.replace(/\/+$/, '');
+      const invalid = catalogError(def as unknown as Record<string, unknown>);
+      if (invalid) {
+        this.agents.delete(def.id);
+        console.error(`[AgentRegistry] Rejected ${configPath}: ${invalid}`);
+        return;
       }
-      if (this.inDocker && !def.remoteOrchestrator && def.endpoint && URL.canParse(def.endpoint)
-        && ['localhost', '127.0.0.1', '[::1]'].includes(new URL(def.endpoint).hostname)) {
+      if (this.inDocker && def.endpoint && URL.canParse(def.endpoint)
+        && LOOPBACK.includes(new URL(def.endpoint).hostname)) {
         def.endpoint = `http://agent-${def.id}:9999`;
         console.log(`[AgentRegistry] Docker mode: rewrite endpoint for ${def.id} → ${def.endpoint}`);
       }
+      // A localhost Card (single-machine cross-host test) is published on the Docker host, not in this container.
+      if (this.inDocker && def.a2a?.cardUrl && LOOPBACK.includes(new URL(def.a2a.cardUrl).hostname)) {
+        const card = new URL(def.a2a.cardUrl);
+        card.hostname = 'host.docker.internal';
+        def.a2a = { ...def.a2a, cardUrl: card.href };
+        console.log(`[AgentRegistry] Docker mode: rewrite cardUrl for ${def.id} → ${def.a2a.cardUrl}`);
+      }
 
       this.agents.set(def.id, def);
-      console.log(`[AgentRegistry] Loaded agent: ${def.id} (${def.name}) → ${def.endpoint ?? 'no endpoint'}`);
+      console.log(`[AgentRegistry] Loaded agent: ${def.id} (${def.name}) → ${def.endpoint ?? def.a2a?.cardUrl ?? 'no endpoint'}`);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === 'ENOENT') {

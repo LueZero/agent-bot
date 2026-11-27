@@ -1,0 +1,119 @@
+{
+  "date": "2026-11-27",
+  "environment": {
+    "host": "Windows Docker Desktop",
+    "dockerEngine": "29.7.2",
+    "backend": "Linux containers, uid 1000",
+    "nodes": 2,
+    "runners": 3,
+    "storage": "One Linux-backed Samba share, actual Compose CIFS driver options; node A local volume and node B CIFS",
+    "models": "Deterministic synthetic OpenAI-compatible provider",
+    "crossHostScope": "Two isolated logical nodes on one physical host; native Windows SMB Server not validated"
+  },
+  "cifsFileService": {
+    "cifsFileService": "passed",
+    "users": 2,
+    "checks": [
+      "save",
+      "same-name-ownership",
+      "conflict",
+      "overwrite",
+      "cross-client-read",
+      "concurrent-upload-lock",
+      "rename",
+      "traversal",
+      "direct-agent-output",
+      "delete",
+      "temporary-file-cleanup"
+    ]
+  },
+  "fixtureCleanup": "confirmed",
+  "checks": [
+    {
+      "name": "FileService performs user-scoped uploads, locking, rename and deletion over real CIFS",
+      "status": "passed",
+      "ms": 1653
+    },
+    {
+      "name": "two authenticated users upload the same name without sharing content",
+      "status": "passed",
+      "ms": 1122
+    },
+    {
+      "name": "remote global upload preserves UTF-8 names through SMB, remote reading and output download",
+      "status": "passed",
+      "ms": 9256
+    },
+    {
+      "name": "conversation attachment preserves UTF-8 names through SMB, remote reading and output download",
+      "status": "passed",
+      "ms": 8793
+    },
+    {
+      "name": "local direct reads uploaded file, produces a file, downloads it and cascades deletion",
+      "status": "passed",
+      "ms": 7959
+    },
+    {
+      "name": "remote direct reads uploaded file, produces a file, downloads it and cascades deletion",
+      "status": "passed",
+      "ms": 5382
+    },
+    {
+      "name": "local delegation reads uploaded file, produces a file, downloads it and cascades deletion",
+      "status": "passed",
+      "ms": 3190
+    },
+    {
+      "name": "remote delegation reads uploaded file, produces a file, downloads it and cascades deletion",
+      "status": "passed",
+      "ms": 3150
+    },
+    {
+      "name": "managed remote direct conversation deletes its reverse remote delegated child",
+      "status": "passed",
+      "ms": 7570
+    },
+    {
+      "name": "concurrent local and remote delegation share the same user file tree",
+      "status": "passed",
+      "ms": 3635
+    },
+    {
+      "name": "deletion during a running remote delegated model call leaves no Session Run or Task files",
+      "status": "passed",
+      "ms": 1649
+    },
+    {
+      "name": "API path traversal cannot escape the authenticated user root",
+      "status": "passed",
+      "ms": 256
+    },
+    {
+      "name": "Agent shell cannot read a different storage user",
+      "status": "failed",
+      "actualCrossUserRead": true
+    }
+  ],
+  "summary": {
+    "functionalPassed": 12,
+    "isolationFailed": 1,
+    "backendPassed": 70,
+    "runnerLinuxPassed": 51,
+    "runnerLinuxSkipped": 0,
+    "frontendTypecheck": "passed",
+    "remainingExecutionRecords": 0,
+    "exitCode": 2,
+    "frontendBuild": "passed",
+    "apiTypecheck": "passed",
+    "composeConfigurationsPassed": 6
+  },
+  "openRisks": [
+    "Runner shell can read other synthetic users through the full shared mount; this is not strong tenant isolation."
+  ],
+  "retainedData": [
+    "User-owned shared files",
+    "Minimal deletion tombstones",
+    "Daily logs under the separate log retention policy"
+  ]
+}

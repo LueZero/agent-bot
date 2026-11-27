@@ -1,0 +1,27 @@
+# Remote node: docker compose -f docker-compose.yml -f docker-compose.smb.yml up -d
+# Connects existing containers to the storage host; no SMB server container is added.
+x-smb-mount: &a1
+  volumes:
+    - type: volume
+      source: agent-shared-smb
+      target: /agent-data
+      volume:
+        nocopy: true
+services:
+  agent-main: *a1
+  orchestrator:
+    volumes:
+      - type: volume
+        source: agent-shared-smb
+        target: /agent-data
+        volume:
+          nocopy: true
+    environment:
+      - COMPOSE_SMB=1
+volumes:
+  agent-shared-smb:
+    driver: local
+    driver_opts:
+      type: cifs
+      device: ${SMB_SHARE:?SMB_SHARE must be //IP/share}
+      o: ${SMB_SERVER_ADDR:+addr=${SMB_SERVER_ADDR},}username=${SMB_USERNAME:?SMB_USERNAME is required},password=${SMB_PASSWORD:?SMB_PASSWORD is required},${SMB_DOMAIN:+domain=${SMB_DOMAIN},}vers=3,uid=1000,gid=1000,file_mode=0666,dir_mode=0777

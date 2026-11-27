@@ -1,6 +1,6 @@
 // Two-node end-to-end cases: direct chat, local / cross-host / parallel delegation, file hand-over,
 // timeouts, disconnects, session lifecycle and health checks. Needs a real LLM and both nodes;
-// setup and run order are described in docs/requirements/00001/TEST-REPORT.md.
+// both nodes must mount the same share; see docs/DEPLOYMENT.md.
 // Usage: node test/e2e/cases.mjs T01 T03 ...
 import { api, createSession, send, summarize, upload, log as print, sleep, tag, SECRET, NODES, NODEB_DIR, NODEB_RUNNER, RUNNER_PORTS, AGENTS } from './lib.mjs';
 import fs from 'node:fs';
@@ -80,7 +80,7 @@ const cases = {
     const out = tag('ART');
     const r = summarize(await send('A', { sessionId: sid, attachmentIds: [f.fileId], message:
       `請使用 delegate_agent 委派給 ${w}（toAgentId="${w}"），並用 shareFileIds 分享附件 fileId="${f.fileId}"。`
-      + `請 ${w}：1) 讀取附件並找出「通關密語」；2) 用 write_workspace_file 建立 result-t05.txt，內容為「${out} 密語=<讀到的密語>」；3) 用 delegate_status 回報 artifacts。`
+      + `請 ${w}：1) 讀取附件並找出「通關密語」；2) 用 write 建立 result-t05.txt，內容為「${out} 密語=<讀到的密語>」；3) 用 delegate_status 回報 artifacts。`
       + `完成後把 ${w} 回報的密語原文告訴我。` }));
     const files = await api('A', `/api/sessions/${sid}/files`);
     const sessions = await api('A', '/api/sessions');
@@ -128,7 +128,7 @@ const cases = {
     const out = tag('XART');
     const r = summarize(await send('A', { sessionId: sid, attachmentIds: [f.fileId], message:
       `請使用 delegate_agent 委派給 ${w}（toAgentId="${w}"），用 shareFileIds 分享 fileId="${f.fileId}"。請 ${w}：1) 讀取附件找出「跨主機密語」；`
-      + `2) 用 write_workspace_file 建立 remote-t09.txt，內容「${out} 密語=<密語>」；3) 用 delegate_status 回報 artifacts。把 ${w} 回報的密語告訴我。` }));
+      + `2) 用 write 建立 remote-t09.txt，內容「${out} 密語=<密語>」；3) 用 delegate_status 回報 artifacts。把 ${w} 回報的密語告訴我。` }));
     const files = await api('A', `/api/sessions/${sid}/files`);
     const art = (files.json || []).find?.(x => /remote-t09/.test(x.originalName));
     const dl = art && await api('A', `/api/sessions/${sid}/files/${art.fileId}`);
@@ -158,7 +158,7 @@ const cases = {
     const out = tag('REV');
     const r = summarize(await send('B', { sessionId: sid, message:
       `請使用 delegate_agent 委派給 main（toAgentId="main"）。請 main：1) 如實回報它目前工具清單是否含 delegate_agent / delegate_parallel；`
-      + `2) 用 write_workspace_file 建立 reverse-t11.txt，內容「${out}」；3) 用 delegate_status 回報 artifacts。把 main 的回答轉述給我。` }));
+      + `2) 用 write 建立 reverse-t11.txt，內容「${out}」；3) 用 delegate_status 回報 artifacts。把 main 的回答轉述給我。` }));
     const files = await api('B', `/api/sessions/${sid}/files`);
     const art = (files.json || []).find?.(x => /reverse-t11/.test(x.originalName));
     const dl = art && await api('B', `/api/sessions/${sid}/files/${art.fileId}`);
@@ -283,29 +283,24 @@ const cases = {
     log('T21', { sid, secret, r, secretEchoed: r.text.includes(secret), files: files.json?.map?.(x => x.originalName),
       artifactContent: dl?.json, artifactOk: String(dl?.json).includes(secret) });
   },
-  // A 的使用者直接對話遠端 worker 時產生的工作區檔案，A 端可列出與下載（經 A 代理到 B）
+  // A 的使用者直接對話遠端 worker 時產生的工作區檔案，A 端可列出與下載（由 A 直接讀共用儲存）
   async T22() { await directWorkspace(AGENTS.remote, 'T22'); },
   // A 的使用者直接對話本機 main 時產生的工作區檔案，可列出與下載
   async T23() { await directWorkspace('main', 'T23'); },
-  // 反向讀檔：B 的使用者上傳，遠端 worker 不讀檔，由 A.main 讀取（附件跨主機複製到 A 的 /shared）
+  // 反向讀檔：B 的使用者上傳，遠端 worker 不讀檔，由 A.main 讀取（附件內容留在共同 share）
   async T24() { await naturalDelegate('B', AGENTS.remote, 'main', 'T24'); },
-  // 在 B 刪除 T24 的 Session：A 端 child 索引、Run 目錄與 sessionBound 副本須一併刪除（需先跑 T24）
+  // 刪除對話後，共用使用者檔案及下載仍有效（需先跑 T24）。
   async T25() {
     const sid = state.T24?.sid;
     if (!sid) throw new Error('T25 needs T24 first');
-    const child = `${sid}~${Buffer.from('main').toString('base64url')}`;
-    const copies = () => JSON.parse(fs.readFileSync(path.join(A_DATA, 'workspace/uploads/files.json'), 'utf8'))
-      .filter(file => file.accessSessions?.includes(child));
-    const before = copies();
-    const del = await api('B', `/api/sessions/${sid}`, { method: 'DELETE' });
-    const after = copies();
-    const result = {
-      sid, child, deleteStatus: del.status, copiesBefore: before.length, copiesAfter: after.length,
-      filesLeftOnDisk: before.filter(file => fs.existsSync(path.join(A_DATA, 'workspace/uploads', file.storagePath))).length,
-      runsDirLeft: fs.existsSync(path.join(A_DATA, 'sessions/runs', child)),
-      indexHasChild: fs.readFileSync(path.join(A_DATA, 'sessions/sessions.json'), 'utf8').includes(child),
-    };
-    log('T25', { ...result, ok: del.status === 200 && before.length > 0 && !after.length && !result.filesLeftOnDisk && !result.runsDirLeft && !result.indexHasChild });
+    const before = await api('B', '/api/files');
+    const del = await api('B', '/api/sessions/' + sid, { method: 'DELETE' });
+    const after = await api('B', '/api/files');
+    const ids = new Set((after.json ?? []).map(file => file.fileId));
+    expect('session delete accepted', [200, 202].includes(del.status), del);
+    expect('all user files survive Session deletion', before.json.length > 0 && before.json.every(file => ids.has(file.fileId)), after);
+    const file = before.json[0];
+    expect('download is Session-independent', (await api('B', '/api/files/' + file.fileId)).status === 200);
   },
   // 檔案政策：封鎖可執行檔（副檔名與內容）、MIME 由伺服器決定、下載 nosniff；本機與遠端 Session 一致
   async T26() {
@@ -335,14 +330,14 @@ const cases = {
     expect('generic /api/files/upload also enforces the policy', generic.status === 415, generic);
     log('T26', result);
   },
-  // 未列入 artifacts 的產出檔：不交付，但委派結果明確告知（跨主機 A.main → 遠端 worker）
+  // 已完成的產出均出現在共用清單；artifacts 只決定本輪交接關聯。
   async T27() {
     const w = AGENTS.remote;
     const sid = await createSession('A', 'main');
     const keep = tag('KEEP');
     const out = await send('A', { sessionId: sid, message:
-      `請使用 delegate_agent 委派給 ${w}（toAgentId="${w}"）。請 ${w}：1) 用 write_workspace_file 建立 keep-t27.txt，內容「${keep}」；`
-      + `2) 用 write_workspace_file 建立 scratch-t27.txt，內容「draft」；3) 用 delegate_status 回報，artifacts 只列 keep-t27.txt，絕對不要列 scratch-t27.txt。`
+      `請使用 delegate_agent 委派給 ${w}（toAgentId="${w}"）。請 ${w}：1) 用 write 建立 keep-t27.txt，內容「${keep}」；`
+      + `2) 用 write 建立 scratch-t27.txt，內容「draft」；3) 用 delegate_status 回報，artifacts 只列 keep-t27.txt，絕對不要列 scratch-t27.txt。`
       + `最後原文告訴我委派結果中有沒有提到未交付的檔案。` });
     const r = summarize(out);
     const files = await api('A', `/api/sessions/${sid}/files`);
@@ -352,8 +347,8 @@ const cases = {
     const note = delegateResult.match(/\[Not delivered\][^"]*/)?.[0];
     log('T27', { sid, keep, r: pick(r, ['terminal', 'tools', 'delegations', 'text']), files: names, note });
     expect('listed artifact delivered', names.some(n => /keep-t27/.test(n)), names);
-    expect('unlisted file not delivered', !names.some(n => /scratch-t27/.test(n)), names);
-    expect('caller is told which file was not delivered', /scratch-t27\.txt/.test(note ?? ''), delegateResult.slice(-800));
+    expect('native output visible in the shared user tree', names.some(n => /scratch-t27/.test(n)), names);
+
   },
   // 刪除時遠端下線：202 受理、立即對使用者關閉；遠端回來後由 Node B 清理與 Node A 重試完成（需 NODEB_PID）
   async T28() {
@@ -433,7 +428,7 @@ const cases = {
     const runnerUrl = 'http://localhost:10199/health';
     const workerConfig = path.join(NODEB_DIR, 'agents', AGENTS.remote);
     try {
-      sh(`docker run -d --name agent-health-probe -p 10199:9999 -e AGENT_ID=${AGENTS.remote} -e PORT=9999 -e A2A_SHARED_SECRET=probe-secret -e AGENT_DIR=/agent-config -e WORKSPACE_DIR=/tmp/hw -e SESSIONS_DIR=/tmp/hs -e RUNNER_LOGS_DIR=/tmp/hl -v "${workerConfig}:/agent-config:ro" agent-base:latest`);
+      sh(`docker run -d --name agent-health-probe -p 10199:9999 -e AGENT_ID=${AGENTS.remote} -e PORT=9999 -e A2A_SHARED_SECRET=probe-secret -e AGENT_DIR=/agent-config -e FILE_ROOT=/agent-data -e STORAGE_DOMAIN_ID=shared-main -v "${process.env.E2E_SHARED_ROOT ?? path.join(A_DATA, 'agent-data')}:/agent-data" -e SESSIONS_DIR=/tmp/hs -e RUNNER_LOGS_DIR=/tmp/hl -v "${workerConfig}:/agent-config:ro" agent-base:latest`);
       const up = await waitFor(runnerUrl, 200);
       sh('docker exec agent-health-probe sh -c "rm -rf /tmp/hs && touch /tmp/hs"');
       const down = await waitFor(runnerUrl, 503, 15000);
@@ -447,10 +442,13 @@ const cases = {
 
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-e2e-health-'));
     const sessions = path.join(root, 'sessions');
+    const share = path.join(root, 'share');
+    fs.mkdirSync(share);
+    fs.writeFileSync(path.join(share, '.agent-storage.json'), JSON.stringify({ storageDomainId: 'shared-main', version: 1 }));
     const child = spawn(process.execPath, ['--import', 'tsx/esm', 'src/index.ts'], {
       cwd: NODEB_DIR, stdio: 'ignore',
       env: { ...process.env, PORT: '9002', ORCHESTRATOR_BASE_URL: 'http://localhost:9002', API_KEY: 'probe-key', JWT_SECRET: 'probe-jwt',
-        A2A_SHARED_SECRET: 'probe-secret', DB_HOST: '', SESSION_ROOT: sessions, UPLOAD_ROOT: path.join(root, 'uploads'), LOGS_DIR: path.join(root, 'logs') },
+        A2A_SHARED_SECRET: 'probe-secret', DB_HOST: '', SESSION_ROOT: sessions, FILE_ROOT: share, STORAGE_DOMAIN_ID: 'shared-main', LOGS_DIR: path.join(root, 'logs') },
     });
     const url = 'http://localhost:9002/health';
     try {
@@ -487,7 +485,7 @@ async function directWorkspace(agentId, id) {
   const sid = await createSession('A', agentId);
   const token = tag('WS');
   const name = `ws-${id.toLowerCase()}.txt`;
-  const r = summarize(await send('A', { sessionId: sid, message: `請用 write_workspace_file 建立 ${name}，內容只有「${token}」，完成後回覆 OK。` }));
+  const r = summarize(await send('A', { sessionId: sid, message: `請用 write 建立 ${name}，內容只有「${token}」，完成後回覆 OK。` }));
   const list = await api('A', `/api/sessions/${sid}/workspace`);
   const entry = (Array.isArray(list.json) ? list.json : []).find(x => JSON.stringify(x).includes(name));
   const rel = entry?.relativePath ?? entry?.path ?? entry?.name;

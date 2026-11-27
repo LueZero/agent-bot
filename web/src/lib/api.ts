@@ -1,5 +1,6 @@
 // ── API base ─────────────────────────────────────────────
 import { STORAGE_KEYS, getStorage } from './storage'
+import { openMessageStream } from './message-stream'
 
 const getOrchestrationBase = () => {
   // /api/orchestration proxy → orchestrator (port 9000)
@@ -319,6 +320,8 @@ export interface SessionStatsResponse {
 
 export interface UploadedFileMeta {
   fileId: string
+  fileRef?: { storageDomainId: string; relativePath: string }
+  relativePath?: string
   originalName: string
   mimeType: string
   sizeBytes: number
@@ -328,6 +331,7 @@ export interface UploadedFileMeta {
 }
 
 export interface WorkspaceFile {
+  fileId?: string
   name: string
   relativePath: string
   size: number
@@ -445,7 +449,7 @@ export const api = {
   /** 手動觸發 context 壓縮，回傳 SSE Response（呼叫方自行讀取串流） */
   piCompact: (sessionId: string, runId: string, agentId?: string, customInstructions?: string, signal?: AbortSignal): Promise<Response> => {
     const token = getStorage(STORAGE_KEYS.memberToken) || getStorage(STORAGE_KEYS.apiKey, 'dev-key')
-    return fetch(`${getOrchestrationBase()}/api/messages/compact`, {
+    return openMessageStream(`${getOrchestrationBase()}/api/messages/compact`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       body: JSON.stringify({ sessionId, runId, agentId, customInstructions }),
@@ -453,12 +457,12 @@ export const api = {
     })
   },
 
-  // Workspace files (agent-generated files in /workspace)
+  // Compatibility Session file routes; all files use the authenticated user share.
   piWorkspaceFiles: (sessionId: string, agentId?: string) =>
     orchGet<WorkspaceFile[]>(`/api/sessions/${encodeURIComponent(sessionId)}/workspace${agentId ? `?agentId=${encodeURIComponent(agentId)}` : ''}`)
       .catch(() => [] as WorkspaceFile[]),
-  piWorkspaceDownloadUrl: (sessionId: string, relativePath: string, agentId?: string) =>
-    `${getOrchestrationBase()}/api/sessions/${encodeURIComponent(sessionId)}/workspace/${relativePath.split('/').map(encodeURIComponent).join('/')}${agentId ? `?agentId=${encodeURIComponent(agentId)}` : ''}`,
+  piWorkspaceDownloadUrl: (_sessionId: string, relativePath: string, _agentId?: string) =>
+    `${getOrchestrationBase()}/api/files/path/${relativePath.split('/').map(encodeURIComponent).join('/')}`,
 
   // Pi File Service
   piFileUpload: async (file: File, isShared = false): Promise<UploadedFileMeta> => {
@@ -474,7 +478,7 @@ export const api = {
     if (!res.ok) { const e = await res.json().catch(() => ({ error: res.statusText })); throw new Error((e as any).error || res.statusText) }
     return res.json()
   },
-  /** Session-bound 上傳：本機 session 存 Pi，跨主機 session 自動 proxy 到遠端 */
+  /** 相容 Session 路由，檔案由入口 Orchestrator 的使用者共用目錄提供。 */
   piSessionFileUpload: async (sessionId: string, file: File, agentId?: string): Promise<UploadedFileMeta> => {
     const token = getStorage(STORAGE_KEYS.memberToken) || getStorage(STORAGE_KEYS.apiKey, 'dev-key')
     const form = new FormData()
@@ -488,21 +492,25 @@ export const api = {
     return res.json()
   },
   piFiles: () => orchGet<UploadedFileMeta[]>('/api/files'),
-  /** 取得指定 session 上傳的檔案（跨主機 session 會 proxy 到遠端） */
+  /** 取得目前使用者共用目錄中的檔案 */
   piSessionFiles: (sessionId: string, agentId?: string) =>
     orchGet<UploadedFileMeta[]>(`/api/sessions/${encodeURIComponent(sessionId)}/files${agentId ? `?agentId=${encodeURIComponent(agentId)}` : ''}`)
       .catch(() => [] as UploadedFileMeta[]),
   piFileDelete: (id: string) => orchDel<{ ok: boolean }>(`/api/files/${encodeURIComponent(id)}`),
   piFileDownloadUrl: (id: string) => `${getOrchestrationBase()}/api/files/${encodeURIComponent(id)}`,
-  /** Session-bound 下載：跨主機 session 自動 proxy 到遠端回傳 */
+  piUserPathDelete: (relativePath: string, recursive = false) =>
+    orchDel<{ ok: boolean }>(`/api/files/path/${relativePath.split('/').map(encodeURIComponent).join('/')}?recursive=${recursive}`),
+  piFileRename: (id: string, relativePath: string) =>
+    orchReq<UploadedFileMeta>(`/api/files/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ relativePath }) }),
+  /** 相容 Session 路由，檔案由入口 Orchestrator 的使用者共用目錄提供。 */
   piSessionFileDownloadUrl: (sessionId: string, fileId: string, agentId?: string) =>
     `${getOrchestrationBase()}/api/sessions/${encodeURIComponent(sessionId)}/files/${encodeURIComponent(fileId)}${agentId ? `?agentId=${encodeURIComponent(agentId)}` : ''}`,
-  /** Session-bound 刪除：本機 session 刪 Pi，跨主機 session 自動 proxy 到遠端 */
+  /** 相容 Session 路由，檔案由入口 Orchestrator 的使用者共用目錄提供。 */
   piSessionFileDelete: (sessionId: string, fileId: string, agentId?: string) =>
     orchDel<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/files/${encodeURIComponent(fileId)}${agentId ? `?agentId=${encodeURIComponent(agentId)}` : ''}`),
-  /** 刪除 AI 產出的 workspace 檔案（依 agentId 路由到正確 runner） */
-  piWorkspaceFileDelete: (sessionId: string, relativePath: string, agentId?: string) =>
-    orchDel<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/workspace/${relativePath.split('/').map(encodeURIComponent).join('/')}${agentId ? `?agentId=${encodeURIComponent(agentId)}` : ''}`),
+  /** 刪除目前使用者共用目錄內的檔案或明確選定的子目錄 */
+  piWorkspaceFileDelete: (_sessionId: string, relativePath: string, _agentId?: string) =>
+    orchDel<{ ok: boolean }>(`/api/files/path/${relativePath.split('/').map(encodeURIComponent).join('/')}?recursive=true`),
 
   health: () => orchGet<{ ok: boolean; uptime?: number }>('/api/health'),
 
@@ -1073,6 +1081,7 @@ export function fmtUptime(seconds: number) {
   const m = Math.floor((seconds % 3600) / 60)
   return h > 0 ? `${h}h ${m}m` : `${m}m`
 }
+
 
 // ── Compose 控制 API 型別 ────────────────────────────────────────────────────
 export type ComposeEnv = 'dev' | 'qas' | 'prod'

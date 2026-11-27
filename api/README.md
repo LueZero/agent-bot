@@ -16,11 +16,11 @@ cp .env.example .env
 |------|--------|------|
 | `API_PORT` | `8000` | 監聽 port |
 | `API_HOST` | `0.0.0.0` | 監聽位址 |
-| `DB_HOST` | `192.168.8.199` | PostgreSQL 主機 |
+| `DB_HOST` | `localhost` | PostgreSQL 主機 |
 | `DB_PORT` | `5432` | PostgreSQL port |
 | `DB_USER` | `postgres` | 資料庫使用者 |
-| `DB_PASSWORD` | `postgres` | 資料庫密碼 |
-| `DB_NAME` | `xxx` | 資料庫名稱 |
+| `DB_PASSWORD` | — | 資料庫密碼 |
+| `DB_NAME` | `agent-bot` | 資料庫名稱 |
 | `MEMBER_JWT_SECRET` | —（必填）| JWT 簽名密鑰，請設為長隨機字串 |
 | `MEMBER_JWT_EXPIRES_IN` | `8h` | JWT 有效期限 |
 | `MEMBER_AUTH_MODE` | `manual` | 認證模式：`manual` 或 `ad` |

@@ -37,7 +37,7 @@ export function hasAssistantText(msg: any): boolean {
 }
 
 /**
- * 若有附件，在訊息後附加路徑提示，讓 AI 知道可用 read_shared_file 讀取。
+ * 若有附件，在訊息後附加路徑提示，讓 AI 以 read 或專業工具讀取已驗證的共用檔案。
  * （委派時 shareFileIds 已由 delegate tool 自動帶入，不需提醒 AI 手動處理）
  */
 export function appendAttachmentHint(message: string, attachments: any[]): string {
@@ -47,5 +47,5 @@ export function appendAttachmentHint(message: string, attachments: any[]): strin
   const list = attachments
     .map((a: any) => `  • ${a.originalName}  路徑：${a.containerPath}  MIME：${a.mimeType}`)
     .join('\n');
-  return `${message}\n\n[附件] 以下檔案已就緒，使用 read_shared_file 工具即可讀取內容：\n${list}`;
+  return `${message}\n\n[附件] 以下使用者共用檔案已就緒，以 read 或對應專業工具讀取；產出直接寫入 Runtime 綁定的使用者目錄：\n${list}`;
 }

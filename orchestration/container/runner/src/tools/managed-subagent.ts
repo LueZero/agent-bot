@@ -1,4 +1,5 @@
 import path from 'node:path';
+import fs from 'node:fs/promises';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { getPromptExecution } from '../services/prompt-execution.service.js';
 import { SESSIONS_DIR } from '../config.js';
@@ -11,13 +12,18 @@ export function managedSubagentTool(tool: ToolDefinition, sessionId: string, max
     description: `${tool.description}\n${delegated ? 'Delegated sessions support foreground single/parallel local tasks only; no background, schedules, chains, or management actions.' : 'Foreground tasks inherit the owning prompt deadline. Explicit background tasks have an independent lifetime.'}`,
     async execute(callId, params, signal, update, context) {
       const input = params as Record<string, unknown>;
+      const stateDir = path.join(SESSIONS_DIR, sessionId, 'subagent-state');
+      await fs.mkdir(stateDir, { recursive: true });
+      // Plugin progress/artifacts follow its context cwd; child work follows the explicit cwd.
+      const pluginContext = { ...context, cwd: stateDir };
+      const childInput = { ...input, cwd: context?.cwd };
       const reject = (message: string) => {
         agentLog('WARN', sessionId, `subagent:blocked ${message}`);
         return { content: [{ type: 'text' as const, text: message }], details: { isError: true }, isError: true };
       };
       if (!delegated && (input.async === true || input.action || input.schedule)) {
         agentLog('INFO', sessionId, `subagent:independent_lifetime toolCallId=${callId}`);
-        return tool.execute(callId, params, signal, update, context);
+        return tool.execute(callId, childInput, signal, update, pluginContext);
       }
       if (delegated && (input.async === true || input.chain || input.action || input.schedule || input.share === true)) {
         return reject('Delegated sessions allow only foreground local single/parallel subagent tasks.');
@@ -46,10 +52,10 @@ export function managedSubagentTool(tool: ToolDefinition, sessionId: string, max
       // pi-subagents 0.34 writes debug artifacts to <cwd>/.pi-subagents (the shared per-user
       // dir) and never prunes them; the child transcript is already kept per session in sessionDir.
       const result = await tool.execute(callId, {
-        ...input, async: false, ...(delegated ? { clarify: false, share: false } : {}),
+        ...childInput, async: false, ...(delegated ? { clarify: false, share: false } : {}),
         artifacts: false, concurrency: maxParallel, timeoutMs, maxRuntimeMs: timeoutMs,
         sessionDir: path.join(SESSIONS_DIR, sessionId, 'subagent-runs', execution.record.runId),
-      }, signal, update, context);
+      }, signal, update, pluginContext);
       agentLog('INFO', sessionId, `subagent:end parentRunId=${execution.record.runId} toolCallId=${callId}`);
       return result;
     },

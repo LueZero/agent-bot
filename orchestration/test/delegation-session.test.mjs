@@ -59,6 +59,14 @@ test('delegation capabilities and child session trees enforce lifecycle boundari
     await store.init();
     assert.equal(store.getByAgent('root', 'main').mode, 'direct');
     assert.equal(store.getByAgent('root', 'worker').mode, 'legacy');
+    await store.markDeleted('late-session-create');
+    const restartedStoreWithTombstone = new SessionStore();
+    await restartedStoreWithTombstone.init();
+    assert.equal(restartedStoreWithTombstone.wasDeleted('late-session-create'), true);
+    await assert.rejects(
+      restartedStoreWithTombstone.create({ sessionId: 'late-session-create', userId: 'user-1', agentId: 'main' }),
+      /already deleted/,
+    );
 
     const historyServer = createServer((_req, res) => {
       res.setHeader('Content-Type', 'application/json');
@@ -114,30 +122,42 @@ test('delegation capabilities and child session trees enforce lifecycle boundari
       await new Promise(resolve => historyServer.close(resolve));
     }
 
-    const remoteChildId = makeChildSessionId('cascade-parent', 'main');
-    const remoteChild = { sessionId: remoteChildId, userId: 'user-1', agentId: 'main', mode: 'delegated', parentSessionId: 'cascade-parent' };
-    let failRemote = true;
-    let removed = false;
-    const remoteApp = express();
-    remoteApp.use((req, res, next) => {
-      req.auth = { userId: 'user-1', roles: ['service'] };
-      if (failRemote) return res.status(503).json({ error: 'temporary outage' });
-      next();
+    // A local child whose Runner is briefly unreachable keeps the tree in "deleting" until a retry succeeds;
+    // a cross-host A2A child has no remote deletion yet and is removed locally only.
+    const localChildId = makeChildSessionId('cascade-parent', 'main');
+    const remoteChildId = makeChildSessionId('cascade-parent', 'remote');
+    let failRunner = true;
+    const runnerDeletes = [];
+    const runnerApp = express();
+    runnerApp.delete('/sessions/:id', (req, res) => {
+      if (failRunner) return res.status(503).json({ error: 'temporary outage' });
+      runnerDeletes.push(req.params.id);
+      res.json({ deleted: true });
     });
-    remoteApp.use('/api/sessions', buildSessionsRouter({
-      getTree: () => removed ? [] : [remoteChild],
-      markDeleting: async () => removed ? [] : [remoteChild],
-      recordDeletionAttempt: async () => {},
-      delete: async () => { removed = true; },
-    }));
-    const remoteServer = remoteApp.listen(0, '127.0.0.1');
-    await new Promise(resolve => remoteServer.once('listening', resolve));
-    await store.create({ sessionId: 'cascade-parent', userId: 'user-1', agentId: 'worker', mode: 'direct' });
-    await store.create({ ...remoteChild, remoteOrchestrator: `http://127.0.0.1:${remoteServer.address().port}` });
-    await store.recordRun(remoteChildId, 'saved-run', { status: 'done', runId: 'saved-run', result: 'retained' });
+    const { buildRunnerA2ACardJson } = await import('../container/runner/src/a2a/server.ts');
+    let runnerBase;
+    runnerApp.get('/.well-known/agent-card.json', (_req, res) => res.json(buildRunnerA2ACardJson(runnerBase, 'remote')));
+    runnerApp.delete('/a2a/session/v1/contexts/:id', (req, res) => {
+      if (failRunner) return res.status(503).json({ error: 'temporary outage' });
+      runnerDeletes.push(req.params.id);
+      res.json({ status: 'deleted' });
+    });
+    const runnerServer = runnerApp.listen(0, '127.0.0.1');
+    await new Promise(resolve => runnerServer.once('listening', resolve));
+    runnerBase = `http://127.0.0.1:${runnerServer.address().port}`;
+    await store.create({ sessionId: 'cascade-parent', userId: 'user-1', agentId: 'worker', mode: 'direct', agentEndpoint: runnerBase });
+    await store.create({
+      sessionId: localChildId, userId: 'user-1', agentId: 'main', mode: 'delegated', parentSessionId: 'cascade-parent',
+      agentEndpoint: `http://127.0.0.1:${runnerServer.address().port}`,
+    });
+    await store.create({
+      sessionId: remoteChildId, userId: 'user-1', agentId: 'remote', mode: 'delegated', parentSessionId: 'cascade-parent',
+      a2aCardUrl: runnerBase + '/.well-known/agent-card.json',
+    });
+    await store.recordRun(localChildId, 'saved-run', { status: 'done', runId: 'saved-run', result: 'retained' });
     const restoredStore = new SessionStore();
     await restoredStore.init();
-    assert.equal((await restoredStore.readRun(remoteChildId, 'saved-run')).result, 'retained');
+    assert.equal((await restoredStore.readRun(localChildId, 'saved-run')).result, 'retained');
     const cascadeApp = express();
     cascadeApp.use((req, _res, next) => { req.auth = { userId: 'user-1', roles: ['user'] }; next(); });
     cascadeApp.use('/api/sessions', buildSessionsRouter(store));
@@ -148,7 +168,7 @@ test('delegation capabilities and child session trees enforce lifecycle boundari
       const pending = await fetch(url, { method: 'DELETE' });
       assert.equal(pending.status, 202);
       assert.equal((await pending.json()).status, 'deleting');
-      assert.equal(store.getTree('cascade-parent').length, 2);
+      assert.equal(store.getTree('cascade-parent').length, 3);
       assert.ok(store.getTree('cascade-parent').every(record => record.status === 'deleting'));
       assert.equal(store.get('cascade-parent').deletion.attempts, 1);
       const listed = await (await fetch(`http://127.0.0.1:${cascadeServer.address().port}/api/sessions`)).json();
@@ -158,15 +178,13 @@ test('delegation capabilities and child session trees enforce lifecycle boundari
       });
       assert.equal(blocked.status, 409);
       assert.equal((await blocked.json()).code, 'SESSION_DELETING');
-      failRemote = false;
-      const unauthorized = await fetch(`http://127.0.0.1:${remoteServer.address().port}/api/sessions/${remoteChildId}`, { method: 'DELETE' });
-      assert.equal(unauthorized.status, 403);
+      failRunner = false;
       assert.equal((await fetch(url, { method: 'DELETE' })).status, 200);
-      assert.equal(removed, true);
+      assert.deepEqual(new Set(runnerDeletes), new Set(['cascade-parent', localChildId, remoteChildId]), 'both local and remote contexts must confirm deletion');
       assert.equal(store.getTree('cascade-parent').length, 0);
-      await assert.rejects(store.readRun(remoteChildId, 'saved-run'), { code: 'ENOENT' });
+      await assert.rejects(store.readRun(localChildId, 'saved-run'), { code: 'ENOENT' });
     } finally {
-      for (const server of [cascadeServer, remoteServer]) {
+      for (const server of [cascadeServer, runnerServer]) {
         server.closeAllConnections();
         await new Promise(resolve => server.close(resolve));
       }
@@ -255,7 +273,10 @@ test('a trusted create that arrives after its compensating delete is refused ins
   const runner = createServer((req, res) => { runnerCalls.push(`${req.method} ${req.url}`); res.end('{"status":"created"}'); });
   await new Promise(resolve => runner.listen(0, '127.0.0.1', resolve));
   const records = new Map();
+  const deleted = new Set();
   const store = {
+    wasDeleted: id => deleted.has(id),
+    markDeleted: async id => { deleted.add(id); },
     getAllBySessionId: id => (records.has(id) ? [records.get(id)] : []),
     getTree: id => (records.has(id) ? [records.get(id)] : []),
     create: async ({ sessionId, ...rest }) => { const record = { sessionId, ...rest }; records.set(sessionId, record); return record; },
@@ -398,8 +419,6 @@ test('run records nothing will finish any more are settled from the target, neve
     const url = new URL(req.url, 'http://x');
     const runId = url.pathname.split('/').pop();
     asked.push(runId);
-    if (url.pathname.startsWith('/api/') && url.searchParams.get('agentId') !== 'worker') { res.statusCode = 404; return res.end('{}'); }
-    if (runId === 'remoteDone') return res.end(JSON.stringify({ runId, status: 'done' }));
     if (runId === 'directDown') { res.statusCode = 503; return res.end('{}'); }
     if (!runnerStates[runId]) { res.statusCode = 404; return res.end('{"error":"Run not found"}'); }
     res.end(JSON.stringify({ runId, status: runnerStates[runId] }));
@@ -419,19 +438,20 @@ test('run records nothing will finish any more are settled from the target, neve
     directLive: { agentId: 'main', deadlineAt: now + 600_000 },
   };
   for (const [runId, record] of Object.entries(runs)) await store.recordRun('reconcile0001', runId, { ...record, status: 'running' });
-  // A remote target knows the session under its own agent name.
-  await store.create({ sessionId: 'reconcile0002', userId: 'u1', agentId: 'workerAlias', remoteOrchestrator: `http://127.0.0.1:${runner.address().port}` });
-  await store.recordRun('reconcile0002', 'remoteDone', { agentId: 'workerAlias', deadlineAt: 1, status: 'running' });
-  const agentRegistry = { get: id => (id === 'workerAlias' ? { remoteAgentId: 'worker' } : undefined) };
+  // A legacy cross-host Session without an A2A binding has nothing left to ask and is settled as interrupted.
+  await store.create({ sessionId: 'reconcile0002', userId: 'u1', agentId: 'workerAlias' });
+  await store.recordRun('reconcile0002', 'remoteLost', { agentId: 'workerAlias', deadlineAt: 1, status: 'running' });
   const app = express();
   app.use((req, _res, next) => { req.auth = { userId: 'u1', roles: ['user'] }; next(); });
   app.use('/api/sessions', buildSessionsRouter(store));
   const server = app.listen(0, '127.0.0.1');
   await new Promise(resolve => server.once('listening', resolve));
   try {
-    assert.equal(await reconcileRuns(store, now, agentRegistry), 5);
+    assert.equal(await reconcileRuns(store, now), 5);
     const outcome = async runId => { const run = await store.readRun('reconcile0001', runId); return [run.status, run.errorCode]; };
-    assert.equal((await store.readRun('reconcile0002', 'remoteDone')).status, 'done');
+    const lost = await store.readRun('reconcile0002', 'remoteLost');
+    assert.deepEqual([lost.status, lost.errorCode], ['error', 'INTERRUPTED']);
+    assert.equal(asked.includes('remoteLost'), false);
     assert.deepEqual(await outcome('delegOld'), ['error', 'INTERRUPTED']);
     assert.deepEqual(await outcome('delegLive'), ['running', undefined], 'a delegation of this process finishes itself');
     assert.deepEqual(await outcome('directDone'), ['done', undefined]);

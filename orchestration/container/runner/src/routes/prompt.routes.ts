@@ -13,7 +13,8 @@ import { cleanupSessionResources } from '@earendil-works/pi-ai';
 import type { AgentSessionEvent } from '@earendil-works/pi-coding-agent';
 import { calculateContextTokens, estimateTokens } from '@earendil-works/pi-coding-agent';
 
-import { AGENT_ID } from '../config.js';
+import { AGENT_ID, FILE_ROOT, STORAGE_DOMAIN_ID } from '../config.js';
+import { assertStorageRoot, resolveFileReferences, StorageError } from '../shared-storage.js';
 import { ExecutionFailure, heartbeatMs, waitForStop } from '../utils/execution-policy.js';
 import { agentLog } from '../logger.js';
 import type { AgentConfig } from '../agent-config.js';
@@ -116,6 +117,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
     res.once('close', close);
     let execution: PromptExecution | undefined;
     try {
+      await assertStorageRoot(FILE_ROOT, STORAGE_DOMAIN_ID);
       if (res.destroyed) close();
       execution = await startPromptExecution(sessionId, { ...req.body, kind }, preparation.signal);
       preparation.signal.throwIfAborted();
@@ -139,8 +141,8 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
       const message = error instanceof Error ? error.message : String(error);
       const duplicate = (error as NodeJS.ErrnoException).code === 'EEXIST';
       agentLog('ERROR', sessionId, `prompt:start_failed ${message}`);
-      if (!res.destroyed) res.status(duplicate ? 409 : error instanceof ExecutionFailure ? 503 : message.startsWith('Invalid') ? 400 : 500)
-        .json({ error: message, code: duplicate ? 'RUN_ALREADY_EXISTS' : error instanceof ExecutionFailure ? error.code : 'RUN_START_FAILED', phase: 'admission' });
+      if (!res.destroyed) res.status(duplicate ? 409 : error instanceof StorageError ? error.status : error instanceof ExecutionFailure ? 503 : message.startsWith('Invalid') ? 400 : 500)
+        .json({ error: message, code: duplicate ? 'RUN_ALREADY_EXISTS' : error instanceof StorageError ? error.code : error instanceof ExecutionFailure ? error.code : 'RUN_START_FAILED', phase: 'admission' });
       return undefined;
     } finally {
       res.off('close', close);
@@ -153,7 +155,10 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
     const entry = await getOrRestoreSession(sessionId);
     if (!entry) return res.status(404).json({ error: 'Session not found' });
 
-    const { message, attachments = [] } = req.body as { message: string; attachments?: any[] };
+    const { message } = req.body as { message: string };
+    let attachments;
+    try { attachments = await resolveFileReferences(FILE_ROOT, STORAGE_DOMAIN_ID, { storageDomainId: STORAGE_DOMAIN_ID, storageUserId: entry.storageUserId ?? entry.userId }, (req.body.attachments ?? []).map((file: any) => file.fileRef)); }
+    catch (error: any) { return res.status(error.status ?? 400).json({ error: error.message, code: error.code ?? 'ATTACHMENT_FAILED' }); }
     if (!message) return res.status(400).json({ error: 'message required' });
 
     if (promptProcessingLock.has(sessionId)) {
@@ -383,7 +388,10 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
     const entry = await getOrRestoreSession(sessionId);
     if (!entry) return res.status(404).json({ error: 'Session not found' });
 
-    const { message, attachments = [] } = req.body as { message: string; attachments?: any[] };
+    const { message } = req.body as { message: string };
+    let attachments;
+    try { attachments = await resolveFileReferences(FILE_ROOT, STORAGE_DOMAIN_ID, { storageDomainId: STORAGE_DOMAIN_ID, storageUserId: entry.storageUserId ?? entry.userId }, (req.body.attachments ?? []).map((file: any) => file.fileRef)); }
+    catch (error: any) { return res.status(error.status ?? 400).json({ error: error.message, code: error.code ?? 'ATTACHMENT_FAILED' }); }
     if (!message) return res.status(400).json({ error: 'message required' });
 
     if (promptProcessingLock.has(sessionId)) {

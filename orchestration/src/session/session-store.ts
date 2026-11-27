@@ -15,6 +15,7 @@ import { isValidSessionId } from '../orchestrator/delegation-capability.js';
 import { RUN_ID_PATTERN } from '../utils/request-lifecycle.js';
 
 const INDEX_FILE = path.join(SESSION_ROOT, 'sessions.json');
+const DELETED_SESSIONS_FILE = path.join(SESSION_ROOT, 'deleted-sessions.log');
 
 /** Archived or being deleted: history stays readable, but no new work may start. */
 export function isSessionClosed(record: Pick<SessionRecord, 'status'>): boolean {
@@ -24,16 +25,41 @@ export function isSessionClosed(record: Pick<SessionRecord, 'status'>): boolean 
 export class SessionStore {
   private sessions = new Map<string, SessionRecord>();
   private persistence = Promise.resolve();
+  private deletedSessions = new Set<string>();
+  private persistedDeletedSessions = new Set<string>();
+  private pendingTombstones = new Map<string, Promise<void>>();
+  private readonly pendingRunWrites = new Map<string, Promise<void>>();
+  private deletedSessionsPersistence = Promise.resolve();
   /** False when no index existed; startup sweeps must not treat that as "no live sessions". */
   indexLoaded = false;
 
   async recordRun(sessionId: string, runId: string, record: object): Promise<void> {
+    const previous = this.pendingRunWrites.get(sessionId) ?? Promise.resolve();
+    const current = previous.catch(() => undefined).then(() => this.writeRun(sessionId, runId, record));
+    this.pendingRunWrites.set(sessionId, current);
+    try { await current; }
+    finally { if (this.pendingRunWrites.get(sessionId) === current) this.pendingRunWrites.delete(sessionId); }
+  }
+
+  private async writeRun(sessionId: string, runId: string, record: object): Promise<void> {
     if (!isValidSessionId(sessionId) || !RUN_ID_PATTERN.test(runId)) throw new Error('Invalid run identity');
+    const checkA2AOwner = () => {
+      if (this.wasDeleted(sessionId)) throw new Error('Session was deleted');
+      const owner = 'agentId' in record && typeof record.agentId === 'string' ? this.getByAgent(sessionId, record.agentId) : this.get(sessionId);
+      if (owner && isSessionClosed(owner)) throw new Error('Session was closed');
+      if ('transport' in record && record.transport === 'a2a' && !owner) throw new Error('A2A Session was closed');
+    };
+    checkA2AOwner();
     const directory = path.join(SESSION_ROOT, 'runs', sessionId);
     await fs.mkdir(directory, { recursive: true });
     const filename = path.join(directory, `${runId}.json`);
     const temporary = `${filename}.${nanoid(8)}.tmp`;
     await fs.writeFile(temporary, JSON.stringify(record), 'utf8');
+    try { checkA2AOwner(); }
+    catch (error) {
+      await fs.rm(temporary, { force: true });
+      throw error;
+    }
     await fs.rename(temporary, filename);
   }
 
@@ -76,10 +102,33 @@ export class SessionStore {
     return found;
   }
 
-  async setRemoteOrchestrator(sessionId: string, agentId: string, remoteOrchestrator: string): Promise<void> {
+  async bindA2ACleanup(sessionId: string, agentId: string, binding: SessionRecord['a2aCleanup'], deleting = false): Promise<void> {
     const record = this.getByAgent(sessionId, agentId);
-    if (!record) throw new Error('Session routing record not found');
-    record.remoteOrchestrator = remoteOrchestrator;
+    if (!record || (!deleting && (this.wasDeleted(sessionId) || isSessionClosed(record)))) throw new Error('Session was closed');
+    record.a2aCleanup = binding;
+    await this._persist();
+  }
+
+  async activateA2ASession(sessionId: string, agentId: string): Promise<void> {
+    const record = this.getByAgent(sessionId, agentId);
+    if (!record || isSessionClosed(record)) throw new Error('Session is unavailable or closed');
+    record.status = 'active';
+    await this._persist();
+  }
+
+  async updateA2AUsage(sessionId: string, agentId: string, turnCount: number, usage: TokenUsage): Promise<void> {
+    const record = this.getByAgent(sessionId, agentId);
+    if (!record || isSessionClosed(record) || turnCount < record.turnCount) return;
+    record.turnCount = turnCount;
+    record.tokenUsage = usage;
+    record.lastActivityAt = Date.now();
+    await this._persist();
+  }
+
+  async sealExecutionContext(sessionId: string, agentId: string, delegated = false): Promise<void> {
+    const record = this.getByAgent(sessionId, agentId);
+    if (!record || (delegated ? record.mode !== 'delegated' : !record.executionContext)) throw new Error('Remote execution context index is unavailable');
+    record.status = 'deleting';
     await this._persist();
   }
 
@@ -89,6 +138,20 @@ export class SessionStore {
 
   async init(): Promise<void> {
     await fs.mkdir(SESSION_ROOT, { recursive: true });
+    try {
+      let contents = await fs.readFile(DELETED_SESSIONS_FILE, 'utf-8');
+      if (contents && !contents.endsWith('\n')) {
+        const lastLineEnd = contents.lastIndexOf('\n') + 1;
+        await fs.truncate(DELETED_SESSIONS_FILE, lastLineEnd);
+        contents = contents.slice(0, lastLineEnd);
+      }
+      const ids = contents.split(/\r?\n/).filter(Boolean);
+      if (ids.some(id => !isValidSessionId(id))) throw new Error(`Invalid deleted session ledger in ${DELETED_SESSIONS_FILE}`);
+      this.deletedSessions = new Set(ids);
+      this.persistedDeletedSessions = new Set(ids);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
     try {
       const raw = await fs.readFile(INDEX_FILE, 'utf-8');
       const records: unknown = JSON.parse(raw);
@@ -115,6 +178,12 @@ export class SessionStore {
         }
         const r = candidate as unknown as SessionRecord;
         normalized = normalized || !r.mode;
+        if ('remoteOrchestrator' in candidate) {
+          // Removed routing: such records stay visible and locally deletable; their remote data needs manual cleanup.
+          delete (r as unknown as Record<string, unknown>).remoteOrchestrator;
+          normalized = true;
+          console.warn(`[SessionStore] Session ${r.sessionId}/${r.agentId} used removed remoteOrchestrator routing; remote data must be cleaned up manually`);
+        }
         const group = bySessionId.get(r.sessionId) ?? [];
         group.push(r);
         bySessionId.set(r.sessionId, group);
@@ -152,9 +221,13 @@ export class SessionStore {
   async create(params: {
     sessionId?: string;
     userId: string;
+    storageUserId?: string;
     agentId: string;
     agentEndpoint?: string;
-    remoteOrchestrator?: string;
+    a2aCardUrl?: string;
+    a2a?: SessionRecord['a2a'];
+    status?: SessionRecord['status'];
+    executionContext?: boolean;
     originOrchestrator?: string;
     mode?: SessionRecord['mode'];
     parentSessionId?: string;
@@ -163,13 +236,15 @@ export class SessionStore {
   }): Promise<SessionRecord> {
     const sessionId = params.sessionId ?? nanoid(16);
     if (!isValidSessionId(sessionId)) throw new Error('Invalid session ID');
+    if (this.wasDeleted(sessionId)) throw new Error('Session ID was already deleted');
     const record: SessionRecord = {
       sessionId,
       userId: params.userId,
+      ...(params.storageUserId ? { storageUserId: params.storageUserId } : {}),
       agentId: params.agentId,
       createdAt: Date.now(),
       lastActivityAt: Date.now(),
-      status: 'active',
+      status: params.status ?? 'active',
       mode: params.mode ?? 'direct',
       parentSessionId: params.parentSessionId,
       parentAgentId: params.parentAgentId,
@@ -177,12 +252,37 @@ export class SessionStore {
       turnCount: 0,
       tokenUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalCostUsd: 0 },
       agentEndpoint: params.agentEndpoint,
-      remoteOrchestrator: params.remoteOrchestrator,
+      a2aCardUrl: params.a2aCardUrl,
+      a2a: params.a2a,
+      executionContext: params.executionContext,
       ...(params.originOrchestrator ? { originOrchestrator: params.originOrchestrator } : {}),
     };
     this.sessions.set(this._key(sessionId, params.agentId), record);
     await this._persist();
     return record;
+  }
+
+  wasDeleted(sessionId: string): boolean {
+    return this.deletedSessions.has(sessionId);
+  }
+
+  async markDeleted(sessionId: string): Promise<void> {
+    if (!isValidSessionId(sessionId)) throw new Error('Invalid session ID');
+    this.deletedSessions.add(sessionId);
+    const pending = this.pendingTombstones.get(sessionId);
+    if (pending) return pending;
+    if (this.persistedDeletedSessions.has(sessionId)) return;
+    const next = this.deletedSessionsPersistence.then(async () => {
+      await fs.appendFile(DELETED_SESSIONS_FILE, `${sessionId}\n`, 'utf8');
+      this.persistedDeletedSessions.add(sessionId);
+    });
+    this.pendingTombstones.set(sessionId, next);
+    this.deletedSessionsPersistence = next.catch(error => console.error('[SessionStore] Deleted session persistence failed:', error));
+    try {
+      await next;
+    } finally {
+      if (this.pendingTombstones.get(sessionId) === next) this.pendingTombstones.delete(sessionId);
+    }
   }
 
   /**
@@ -211,7 +311,7 @@ export class SessionStore {
   }
 
   /** 取得某個 Session 及其所有委派子孫記錄。 */
-  getTree(sessionId: string): SessionRecord[] {
+  getTree(sessionId: string, userId = this.get(sessionId)?.userId): SessionRecord[] {
     const records: SessionRecord[] = [];
     const pending = [sessionId];
     const visited = new Set<string>();
@@ -219,10 +319,12 @@ export class SessionStore {
       const currentId = pending.pop()!;
       if (visited.has(currentId)) continue;
       visited.add(currentId);
-      const currentRecords = this.getAllBySessionId(currentId);
+      const currentRecords = this.getAllBySessionId(currentId).filter(record => record.userId === userId);
       records.push(...currentRecords);
       for (const record of this.sessions.values()) {
-        if (record.parentSessionId === currentId && !visited.has(record.sessionId)) {
+        if (record.parentSessionId === currentId && record.userId === userId
+          && currentRecords.some(parent => !record.parentAgentId || record.parentAgentId === parent.agentId)
+          && !visited.has(record.sessionId)) {
           pending.push(record.sessionId);
         }
       }
@@ -233,7 +335,7 @@ export class SessionStore {
   /** 列出特定使用者的所有 session 記錄（含委派建立的子記錄） */
   listByUser(userId: string): SessionRecord[] {
     return Array.from(this.sessions.values())
-      .filter((s) => s.userId === userId)
+      .filter((s) => s.userId === userId && !s.executionContext)
       .sort((a, b) => b.lastActivityAt - a.lastActivityAt);
   }
 
@@ -248,11 +350,14 @@ export class SessionStore {
   }
 
   /** 刪除此 sessionId 的所有記錄（主記錄 + 所有委派子記錄） */
-  async delete(sessionId: string): Promise<void> {
-    const tree = this.getTree(sessionId);
+  async delete(sessionId: string, userId?: string): Promise<void> {
+    const tree = this.getTree(sessionId, userId);
     const treeKeys = new Set(tree.map(r => this._key(r.sessionId, r.agentId)));
     const keys = [...treeKeys];
     if (keys.length === 0) return;
+    const ids = [...new Set(tree.map(record => record.sessionId))];
+    await Promise.all(ids.map(id => this.markDeleted(id)));
+    await Promise.all(ids.map(id => this.pendingRunWrites.get(id)?.catch(() => undefined)));
     for (const k of keys) this.sessions.delete(k);
     await this._persist();
     for (const id of new Set(tree.map(record => record.sessionId))) {
@@ -290,8 +395,8 @@ export class SessionStore {
    * Durably accepts the deletion of a session tree before any target is contacted, so a crash or a
    * failed target leaves a retryable record instead of a half-deleted, still-usable conversation.
    */
-  async markDeleting(sessionId: string): Promise<SessionRecord[]> {
-    const tree = this.getTree(sessionId);
+  async markDeleting(sessionId: string, userId?: string): Promise<SessionRecord[]> {
+    const tree = this.getTree(sessionId, userId);
     if (!tree.length) return tree;
     const now = Date.now();
     for (const record of tree) {
@@ -302,8 +407,8 @@ export class SessionStore {
     return tree;
   }
 
-  async recordDeletionAttempt(sessionId: string, failures: string[]): Promise<void> {
-    const roots = this.getAllBySessionId(sessionId).filter(record => record.deletion);
+  async recordDeletionAttempt(sessionId: string, failures: string[], userId?: string): Promise<void> {
+    const roots = this.getAllBySessionId(sessionId).filter(record => record.deletion && (!userId || record.userId === userId));
     if (!roots.length) return;
     for (const record of roots) {
       record.deletion = {
@@ -320,8 +425,9 @@ export class SessionStore {
   pendingDeletions(): SessionRecord[] {
     const seen = new Set<string>();
     return [...this.sessions.values()].filter(record => {
-      if (!record.deletion || seen.has(record.sessionId)) return false;
-      seen.add(record.sessionId);
+      const identity = record.sessionId + '\0' + record.userId;
+      if (!record.deletion || seen.has(identity)) return false;
+      seen.add(identity);
       return true;
     });
   }

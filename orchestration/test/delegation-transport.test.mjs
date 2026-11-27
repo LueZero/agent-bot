@@ -32,51 +32,6 @@ test('a target that resets before response headers is TARGET_UNAVAILABLE, not a 
   );
 });
 
-test('local and remote incomplete streams fail instead of producing delegation_end', async t => {
-  const express = (await import('express')).default;
-  const { A2ARouter } = await import('../src/orchestrator/a2a-router.ts');
-  const app = express();
-  app.use(express.json());
-  let abortedRun;
-  app.post('/sessions', (_req, res) => res.json({ ok: true }));
-  app.post('/sessions/:id/abort', (req, res) => {
-    abortedRun = req.body.runId;
-    res.json({ ok: true, stopped: true });
-  });
-  const stream = (_req, res) => {
-    res.set('Content-Type', 'text/event-stream');
-    res.end('data: {"type":"text_delta","delta":"unfinished"}\n\n');
-  };
-  app.post('/sessions/:id/prompt/stream', stream);
-  app.post('/a2a/call/stream', stream);
-  const server = app.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  const base = `http://127.0.0.1:${server.address().port}`;
-  try {
-    for (const remote of [false, true]) {
-      await t.test(remote ? 'remote EOF' : 'local EOF', async () => {
-        const created = [];
-        const agent = remote ? { id: 'main', remoteOrchestrator: base } : { id: 'main', endpoint: base };
-        const router = new A2ARouter({ getA2A: () => agent }, {
-          get: () => ({ userId: 'test-user' }), getByAgent: () => undefined, create: async record => created.push(record),
-        });
-        const events = [];
-        const result = await router.callStream({ fromAgentId: 'worker', fromSessionId: 'parent', toAgentId: 'main', prompt: 'task', waitForResult: true, runId: 'test-run', traceId: 'same-trace', timeoutMs: 1000 }, event => events.push(event));
-        assert.equal(result.status, 'error');
-        assert.equal(result.errorCode, 'STREAM_INCOMPLETE');
-        assert.equal(events.some(event => event.type === 'delegation_end'), false);
-        assert.equal(created[0].mode, 'delegated');
-        assert.equal(created[0].agentId, 'main');
-        assert.ok(events.every(event => event.traceId === 'same-trace'));
-        if (!remote) assert.equal(abortedRun, 'test-run');
-      });
-    }
-  } finally {
-    server.closeAllConnections();
-    await new Promise(resolve => server.close(resolve));
-  }
-});
-
 test('direct chat EOF, disconnect, and 404 recovery all use controlled cancellation', async t => {
   const express = (await import('express')).default;
   const { buildMessagesRouter } = await import('../src/routes/messages.ts');

@@ -4,15 +4,15 @@
  * POST /api/sessions              建立新 session（代理到 agent endpoint）
  * GET  /api/sessions              列出使用者的所有 session
  * GET  /api/sessions/:id          取得 session 詳細
- * DELETE /api/sessions/:id        封存 session
+ * DELETE /api/sessions/:id        刪除對話與委派子樹，等待各端確認
  */
 
 import { Router } from 'express';
 import { z } from 'zod';
-import multer from 'multer';
+import { singleFileUpload } from '../utils/upload.js';
 import fetch from 'node-fetch';
 import { getUserId } from '../middleware/auth.js';
-import { A2A_SHARED_SECRET, MAX_FILE_SIZE_BYTES, REMOTE_ORCHESTRATORS, SESSION_MAX_AGE_DAYS } from '../config.js';
+import { MAX_FILE_SIZE_BYTES, SESSION_MAX_AGE_DAYS } from '../config.js';
 import { eventLog } from '../logger.js';
 import { isSessionClosed, type SessionStore } from '../session/session-store.js';
 import { askParentLiveness, type ParentLiveness } from '../orchestrator/session-liveness.js';
@@ -30,12 +30,14 @@ import { nanoid } from 'nanoid';
 import { withExecutionPolicy, requestPolicy, readNodePolicy, policyForRun } from '../orchestrator/execution-policy.js';
 import { abortTimeoutMs, failureMessage } from '../utils/execution-policy.js';
 import { consumeSSE, StreamFailure } from '../utils/sse.js';
+import { a2aSessionStats, a2aTranscript, directA2AClient, ensureRemoteContext, resolveSessionBinding, sessionManagement, sessionBindingFromCard } from '../a2a/session-client.js';
+import { fetchAgentCard } from '../a2a/card.js';
 
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_FILE_SIZE_BYTES } });
+const upload = singleFileUpload(MAX_FILE_SIZE_BYTES);
 
-/** session 所有權檢查：userid 不存在 = 將被 init() 就路過濰的舊 session，拒絕存取（不再用 undefined=allow 遏輯） */
+/** Only the authenticated owner may access a Session. */
 function sessionBelongsTo(sessionUserId: string | undefined, requestUserId: string): boolean {
-  if (!sessionUserId) return false; // 無 userId 的 session 不應存在（init 會过濰）
+  if (!sessionUserId) return false;
   return sessionUserId === requestUserId;
 }
 import type { AgentRegistry } from '../orchestrator/agent-registry.js';
@@ -48,6 +50,11 @@ function isReadOnlySession(session: { mode: string; legacySharedSession?: boolea
   return session.mode !== 'direct' || session.legacySharedSession === true;
 }
 
+/** A record served by another host; only A2A-bound Sessions can still reach it. */
+function isRemoteRecord(session: SessionRecord): boolean {
+  return !session.agentEndpoint;
+}
+
 /** Rejects new work on a session that is archived or whose deletion was accepted. */
 export function rejectClosedSession(session: SessionRecord, res: import('express').Response): boolean {
   if (!isSessionClosed(session)) return false;
@@ -58,22 +65,10 @@ export function rejectClosedSession(session: SessionRecord, res: import('express
   return true;
 }
 
-function remoteAgentIdOf(agentRegistry: AgentRegistry | undefined, agentId: string): string {
-  return agentRegistry?.get(agentId)?.remoteAgentId ?? agentId;
-}
-
-function getRemoteAgentId(req: import('express').Request, agentId: string): string {
-  return remoteAgentIdOf((req.app as any)._agentRegistry as AgentRegistry | undefined, agentId);
-}
-
 const CreateSessionSchema = z.object({
   agentId: z.string().min(1),
   sessionId: z.string().optional(), // 跨主機時可由呼叫方指定（統一 ID）
 });
-
-function remoteHeaders(userId: string): Record<string, string> {
-  return { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId };
-}
 
 /**
  * Session creation failed with a timeout, network error or 5xx, so the target may still have created it.
@@ -99,62 +94,67 @@ const inFlightDeletions = new Map<string, Promise<string[]>>();
 export function removeSessionTree(
   sessionStore: SessionStore, fileService: FileService | undefined, sessionId: string, userId: string,
 ): Promise<string[]> {
-  const running = inFlightDeletions.get(sessionId);
+  const identity = sessionId + '\0' + userId;
+  const running = inFlightDeletions.get(identity);
   if (running) return running;
   const attempt = removeSessionTreeOnce(sessionStore, fileService, sessionId, userId)
-    .finally(() => inFlightDeletions.delete(sessionId));
-  inFlightDeletions.set(sessionId, attempt);
+    .finally(() => inFlightDeletions.delete(identity));
+  inFlightDeletions.set(identity, attempt);
   return attempt;
 }
 
 async function removeSessionTreeOnce(
   sessionStore: SessionStore, fileService: FileService | undefined, sessionId: string, userId: string,
 ): Promise<string[]> {
-  const allRecords = await sessionStore.markDeleting(sessionId);
+  const allRecords = await sessionStore.markDeleting(sessionId, userId);
   if (!allRecords.length) return [];
-  // 重複的 remoteOrchestrator URL 只呼叫一次
-  const notifiedRemotes = new Set<string>();
   const failures: string[] = [];
   for (const r of allRecords) {
-    const remoteKey = `${r.remoteOrchestrator ?? ''}:${r.sessionId}`;
-    if (r.remoteOrchestrator && !notifiedRemotes.has(remoteKey)) {
-      notifiedRemotes.add(remoteKey);
+    if (!r.agentEndpoint && !r.a2a && !r.a2aCleanup) {
       try {
-        const resp = await fetch(
-          `${r.remoteOrchestrator}/api/sessions/${r.sessionId}`,
-          { method: 'DELETE', headers: {
-            'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId,
-            ...(r.parentSessionId ? { 'X-Delegation-Parent': r.parentSessionId } : {}),
-          }, signal: AbortSignal.timeout(readNodePolicy().connectTimeoutMs) },
-        );
-        // 202: the remote node accepted the deletion durably and finishes it with its own retries.
-        if (!resp.ok && resp.status !== 404) failures.push(`${r.agentId}: HTTP ${resp.status} ${await resp.text()}`);
-        else await resp.text();
-      } catch (e: any) {
-        console.warn(`[sessions] Remote DELETE failed for ${sessionId}:`, e.message);
-        failures.push(`${r.agentId}: ${e.message}`);
+        if (!r.a2aCardUrl) throw new Error('No remote deletion endpoint was recorded');
+        const target = await fetchAgentCard(r.a2aCardUrl, AbortSignal.timeout(readNodePolicy().connectTimeoutMs));
+        const binding = sessionBindingFromCard(target, r.sessionId, 'delegated');
+        await sessionStore.bindA2ACleanup(r.sessionId, r.agentId, binding, true);
+      } catch (error) {
+        failures.push(r.agentId + ': remote deletion cannot be confirmed: ' + String(error));
+        continue;
       }
     }
-    if (r.agentEndpoint) {
+    if (r.a2a || r.a2aCleanup) {
       try {
-        const response = await fetch(`${r.agentEndpoint}/sessions/${r.sessionId}`, {
-          method: 'DELETE', headers: runnerAuthHeaders(), signal: AbortSignal.timeout(readNodePolicy().connectTimeoutMs),
-        });
-        if (!response.ok && response.status !== 404) failures.push(`${r.agentId}: HTTP ${response.status} ${await response.text()}`);
-        else await response.text();
+        const response = await sessionManagement(r, 'delete', 'DELETE', '', undefined, readNodePolicy().connectTimeoutMs);
+        const result = await response.json() as { status?: unknown };
+        if (response.status !== 200 || result.status !== 'deleted') {
+          failures.push(`${r.agentId}: remote deletion is not confirmed (HTTP ${response.status})`);
+        }
       } catch (error) {
         failures.push(`${r.agentId}: ${String(error)}`);
       }
+      continue;
+    }
+    if (!r.agentEndpoint) {
+      failures.push(r.agentId + ': remote deletion endpoint is unavailable');
+      continue;
+    }
+    try {
+      const response = await fetch(`${r.agentEndpoint}/sessions/${r.sessionId}`, {
+        method: 'DELETE', headers: runnerAuthHeaders(), signal: AbortSignal.timeout(readNodePolicy().connectTimeoutMs),
+      });
+      if (!response.ok && response.status !== 404) failures.push(`${r.agentId}: HTTP ${response.status} ${await response.text()}`);
+      else await response.text();
+    } catch (error) {
+      failures.push(`${r.agentId}: ${String(error)}`);
     }
   }
   if (failures.length) {
     console.warn(`[sessions] Cleanup of ${sessionId} incomplete; will retry:`, failures);
-    await sessionStore.recordDeletionAttempt(sessionId, failures);
+    await sessionStore.recordDeletionAttempt(sessionId, failures, userId);
     return failures;
   }
   eventLog.session('delete', sessionId);
   const removedIds = allRecords.map(record => record.sessionId);
-  await sessionStore.delete(sessionId);
+  await sessionStore.delete(sessionId, userId);
   try {
     await fileService?.releaseSessions(id => sessionStore.get(id) !== undefined, removedIds);
   } catch (error) {
@@ -181,21 +181,16 @@ export async function retryPendingDeletions(
 
 /**
  * A delegated child whose parent is not on this node was started by another Orchestrator. It is removed
- * after SESSION_MAX_AGE_DAYS idle only when its source node explicitly confirms the parent is gone or
- * being deleted; an unreachable or older source keeps it. Children without a recorded source (created
- * before the source was recorded) ask the configured remote nodes, and are kept when there are none.
+ * after SESSION_MAX_AGE_DAYS idle only when its recorded source node explicitly confirms the parent is gone
+ * or being deleted; an unreachable source, or a child without a recorded source, is kept.
  */
 export async function purgeOrphanedDelegations(
-  sessionStore: SessionStore, fileService: FileService | undefined, agentRegistry?: AgentRegistry,
+  sessionStore: SessionStore, fileService: FileService | undefined,
 ): Promise<number> {
   const cutoff = Date.now() - SESSION_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
   const candidates = sessionStore.orphanedDelegations(cutoff);
   if (!candidates.length) return 0;
   const timeoutMs = readNodePolicy().connectTimeoutMs;
-  const knownRemotes = [...new Set([
-    ...REMOTE_ORCHESTRATORS,
-    ...(agentRegistry?.list() ?? []).map(agent => agent.remoteOrchestrator).filter((url): url is string => !!url),
-  ])];
   const silentOrigins = new Set<string>();
   const answers = new Map<string, ParentLiveness>();
   const ask = async (origin: string, parentSessionId: string, userId: string): Promise<ParentLiveness> => {
@@ -213,7 +208,7 @@ export async function purgeOrphanedDelegations(
   let removed = 0;
   let kept = 0;
   for (const record of candidates) {
-    const origins = record.originOrchestrator ? [record.originOrchestrator] : knownRemotes;
+    const origins = record.originOrchestrator ? [record.originOrchestrator] : [];
     // Without any node to ask (e.g. a child recorded before sources were tracked) nothing can confirm the parent is gone.
     let verdict: ParentLiveness = origins.length ? 'absent' : 'unknown';
     for (const origin of origins) {
@@ -266,13 +261,10 @@ async function persistReportedOutcome(sessionStore: SessionStore, sessionId: str
   return false;
 }
 
-async function fetchRunState(session: SessionRecord, runId: string, timeoutMs: number, agentId = session.agentId) {
-  const remote = session.remoteOrchestrator;
-  const base = remote ?? session.agentEndpoint;
-  if (!base) throw new Error('Run target unavailable');
-  const suffix = remote ? `?agentId=${encodeURIComponent(agentId)}` : '';
-  return fetch(`${base}${remote ? '/api' : ''}/sessions/${session.sessionId}/runs/${runId}${suffix}`, {
-    headers: remote ? { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': session.userId } : runnerAuthHeaders(),
+async function fetchRunState(session: SessionRecord, runId: string, timeoutMs: number) {
+  if (!session.agentEndpoint) throw new Error('Run target unavailable');
+  return fetch(`${session.agentEndpoint}/sessions/${session.sessionId}/runs/${runId}`, {
+    headers: runnerAuthHeaders(),
     signal: AbortSignal.timeout(timeoutMs),
   });
 }
@@ -284,7 +276,7 @@ async function fetchRunState(session: SessionRecord, runId: string, timeoutMs: n
  * - a direct conversation whose stream broke is asked of its target once the deadline has passed; a target
  *   with no record of the run means it was lost (INTERRUPTED), an unreachable target is retried next pass.
  */
-export async function reconcileRuns(sessionStore: SessionStore, processStartedAt: number, agentRegistry?: AgentRegistry): Promise<number> {
+export async function reconcileRuns(sessionStore: SessionStore, processStartedAt: number): Promise<number> {
   let settled = 0;
   for (const { sessionId, runId, record } of await sessionStore.runningRuns()) {
     const policy = (record.policy ?? readNodePolicy()) as ExecutionPolicy;
@@ -302,11 +294,22 @@ export async function reconcileRuns(sessionStore: SessionStore, processStartedAt
       if (!expired) continue;
       const session = (typeof record.agentId === 'string' && sessionStore.getByAgent(sessionId, record.agentId)) || sessionStore.get(sessionId);
       if (!session) continue;
-      // The remote Orchestrator knows the session under its own agent name; a wrong name would read as "no such run".
-      const response = await fetchRunState(
-        session, runId, readNodePolicy().connectTimeoutMs,
-        session.remoteOrchestrator ? remoteAgentIdOf(agentRegistry, session.agentId) : session.agentId,
-      );
+      if (session.a2a && record.transport === 'a2a' && typeof record.message === 'string') {
+        await directA2AClient(sessionStore).send(session, record.message, runId, Number(record.deadlineAt), policy, () => {}, -1, {
+          kind: record.kind === 'compaction' ? 'compaction' : 'prompt',
+          ...(typeof record.customInstructions === 'string' ? { customInstructions: record.customInstructions } : {}),
+        });
+        continue;
+      }
+      if (!session.agentEndpoint) {
+        // A cross-host run without an A2A binding has no queryable target any more.
+        await sessionStore.finishRun(sessionId, runId, {
+          status: 'error', errorCode: 'INTERRUPTED', errorMessage: 'The run target is not reachable through A2A',
+        });
+        settled++;
+        continue;
+      }
+      const response = await fetchRunState(session, runId, readNodePolicy().connectTimeoutMs);
       if (response.status === 404) {
         await response.text();
         await sessionStore.finishRun(sessionId, runId, {
@@ -328,21 +331,6 @@ export async function reconcileRuns(sessionStore: SessionStore, processStartedAt
 
 export function buildSessionsRouter(sessionStore: SessionStore, fileService?: FileService) {
   const router = Router();
-  // A trusted Orchestrator's compensating DELETE may arrive before its delayed POST (see
-  // discardUncertainSession). Remember the unknown ID so the late POST cannot create an orphan.
-  const deletedBeforeCreate = new Map<string, number>();
-  const TOMBSTONE_MS = 10 * 60_000;
-  const tombstoned = (sessionId: string) => {
-    const at = deletedBeforeCreate.get(sessionId);
-    if (at !== undefined && Date.now() - at > TOMBSTONE_MS) deletedBeforeCreate.delete(sessionId);
-    return deletedBeforeCreate.has(sessionId);
-  };
-  const tombstone = (sessionId: string) => {
-    const now = Date.now();
-    for (const [id, at] of deletedBeforeCreate) if (now - at > TOMBSTONE_MS) deletedBeforeCreate.delete(id);
-    deletedBeforeCreate.set(sessionId, now);
-  };
-
   // 建立新 session
   router.post('/', async (req, res) => {
     const userId = getUserId(req);
@@ -360,7 +348,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
       if (!roles.includes('service')) {
         return res.status(403).json({ error: 'Only trusted orchestrators may provide a sessionId' });
       }
-      if (tombstoned(parsed.data.sessionId)) {
+      if (sessionStore.wasDeleted(parsed.data.sessionId)) {
         return res.status(409).json({ error: 'Session was deleted before it was created', code: 'SESSION_DELETED' });
       }
       const existing = sessionStore.getAllBySessionId(parsed.data.sessionId);
@@ -385,41 +373,25 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
       return res.status(404).json({ error: `Agent "${agentId}" not found` });
     }
 
-    if (agentDef.remoteOrchestrator) {
-      let createdSessionId: string | undefined;
+    if (agentDef.a2a?.cardUrl && !agentDef.endpoint) {
+      let created: SessionRecord | undefined;
       try {
-        const remoteAgentId = agentDef.remoteAgentId ?? agentId;
-        // 來源端先建立 session（取得 sessionId），再帶給遠端代理人使用（統一 ID）
-        const session = await sessionStore.create({
-          sessionId: parsed.data.sessionId, userId, agentId, remoteOrchestrator: agentDef.remoteOrchestrator, mode: 'direct',
+        const sessionId = parsed.data.sessionId ?? nanoid(16);
+        const binding = await resolveSessionBinding(agentDef, sessionId, AbortSignal.timeout(readNodePolicy().connectTimeoutMs));
+        created = await sessionStore.create({
+          sessionId, userId, agentId, mode: 'direct', status: 'creating',
+          a2a: binding, a2aCardUrl: binding.cardUrl,
         });
-        createdSessionId = session.sessionId;
-        const remoteResp = await fetch(`${agentDef.remoteOrchestrator}/api/sessions`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-A2A-Secret': A2A_SHARED_SECRET,
-            'X-Forwarded-User': userId,
-          },
-          body: JSON.stringify({ agentId: remoteAgentId, sessionId: session.sessionId }),
-          signal: AbortSignal.timeout(readNodePolicy().connectTimeoutMs),
+        await ensureRemoteContext(sessionStore, created, readNodePolicy().connectTimeoutMs);
+        return res.status(201).json(created);
+      } catch (error) {
+        eventLog.error('a2a:context-create', String(error));
+        // A timeout is uncertain: retain creating/binding so deletion and retry use the same context.
+        return res.status(502).json({
+          code: 'A2A_SESSION_CREATE_FAILED',
+          error: error instanceof Error ? error.message : String(error),
+          ...(created ? { sessionId: created.sessionId, status: created.status } : {}),
         });
-
-        if (!remoteResp.ok) {
-          await sessionStore.delete(session.sessionId);
-          const errText = await remoteResp.text();
-          if (remoteResp.status >= 500) discardUncertainSession(`${agentDef.remoteOrchestrator}/api/sessions/${session.sessionId}`, remoteHeaders(userId));
-          return res.status(502).json({ error: `Remote worker error: ${errText}` });
-        }
-
-        eventLog.session('create', session.sessionId, { agent: agentId, user: userId, type: 'remote' });
-        return res.status(201).json(session);
-      } catch (err: any) {
-        if (createdSessionId) {
-          await sessionStore.delete(createdSessionId);
-          discardUncertainSession(`${agentDef.remoteOrchestrator}/api/sessions/${createdSessionId}`, remoteHeaders(userId));
-        }
-        return res.status(502).json({ error: `Remote worker unreachable: ${err.message}` });
       }
     }
 
@@ -508,9 +480,16 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
   router.delete('/:id', async (req, res) => {
     const userId = getUserId(req);
     // 取得所有共用此 sessionId 的記錄（主記錄 + 委派建立的子記錄）
-    const allRecords = sessionStore.getTree(req.params.id);
+    const allRecords = sessionStore.getTree(req.params.id, userId);
     const service = ((req as import('express').Request & { auth?: { roles?: string[] } }).auth?.roles ?? []).includes('service');
-    if (allRecords.length === 0 && service && isValidSessionId(req.params.id)) tombstone(req.params.id);
+    if (allRecords.length === 0 && service && isValidSessionId(req.params.id)) {
+      try {
+        await sessionStore.markDeleted(req.params.id);
+      } catch (error) {
+        console.error('[sessions] Could not persist Session tombstone:', error);
+        return res.status(500).json({ error: 'Unable to persist Session deletion state', code: 'TOMBSTONE_UNAVAILABLE' });
+      }
+    }
     if (allRecords.length === 0 || !allRecords.every(r => sessionBelongsTo(r.userId, userId))) {
       return res.status(404).json({ error: 'Session not found' });
     }
@@ -519,6 +498,13 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
       record.sessionId === req.params.id && record.mode === 'delegated' && record.parentSessionId === parent);
     if (allRecords.every(isReadOnlySession) && !trustedCascade) {
       return res.status(403).json({ error: 'Delete the parent session to remove delegated history' });
+    }
+
+    try {
+      for (const id of new Set(allRecords.map(record => record.sessionId))) await sessionStore.markDeleted(id);
+    } catch (error) {
+      console.error('[sessions] Could not persist Session tree tombstones:', error);
+      return res.status(500).json({ error: 'Unable to persist Session deletion state', code: 'TOMBSTONE_UNAVAILABLE' });
     }
 
     const failures = await removeSessionTree(sessionStore, fileService, req.params.id, userId);
@@ -548,22 +534,13 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     if (!session || !sessionBelongsTo(session.userId, userId)) {
       return res.status(404).json({ error: 'Session not found' });
     }
-    // 跨主機 session：轉發到遠端 Orchestrator（帶上 agentId）
-    if (!session.agentEndpoint && session.remoteOrchestrator) {
-      try {
-        const qs = `?agentId=${encodeURIComponent(getRemoteAgentId(req, session.agentId))}`;
-        const r = await fetch(
-          `${session.remoteOrchestrator}/api/sessions/${sessionId}/messages${qs}`,
-          { headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId }, signal: AbortSignal.timeout(readNodePolicy().connectTimeoutMs) },
-        );
-        if (!r.ok) return res.status(502).json({ error: `Remote history returned HTTP ${r.status}` });
-        const data = await r.json() as unknown;
-        return res.json(Array.isArray(data) ? data : []);
-      } catch (error) {
-        return res.status(502).json({ error: `Remote history unavailable: ${String(error)}` });
+    if (session.a2a) {
+      try { return res.json(await a2aTranscript(session)); }
+      catch (error) {
+        eventLog.error('a2a:transcript', String(error));
+        return res.status(500).json({ error: 'Unable to read Session transcript' });
       }
     }
-
     const endpoint = session.agentEndpoint;
     if (!endpoint) return res.json([]);
     try {
@@ -586,6 +563,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     let recordedCallId: unknown;
     try {
       const recorded = await sessionStore.readRun(session.sessionId, req.params.runId);
+      if (session.a2a && recorded.transport === 'a2a') return res.json(recorded);
       if (recorded.status === 'done' || recorded.status === 'error') return res.json(recorded);
       recordedCallId = recorded.callId;
     } catch (error) {
@@ -594,13 +572,11 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
         return res.status(500).json({ error: 'Unable to read run state' });
       }
     }
-    const remote = session.remoteOrchestrator;
-    if (!remote && !session.agentEndpoint) return res.status(503).json({ error: 'Run target unavailable' });
+    if (!session.agentEndpoint) return res.status(503).json({ error: 'Run target unavailable' });
     try {
       const response = await fetchRunState(
         session, req.params.runId,
         (await policyForRun(sessionStore, session.sessionId, req.params.runId)).connectTimeoutMs,
-        remote ? getRemoteAgentId(req, session.agentId) : session.agentId,
       );
       const raw = await response.json() as Record<string, unknown>;
       if (!response.ok) return res.status(response.status).json(raw);
@@ -634,26 +610,36 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     const runId = parsed.data.runId ?? nanoid();
     const policy = requestPolicy(res);
     const deadlineAt = Math.min(parsed.data.deadlineAt ?? Infinity, Date.now() + policy.runTimeoutMs);
-    const remote = session.remoteOrchestrator;
-    const endpoint = remote ?? session.agentEndpoint;
-    if (!endpoint) return res.status(503).json({ error: 'Agent endpoint not available' });
-    const lifetime = requestLifecycle(res, deadlineAt);
-    const headers = remote
-      ? { 'Content-Type': 'application/json', 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId }
-      : runnerAuthHeaders({
-          'Content-Type': 'application/json',
-          'X-Delegation-Capability': issueDelegationCapability({ sessionId: session.sessionId, agentId: session.agentId, userId, runId, deadlineAt }),
+    if (session.a2a) {
+      try {
+        let terminal: Record<string, unknown> | undefined;
+        await directA2AClient(sessionStore).send(session, content, runId, deadlineAt, policy, event => {
+          if (event.type === 'done' || event.type === 'error') terminal = event;
         });
+        if (terminal?.type !== 'done') return res.status(502).json({ error: terminal?.message ?? 'A2A Run result is unconfirmed', code: terminal?.code ?? 'STATE_UNAVAILABLE', runId });
+        return res.json({ success: true, runId });
+      } catch (error) {
+        eventLog.error('a2a:direct-send', String(error));
+        return res.status(502).json({ error: 'A2A message failed', runId });
+      }
+    }
+    const endpoint = session.agentEndpoint;
+    if (!endpoint) return res.status(503).json({ error: 'Agent endpoint not available', code: 'TARGET_UNAVAILABLE' });
+    const lifetime = requestLifecycle(res, deadlineAt);
+    const headers = runnerAuthHeaders({
+      'Content-Type': 'application/json',
+      'X-Delegation-Capability': issueDelegationCapability({ sessionId: session.sessionId, agentId: session.agentId, userId, runId, deadlineAt }),
+    });
     let dispatched = false;
     let targetFailure = false;
     try {
       lifetime.signal.throwIfAborted();
       dispatched = true;
-      const r = await fetchWithHeaderTimeout(remote ? `${endpoint}/api/messages/send` : `${endpoint}/sessions/${session.sessionId}/prompt/stream`, {
+      const r = await fetchWithHeaderTimeout(`${endpoint}/sessions/${session.sessionId}/prompt/stream`, {
         method: 'POST',
         headers,
         body: JSON.stringify({
-          message: content, sessionId: session.sessionId, agentId: getRemoteAgentId(req, session.agentId),
+          message: content, sessionId: session.sessionId, agentId: session.agentId,
           runId, traceId: runId, deadlineAt, executionPolicy: policy,
         }),
       }, lifetime.signal, policy.connectTimeoutMs);
@@ -681,10 +667,10 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
       const code = failureCode(err, lifetime.signal);
       if (dispatched && code !== 'TARGET_UNAVAILABLE') {
         try {
-          const stopped = await fetch(remote ? `${endpoint}/api/messages/abort` : `${endpoint}/sessions/${session.sessionId}/abort`, {
+          const stopped = await fetch(`${endpoint}/sessions/${session.sessionId}/abort`, {
             method: 'POST', headers,
-            body: JSON.stringify({ sessionId: session.sessionId, agentId: getRemoteAgentId(req, session.agentId), runId, reason: code }),
-            signal: AbortSignal.timeout(abortTimeoutMs(policy, remote ? 2 : 1)),
+            body: JSON.stringify({ sessionId: session.sessionId, agentId: session.agentId, runId, reason: code }),
+            signal: AbortSignal.timeout(abortTimeoutMs(policy, 1)),
           });
           stopConfirmed = stopped.status === 200 && (await stopped.json() as { stopped?: boolean }).stopped === true;
         } catch (error) { console.warn('[sessions] STOP_UNCONFIRMED:', error); }
@@ -718,16 +704,11 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
       lastPromptActivity: null,
     };
 
-    if (session.remoteOrchestrator) {
-      try {
-        const r = await fetch(
-          `${session.remoteOrchestrator}/api/sessions/${req.params.id}/stats`,
-          { headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId }, signal: AbortSignal.timeout(readNodePolicy().connectTimeoutMs) },
-        );
-        if (!r.ok) return res.json(emptyStats);
-        return res.json(await r.json());
-      } catch {
-        return res.json(emptyStats);
+    if (session.a2a) {
+      try { return res.json(await a2aSessionStats(session)); }
+      catch (error) {
+        eventLog.error('a2a:stats', String(error));
+        return res.status(500).json({ error: 'Unable to read Session usage' });
       }
     }
 
@@ -745,291 +726,77 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     }
   });
 
-  // ── Workspace 檔案列表 / 下載（代理到 agent runner）────────────────────────
 
-  // GET /api/sessions/:id/workspace  — 列出工作區檔案清單
+  // Compatibility URLs now resolve the shared user file tree on this node, never a Runner.
+  router.use('/:id', (req, res, next) => {
+    if (!/\/(workspace|files)(\/|$)/.test(req.path)) return next();
+    const session = getRequestedSession(sessionStore, req.params.id, req.query.agentId as string | undefined);
+    if (!session || !sessionBelongsTo(session.userId, getUserId(req))) return res.status(404).json({ error: 'Session not found' });
+    if (req.method !== 'GET' && isReadOnlySession(session)) return res.status(403).json({ error: 'Delegated sessions are read-only' });
+    if (req.method !== 'GET' && rejectClosedSession(session, res)) return;
+    next();
+  });
+  const fileFailure = (res: import('express').Response, error: any) => res.status(error.status ?? (error instanceof FilePolicyError ? 415 : 404)).json({ error: error.message, code: error.code });
   router.get('/:id/workspace', async (req, res) => {
-    const userId = getUserId(req);
-    const agentId = req.query.agentId as string | undefined;
-    const session = getRequestedSession(sessionStore, req.params.id, agentId);
-    if (!session || !sessionBelongsTo(session.userId, userId)) {
-      return res.status(404).json({ error: 'Session not found' });
-    }
-
-    // 跨主機 session：remoteOrchestrator 優先（委派/直連皆有可能同時有 agentEndpoint）
-    if (session.remoteOrchestrator) {
-      try {
-        const remoteAgentId = getRemoteAgentId(req, session.agentId);
-        const r = await fetch(
-          `${session.remoteOrchestrator}/api/sessions/${req.params.id}/workspace?agentId=${encodeURIComponent(remoteAgentId)}`,
-          { headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId }, signal: AbortSignal.timeout(readNodePolicy().connectTimeoutMs) },
-        );
-        if (!r.ok) throw new Error(`Workspace request failed: HTTP ${r.status}`);
-        const data = await r.json() as unknown;
-        if (!Array.isArray(data)) throw new Error('Invalid workspace list response');
-        return res.json(data);
-      } catch (error) {
-        eventLog.error('workspace:list', String(error));
-        return res.status(502).json({ error: 'Unable to retrieve remote workspace', code: 'WORKSPACE_UNAVAILABLE' });
-      }
-    }
-
-    const endpoint = session.agentEndpoint;
-    if (!endpoint) return res.status(503).json({ error: 'Workspace endpoint unavailable' });
     try {
-      const r = await fetch(`${endpoint}/sessions/${req.params.id}/workspace`, {
-        headers: runnerAuthHeaders(),
-        signal: AbortSignal.timeout(readNodePolicy().connectTimeoutMs),
-      });
-      if (!r.ok) throw new Error(`Workspace request failed: HTTP ${r.status}`);
-      const data = await r.json() as unknown;
-      if (!Array.isArray(data)) throw new Error('Invalid workspace list response');
-      return res.json(data);
-    } catch (error) {
-      eventLog.error('workspace:list', String(error));
-      return res.status(502).json({ error: 'Unable to retrieve workspace', code: 'WORKSPACE_UNAVAILABLE' });
-    }
+      if (!fileService) return res.status(503).json({ error: 'FileService unavailable' });
+      const files = await fileService.listByUser(getUserId(req));
+      res.json(files.map(file => ({ name: file.originalName, relativePath: file.relativePath, size: file.sizeBytes, modifiedAt: file.uploadedAt, fileRef: file.fileRef })));
+    } catch (error) { fileFailure(res, error); }
   });
-
-  // GET /api/sessions/:id/workspace/*  — 下載工作區內單一檔案（pipe 串流）
   router.get('/:id/workspace/*', async (req, res) => {
-    const userId = getUserId(req);
-    const agentId = req.query.agentId as string | undefined;
-    const session = getRequestedSession(sessionStore, req.params.id, agentId);
-    if (!session || !sessionBelongsTo(session.userId, userId)) {
-      return res.status(404).json({ error: 'Session not found' });
-    }
-
-    const relPath = (req.params as any)[0] as string ?? '';
-
-    // 跨主機 session：remoteOrchestrator 優先
-    if (session.remoteOrchestrator) {
-      return forwardDownload(
-        `${session.remoteOrchestrator}/api/sessions/${req.params.id}/workspace/${relPath}?agentId=${encodeURIComponent(getRemoteAgentId(req, session.agentId))}`,
-        { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId }, res,
-      );
-    }
-
-    const endpoint = session.agentEndpoint;
-    if (!endpoint) return res.status(503).json({ error: 'No agent endpoint' });
-    return forwardDownload(`${endpoint}/sessions/${req.params.id}/workspace/${relPath}`, runnerAuthHeaders(), res);
+    try {
+      if (!fileService) return res.status(503).json({ error: 'FileService unavailable' });
+      const record = await fileService.describePath((req.params as any)[0], getUserId(req));
+      const file = await fileService.readFile(record.fileId, getUserId(req));
+      res.setHeader('Content-Type', file.record.mimeType);
+      res.setHeader('Content-Disposition', 'attachment; filename="' + encodeURIComponent(file.record.originalName) + '"');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(file.buffer);
+    } catch (error) { fileFailure(res, error); }
   });
-
-  // ── Session-bound 檔案上傳（上傳到該 session 實際執行的主機）─────────────────────
-  // POST /api/sessions/:id/files  — 本機 session 存 Pi，跨主機 session proxy 到遠端
-  router.post('/:id/files', upload.single('file'), async (req, res) => {
-    const userId = getUserId(req);
-    const sessionId = req.params['id'] as string;
-    const agentId = req.query.agentId as string | undefined;
-    const session = getRequestedSession(sessionStore, sessionId, agentId);
-    if (!session || !sessionBelongsTo(session.userId, userId)) {
-      return res.status(404).json({ error: 'Session not found' });
-    }
-    if (isReadOnlySession(session)) return res.status(403).json({ error: 'Delegated sessions are read-only' });
-    if (rejectClosedSession(session, res)) return;
+  router.delete('/:id/workspace/*', async (req, res) => {
+    try {
+      if (!fileService) return res.status(503).json({ error: 'FileService unavailable' });
+      const record = await fileService.describePath((req.params as any)[0], getUserId(req));
+      await fileService.deleteFile(record.fileId, getUserId(req));
+      res.json({ ok: true });
+    } catch (error) { fileFailure(res, error); }
+  });
+  router.post('/:id/files', upload, async (req, res) => {
     if (!req.file) return res.status(400).json({ error: 'No file provided' });
     try {
-      // Checked here as well, so a cross-host session gets the same answer even from an older remote node.
-      resolveUploadType(req.file.originalname, req.file.buffer);
-    } catch (error) {
-      if (error instanceof FilePolicyError) return res.status(415).json({ error: error.message, code: error.code });
-      throw error;
-    }
-
-    // 跨主機 session：直接 proxy 到遠端，回傳遠端的 fileId（前台以此 ID 附在訊息中）
-    if (session.remoteOrchestrator) {
-      try {
-        const form = new FormData();
-        form.append('file', new Blob([new Uint8Array(req.file.buffer)], { type: req.file.mimetype }), req.file.originalname);
-        form.append('sessionId', sessionId);
-        const r = await fetch(`${session.remoteOrchestrator}/api/files/upload`, {
-          method: 'POST',
-          headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId },
-          body: form as any,
-          signal: AbortSignal.timeout(readNodePolicy().connectTimeoutMs),
-        });
-        if (!r.ok) {
-          const errText = await r.text();
-          // A refusal (type, size) is the user's answer; only transport/server faults are a gateway error.
-          let remoteError: { error?: string; code?: string } = {};
-          try { remoteError = JSON.parse(errText); } catch { /* plain text */ }
-          return res.status(r.status >= 400 && r.status < 500 ? r.status : 502).json({
-            error: `Remote upload failed: ${remoteError.error ?? errText}`,
-            ...(remoteError.code ? { code: remoteError.code } : {}),
-          });
-        }
-        const remoteRecord = await r.json() as { fileId: string; originalName: string; mimeType: string; sizeBytes: number };
-        eventLog.file('upload', remoteRecord.fileId, { session: sessionId, location: 'remote', name: remoteRecord.originalName, size: remoteRecord.sizeBytes });
-        return res.status(201).json(remoteRecord);
-      } catch (err: any) {
-        return res.status(502).json({ error: `Remote upload failed: ${err.message}` });
-      }
-    }
-
-    // 本機 session：存到 Pi FileService
-    if (!fileService) return res.status(503).json({ error: 'FileService not available' });
-    try {
+      if (!fileService) return res.status(503).json({ error: 'FileService unavailable' });
       const record = await fileService.saveFile({
-        buffer: req.file.buffer,
-        originalName: req.file.originalname,
-        mimeType: req.file.mimetype,
-        uploadedBy: userId,
-        isShared: false,
-        accessSessions: [sessionId],
+        buffer: req.file.buffer, originalName: req.file.originalname, uploadedBy: getUserId(req),
+        relativePath: typeof req.body.relativePath === 'string' ? req.body.relativePath : undefined,
+        overwrite: req.body.overwrite === 'true',
       });
-      eventLog.file('upload', record.fileId, { session: sessionId, location: 'local', name: record.originalName, size: record.sizeBytes });
-      return res.status(201).json(record);
-    } catch (err: any) {
-      return res.status(400).json({ error: err.message });
-    }
+      res.status(201).json(record);
+    } catch (error) { fileFailure(res, error); }
   });
-
-  // GET /api/sessions/:id/files  — 回傳此 session 上傳的檔案清單
-  // 跨主機 session proxy 到遠端；本機 session 直接查 FileService
   router.get('/:id/files', async (req, res) => {
-    const userId = getUserId(req);
-    const sessionId = req.params['id'] as string;
-    const agentId = req.query.agentId as string | undefined;
-    const session = getRequestedSession(sessionStore, sessionId, agentId);
-    if (!session || !sessionBelongsTo(session.userId, userId)) {
-      return res.status(404).json({ error: 'Session not found' });
-    }
-
-    // 跨主機 session：proxy 到遠端 Orchestrator
-    if (session.remoteOrchestrator) {
-      try {
-        const r = await fetch(
-          `${session.remoteOrchestrator}/api/sessions/${sessionId}/files?agentId=${encodeURIComponent(getRemoteAgentId(req, session.agentId))}`,
-          { headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId }, signal: AbortSignal.timeout(readNodePolicy().connectTimeoutMs) },
-        );
-        if (!r.ok) throw new Error(`File list request failed: HTTP ${r.status}`);
-        const data = await r.json() as unknown;
-        if (!Array.isArray(data)) throw new Error('Invalid file list response');
-        return res.json(data);
-      } catch (error) {
-        eventLog.error('files:list', String(error));
-        return res.status(502).json({ error: 'Unable to retrieve remote files', code: 'FILES_UNAVAILABLE' });
-      }
-    }
-
-    // 本機 session：直接從 FileService 列出該 session 可存取的檔案
-    if (!fileService) return res.status(503).json({ error: 'FileService unavailable' });
-    return res.json(fileService.listForSession(userId, sessionId));
+    try {
+      if (!fileService) return res.status(503).json({ error: 'FileService unavailable' });
+      res.json(await fileService.listByUser(getUserId(req)));
+    } catch (error) { fileFailure(res, error); }
   });
-
-  // GET /api/sessions/:id/files/:fileId  — session-bound 下載單一檔案
-  // 跨主機 session proxy 到遠端；本機 session 直接用 FileService 讀取
   router.get('/:id/files/:fileId', async (req, res) => {
-    const userId = getUserId(req);
-    const { id: sessionId, fileId } = req.params as { id: string; fileId: string };
-    const agentId = req.query.agentId as string | undefined;
-    const session = getRequestedSession(sessionStore, sessionId, agentId);
-    if (!session || !sessionBelongsTo(session.userId, userId)) {
-      return res.status(404).json({ error: 'Session not found' });
-    }
-
-    // 跨主機 session：proxy 到遠端 Orchestrator 下載
-    if (session.remoteOrchestrator) {
-      return forwardDownload(`${session.remoteOrchestrator}/api/files/${fileId}`, {
-        'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId,
-      }, res);
-    }
-
-    // 本機 session
-    if (!fileService) return res.status(503).json({ error: 'FileService not available' });
     try {
-      const { buffer, record } = await fileService.readFile(fileId, userId, sessionId);
+      if (!fileService) return res.status(503).json({ error: 'FileService unavailable' });
+      const { buffer, record } = await fileService.readFile(req.params.fileId, getUserId(req));
       res.setHeader('Content-Type', record.mimeType);
-      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(record.originalName)}"`);
+      res.setHeader('Content-Disposition', 'attachment; filename="' + encodeURIComponent(record.originalName) + '"');
       res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.send(Buffer.from(buffer));
-    } catch (err: any) {
-      res.status(404).json({ error: err.message });
-    }
+      res.send(buffer);
+    } catch (error) { fileFailure(res, error); }
   });
-
-  // DELETE /api/sessions/:id/files/:fileId  — session-bound 刪除
-  // 本機 session → 刪 Pi FileService；跨主機 session → proxy 到遠端 Orchestrator
   router.delete('/:id/files/:fileId', async (req, res) => {
-    const userId = getUserId(req);
-    const { id: sessionId, fileId } = req.params as { id: string; fileId: string };
-    const agentId = req.query.agentId as string | undefined;
-    const session = getRequestedSession(sessionStore, sessionId, agentId);
-    if (!session || !sessionBelongsTo(session.userId, userId)) {
-      return res.status(404).json({ error: 'Session not found' });
-    }
-    if (isReadOnlySession(session)) return res.status(403).json({ error: 'Delegated sessions are read-only' });
-
-    // 跨主機 session： proxy 刪除到遠端
-    if (session.remoteOrchestrator) {
-      try {
-        const r = await fetch(`${session.remoteOrchestrator}/api/files/${fileId}`, {
-          method: 'DELETE',
-          headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId },
-          signal: AbortSignal.timeout(readNodePolicy().connectTimeoutMs),
-        });
-        if (!r.ok) {
-          const txt = await r.text();
-          return res.status(r.status).json({ error: txt });
-        }
-        eventLog.file('delete', fileId, { session: sessionId, location: 'remote' });
-        return res.json({ ok: true });
-      } catch (err: any) {
-        return res.status(502).json({ error: `Remote delete failed: ${err.message}` });
-      }
-    }
-
-    // 本機 session
-    if (!fileService) return res.status(503).json({ error: 'FileService not available' });
     try {
-      await fileService.deleteFile(fileId, userId);
-      eventLog.file('delete', fileId, { session: sessionId, location: 'local' });
-      return res.json({ ok: true });
-    } catch (err: any) {
-      return res.status(404).json({ error: err.message });
-    }
-  });
-
-  // DELETE /api/sessions/:id/workspace/*  — 刪除工作區（AI 產出）內單一檔案
-  // 支援 ?agentId= 路由到正確 runner；跨主機 session proxy 到遠端 Orchestrator
-  router.delete('/:id/workspace/*', async (req, res) => {
-    const userId = getUserId(req);
-    const agentId = req.query.agentId as string | undefined;
-    const session = getRequestedSession(sessionStore, req.params.id, agentId);
-    if (!session || !sessionBelongsTo(session.userId, userId)) {
-      return res.status(404).json({ error: 'Session not found' });
-    }
-    if (isReadOnlySession(session)) return res.status(403).json({ error: 'Delegated sessions are read-only' });
-
-    const relPath = (req.params as any)[0] as string ?? '';
-
-    // 跨主機 session：remoteOrchestrator 優先
-    if (session.remoteOrchestrator) {
-      try {
-        const remoteAgentId = getRemoteAgentId(req, session.agentId);
-        const r = await fetch(
-          `${session.remoteOrchestrator}/api/sessions/${req.params.id}/workspace/${relPath}?agentId=${encodeURIComponent(remoteAgentId)}`,
-          { method: 'DELETE', headers: { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId }, signal: AbortSignal.timeout(readNodePolicy().connectTimeoutMs) },
-        );
-        if (!r.ok) return res.status(r.status).json({ error: 'Delete failed' });
-        return res.json({ ok: true });
-      } catch (err: any) {
-        return res.status(502).json({ error: err.message });
-      }
-    }
-
-    const endpoint = session.agentEndpoint;
-    if (!endpoint) return res.status(503).json({ error: 'No agent endpoint' });
-    try {
-      const r = await fetch(
-        `${endpoint}/sessions/${req.params.id}/workspace/${relPath}`,
-        { method: 'DELETE', headers: runnerAuthHeaders(), signal: AbortSignal.timeout(readNodePolicy().connectTimeoutMs) },
-      );
-      if (!r.ok) return res.status(r.status).json({ error: 'Delete failed' });
-      return res.json({ ok: true });
-    } catch (err: any) {
-      return res.status(502).json({ error: err.message });
-    }
+      if (!fileService) return res.status(503).json({ error: 'FileService unavailable' });
+      await fileService.deleteFile(req.params.fileId, getUserId(req));
+      res.json({ ok: true });
+    } catch (error) { fileFailure(res, error); }
   });
 
   return router;

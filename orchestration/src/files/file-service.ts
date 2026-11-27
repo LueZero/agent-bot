@@ -1,227 +1,109 @@
-/**
- * FileService
- *
- * 檔案上傳 / 下載 / 共享機制：
- *   - 上傳到 UPLOAD_ROOT/<uploadedBy>/<fileId>_<originalName>
- *   - 可設定公開共享（所有 session 可讀）或限制特定 session
- *   - 在 agent 容器內透過 /shared 目錄唯讀掛載
- *   - 支援公開下載（需提供 fileId）
- *
- * 安全：
- *   - 檔名清理（避免路徑穿越）
- *   - 檔案類型政策（file-policy.ts：副檔名白名單決定 MIME，拒絕執行檔）
- *   - 大小限制（由 MAX_FILE_SIZE_BYTES 控制）
- */
-
-import fs from 'fs/promises';
-import path from 'path';
-import { nanoid } from 'nanoid';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { CONTAINER_SHARED_DIR, MAX_FILE_SIZE_BYTES, UPLOAD_ROOT } from '../config.js';
+import { FILE_ROOT, CONTAINER_FILE_ROOT, MAX_FILE_SIZE_BYTES, STORAGE_DOMAIN_ID } from '../config.js';
 import type { UploadedFile } from '../types.js';
 import { resolveUploadType } from './file-policy.js';
+import {
+  assertStorageRoot, fileIdForPath, pathForFileId, relativeFilePath, resolveStoragePath,
+  storageUserRoot, safeUserId, listStorageFiles, writeStorageFile, validateFileRef, StorageError,
+  type FileReference, withStoragePathLock,
+} from './shared-storage.js';
 
-/** Runner-visible path; records written by a Windows host may contain backslashes. */
 export function sharedContainerPath(storagePath: string): string {
-  return `${CONTAINER_SHARED_DIR}/${storagePath.replace(/\\/g, '/')}`;
+  return `${CONTAINER_FILE_ROOT.replace(/\\/g, '/').replace(/\/$/, '')}/${storagePath.replace(/\\/g, '/')}`;
 }
 
+/** The shared directory is authoritative. IDs encode user-relative paths, never a node-local index. */
 export class FileService {
-  private files = new Map<string, UploadedFile>();
   readonly ready: Promise<void>;
-  private persistence = Promise.resolve();
-
-  constructor(private readonly root = UPLOAD_ROOT) {
-    this.ready = this._loadIndex();
+  constructor(readonly root = FILE_ROOT, readonly storageDomainId = STORAGE_DOMAIN_ID) {
+    this.ready = assertStorageRoot(root, storageDomainId).then(() => undefined);
   }
-
-  /**
-   * 儲存上傳的檔案
-   */
+  private record(userId: string, relativePath: string, size: number, modifiedAt: number): UploadedFile {
+    return {
+      fileId: fileIdForPath(relativePath, this.storageDomainId), fileRef: { storageDomainId: this.storageDomainId, relativePath },
+      relativePath, originalName: path.posix.basename(relativePath), mimeType: resolveUploadType(relativePath, Buffer.alloc(0)),
+      sizeBytes: size, uploadedBy: userId, storagePath: path.posix.join(safeUserId(userId), relativePath),
+      uploadedAt: modifiedAt, isShared: false,
+    };
+  }
   async saveFile(params: {
-    buffer: Buffer;
-    originalName: string;
-    /** Client- or peer-declared type; informational only, the stored type comes from the file policy. */
-    mimeType?: string;
-    uploadedBy: string;
-    isShared?: boolean;
-    accessSessions?: string[];
-    source?: UploadedFile['source'];
-    sessionBound?: boolean;
+    buffer: Buffer; originalName: string; relativePath?: string; overwrite?: boolean; mimeType?: string;
+    uploadedBy: string; isShared?: boolean; accessSessions?: string[]; source?: UploadedFile['source']; sessionBound?: boolean;
   }): Promise<UploadedFile> {
     await this.ready;
-    if (params.buffer.length > MAX_FILE_SIZE_BYTES) {
-      throw new Error(
-        `File too large: ${params.buffer.length} bytes (max ${MAX_FILE_SIZE_BYTES})`,
-      );
+    if (params.isShared) throw new StorageError('SHARING_UNSUPPORTED', 'Shared storage files remain scoped to their owner', 422);
+    if (params.buffer.length > MAX_FILE_SIZE_BYTES) throw new StorageError('FILE_TOO_LARGE', 'File exceeds the upload limit', 413);
+    const relative = relativeFilePath(params.relativePath ?? params.originalName);
+    resolveUploadType(relative, params.buffer);
+    await writeStorageFile(this.root, this.storageDomainId, params.uploadedBy, relative, params.buffer, params.overwrite);
+    return { ...await this.describePath(relative, params.uploadedBy), source: params.source };
+  }
+  async describePath(relativePath: string, userId: string, withHash = false): Promise<UploadedFile> {
+    await this.ready;
+    const relative = relativeFilePath(relativePath);
+    const absolute = await resolveStoragePath(this.root, this.storageDomainId, userId, relative);
+    const stat = await fs.stat(absolute);
+    if (!stat.isFile()) throw new StorageError('FILE_NOT_FOUND', 'Path is not a file', 404);
+    const record = this.record(userId, relative, stat.size, stat.mtimeMs);
+    if (withHash) {
+      const content = await fs.readFile(absolute);
+      record.mimeType = resolveUploadType(relative, content);
+      record.sha256 = createHash('sha256').update(content).digest('hex');
     }
-    const mimeType = resolveUploadType(params.originalName, params.buffer);
-
-    const sha256 = createHash('sha256').update(params.buffer).digest('hex');
-    if (params.source) {
-      const source = params.source;
-      const existing = [...this.files.values()].find(file =>
-        file.uploadedBy === params.uploadedBy && file.sha256 === sha256
-        && file.source?.sessionId === source.sessionId && file.source?.runId === source.runId
-        && file.source?.agentId === source.agentId && file.source?.path === source.path);
-      if (existing) return existing;
-    }
-    // 清理檔名（防止路徑穿越）
-    const safeName = path.basename(params.originalName).replace(/[^a-zA-Z0-9._-]/g, '_');
-    const fileId = nanoid(12);
-    const storageName = `${fileId}_${safeName}`;
-
-    const userDir = path.join(this.root, params.uploadedBy);
-    await fs.mkdir(userDir, { recursive: true });
-
-    const absolutePath = path.join(userDir, storageName);
-    await fs.writeFile(absolutePath, params.buffer);
-
-    const record: UploadedFile = {
-      fileId,
-      originalName: params.originalName,
-      mimeType,
-      sizeBytes: params.buffer.length,
-      uploadedBy: params.uploadedBy,
-      storagePath: path.posix.join(params.uploadedBy, storageName),
-      uploadedAt: Date.now(),
-      isShared: params.isShared ?? false,
-      accessSessions: params.accessSessions,
-      sha256,
-      source: params.source,
-      ...(params.sessionBound ? { sessionBound: true } : {}),
-    };
-
-    this.files.set(fileId, record);
-    await this._persistIndex();
     return record;
   }
-
-  /** 取得檔案 metadata */
-  getMetadata(fileId: string): UploadedFile | undefined {
-    return this.files.get(fileId);
+  async resolveReference(ref: FileReference, userId: string): Promise<UploadedFile> {
+    return this.describePath(validateFileRef(ref, this.storageDomainId).relativePath, userId);
   }
-
-  /**
-   * 讀取檔案內容（含存取控制）
-   */
-  async readFile(
-    fileId: string,
-    requestingUserId: string,
-    requestingSessionId?: string,
-  ): Promise<{ buffer: Buffer; record: UploadedFile }> {
-    await this.ready;
-    const record = this.files.get(fileId) ?? this.findByContainerPath(fileId);
-    if (!record) throw new Error(`File not found: ${fileId}`);
-
-    // 存取控制
-    const canAccess =
-      record.uploadedBy === requestingUserId ||
-      record.isShared ||
-      (requestingSessionId &&
-        record.accessSessions?.includes(requestingSessionId));
-
-    if (!canAccess) {
-      throw new Error(`Access denied to file ${fileId}`);
-    }
-
-    const absolutePath = path.join(this.root, record.storagePath);
-    const buffer = await fs.readFile(absolutePath);
+  async getMetadata(fileId: string, userId: string): Promise<UploadedFile> {
+    return this.describePath(pathForFileId(fileId, this.storageDomainId), userId);
+  }
+  async readFile(fileId: string, userId: string, _sessionId?: string): Promise<{ buffer: Buffer; record: UploadedFile }> {
+    const record = await this.getMetadata(fileId, userId);
+    const absolute = await resolveStoragePath(this.root, this.storageDomainId, userId, record.relativePath!);
+    const buffer = await fs.readFile(absolute);
+    record.mimeType = resolveUploadType(record.originalName, buffer);
     return { buffer, record };
   }
-
-  /** Agents often pass the read_shared_file path instead of the fileId it identifies. */
-  private findByContainerPath(value: string): UploadedFile | undefined {
-    const normalized = value.replace(/\\/g, '/');
-    if (!normalized.startsWith(`${CONTAINER_SHARED_DIR}/`)) return undefined;
-    return [...this.files.values()].find(file => sharedContainerPath(file.storagePath) === normalized);
-  }
-
-  /** 列出使用者上傳的檔案 */
-  listByUser(userId: string): UploadedFile[] {
-    return Array.from(this.files.values())
-      .filter((f) => f.uploadedBy === userId)
-      .sort((a, b) => b.uploadedAt - a.uploadedAt);
-  }
-
-  /** 列出特定 session 可存取的所有檔案 */
-  listForSession(userId: string, sessionId: string): UploadedFile[] {
-    return Array.from(this.files.values()).filter(
-      (f) =>
-        (f.uploadedBy === userId || f.isShared) && f.accessSessions?.includes(sessionId),
-    );
-  }
-
-  /** 刪除檔案（只有上傳者可刪除） */
-  async deleteFile(fileId: string, requestingUserId: string): Promise<void> {
-    const record = this.files.get(fileId);
-    if (!record) throw new Error(`File not found: ${fileId}`);
-    if (record.uploadedBy !== requestingUserId) {
-      throw new Error('Only the uploader can delete a file');
-    }
-
-    const absolutePath = path.join(this.root, record.storagePath);
-    await fs.unlink(absolutePath).catch(() => {});
-    this.files.delete(fileId);
-    await this._persistIndex();
-  }
-
-  /**
-   * Deletes session-bound copies that no live local session can reach.
-   * `onlySessions` limits the scan to copies of just-deleted sessions so in-flight copies are untouched.
-   */
-  async releaseSessions(isLive: (sessionId: string) => boolean, onlySessions?: Iterable<string>): Promise<number> {
+  async listByUser(userId: string): Promise<UploadedFile[]> {
     await this.ready;
-    const scope = onlySessions ? new Set(onlySessions) : undefined;
-    const removed = [...this.files.values()].filter(record =>
-      record.sessionBound
-      && (!scope || record.accessSessions?.some(id => scope.has(id)))
-      && !record.accessSessions?.some(isLive));
-    for (const record of removed) {
-      await fs.rm(path.join(this.root, record.storagePath), { force: true });
-      this.files.delete(record.fileId);
-    }
-    if (removed.length) await this._persistIndex();
-    return removed.length;
-  }
-
-  /** 共享檔案給指定 session */
-  async shareWithSession(
-    fileId: string,
-    requestingUserId: string,
-    sessionId: string,
-  ): Promise<void> {
-    const record = this.files.get(fileId);
-    if (!record) throw new Error(`File not found: ${fileId}`);
-    if (record.uploadedBy !== requestingUserId) {
-      throw new Error('Only the uploader can share a file');
-    }
-    record.accessSessions = [...(record.accessSessions ?? []), sessionId];
-    await this._persistIndex();
-  }
-
-  // ── Private ──────────────────────────────────────────────────────────────
-
-  private async _loadIndex(): Promise<void> {
-    await fs.mkdir(this.root, { recursive: true });
-    try {
-      const raw = await fs.readFile(path.join(this.root, 'files.json'), 'utf-8');
-      const records = JSON.parse(raw) as UploadedFile[];
-      for (const r of records) this.files.set(r.fileId, r);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    }
-  }
-
-  private async _persistIndex(): Promise<void> {
-    const records = Array.from(this.files.values());
-    const next = this.persistence.then(async () => {
-      const indexFile = path.join(this.root, 'files.json');
-      const temporary = `${indexFile}.${nanoid(8)}.tmp`;
-      await fs.writeFile(temporary, JSON.stringify(records, null, 2), 'utf8');
-      await fs.rename(temporary, indexFile);
+    const files = await listStorageFiles(this.root, this.storageDomainId, userId);
+    return files.flatMap(file => {
+      try { return [this.record(userId, file.relativePath, file.size, file.modifiedAt)]; }
+      catch { return []; }
     });
-    this.persistence = next.catch(error => console.error('[FileService] Index persistence failed:', error));
-    await next;
   }
+  async listForSession(userId: string, _sessionId: string): Promise<UploadedFile[]> { return this.listByUser(userId); }
+  async deleteFile(fileId: string, userId: string): Promise<void> {
+    const record = await this.getMetadata(fileId, userId);
+    await fs.unlink(await resolveStoragePath(this.root, this.storageDomainId, userId, record.relativePath!));
+  }
+  async deletePath(relativePath: string, userId: string, recursive = false): Promise<void> {
+    const target = await resolveStoragePath(this.root, this.storageDomainId, userId, relativePath);
+    const stat = await fs.lstat(target);
+    if (stat.isDirectory() && !recursive) throw new StorageError('DIRECTORY_NOT_EMPTY', 'Directory deletion requires recursive=true', 409);
+    await fs.rm(target, { recursive: stat.isDirectory(), force: false });
+  }
+  /** Session cleanup only releases execution data; user files always survive. */
+  async releaseSessions(_isLive: (sessionId: string) => boolean, _onlySessions?: Iterable<string>): Promise<number> { return 0; }
+  async shareWithSession(fileId: string, userId: string, _sessionId: string): Promise<void> { await this.getMetadata(fileId, userId); }
+  async createDirectory(relativePath: string, userId: string): Promise<void> {
+    const target = await resolveStoragePath(this.root, this.storageDomainId, userId, relativePath, true);
+    await fs.mkdir(target, { mode: 0o777 });
+    await fs.chmod(target, 0o777);
+  }
+  async renameFile(fileId: string, relativePath: string, userId: string): Promise<UploadedFile> {
+    const current = await this.getMetadata(fileId, userId);
+    const target = await resolveStoragePath(this.root, this.storageDomainId, userId, relativePath, true);
+    await withStoragePathLock(target, async () => {
+      try { await fs.lstat(target); throw new StorageError('FILE_CONFLICT', 'Destination already exists', 409); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      const original = await resolveStoragePath(this.root, this.storageDomainId, userId, current.relativePath!);
+      await fs.rename(original, target);
+    });
+    return this.describePath(relativePath, userId);
+  }
+  async userRoot(userId: string): Promise<string> { return storageUserRoot(this.root, this.storageDomainId, userId); }
 }

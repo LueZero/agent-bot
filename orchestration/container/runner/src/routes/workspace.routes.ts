@@ -59,14 +59,14 @@ async function resolveWorkspaceFile(workspaceDir: string, relPath: string): Prom
 
 async function resolveSessionWorkspaceDir(sessionId: string): Promise<string | null> {
   const entry = getSession(sessionId);
-  if (entry) return userAgentDir(entry.userId);
+  if (entry) return userAgentDir(entry.storageUserId ?? entry.userId);
   if (!isValidSessionId(sessionId)) return null;
 
   const metaPath = path.join(SESSIONS_DIR, sessionId, `${sessionId}.meta.json`);
   try {
-    const meta = JSON.parse(await fs.readFile(metaPath, 'utf8')) as { userId?: unknown };
+    const meta = JSON.parse(await fs.readFile(metaPath, 'utf8')) as { userId?: unknown; storageUserId?: string };
     return typeof meta.userId === 'string' && meta.userId
-      ? userAgentDir(meta.userId)
+      ? userAgentDir(meta.storageUserId ?? meta.userId)
       : null;
   } catch {
     return null;

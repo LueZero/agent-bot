@@ -1,25 +1,16 @@
-# Ch.16 — 遠端、跨主機與 A2A
+# 遠端、跨主機與 A2A
 
-這篇說明 Agent 分散在多台主機時，請求、委派、檔案與取消如何跨主機傳遞，以及目前的安全缺口。適合部署多主機環境或排查跨主機委派的人。
-
-對照教材：*claude-code-from-source* Ch.16 Remote。
+這篇說明 Runner 端的遠端執行、取消與信任邊界。完整對話流程圖見 [ARCHITECTURE.md](../ARCHITECTURE.md#對話流程)，Card 與 Session Extension 契約見 [A2A.md](../A2A.md)。
 
 ## 本篇重點
 
-- **判定：部分符合，安全閉環不足。**
-- 本機委派：Orchestrator 直連本機 Runner。跨主機：經對方 Orchestrator（`agent.json` 的 `remoteOrchestrator`／`remoteAgentId`），**不直接打遠端 Runner**。使用者直接對話遠端 Agent 也經本機 Orchestrator 代理。
-- 完成以收到終止事件為準：本機是 `done`、遠端是 `delegation_end`；缺少終止事件回 `STREAM_INCOMPLETE`。
+- 跨主機以 `a2a.cardUrl` 登錄，入口透過 A2A SDK 呼叫 Card 宣告的 A2A Server。遠端直聊要求 Session v1；本機與遠端委派皆由 Orchestrator A2A Client 發出。
+- 完成以收到終止事件為準：本機 direct 是 `done`，委派為 `delegation_end`；遠端 direct 必須先確認 A2A Task 終態才回 Web `done`。不完整的遠端串流保留未知狀態，用相同 Run 續接，不重做副作用。
 - 跨主機的逾時政策只能比本機更嚴，不能放寬。
-- 主要缺口：跨主機信任仍是整個節點共用的密鑰，且 Runner 的 shell 讀得到它。
 
-## 設計原則（教材）
+## 教材對照
 
-- 高頻的讀取串流與低頻的寫入請求分開，各自失敗、各自恢復。
-- 去重集合要有容量上限。
-- 永久性、暫時性、無法判定的失敗用不同的重連策略。
-- 在可能被攻擊的容器內，秘密要縮短落地與存活時間。
-- 傳輸層與 Agent 迴圈解耦。
-- 重連、權杖世代與回音去重要有明確契約。
+[教材第 16 章](https://github.com/alejandrobalderas/claude-code-from-source/blob/a6d5e452a8e0dd925c22c407c84611b1994562eb/book/ch16-remote.md)：教材關注遠端生命週期、雙向事件、去重與連線失敗。本平台採 A2A Task 與 Session v1，而非教材的 remote bridge；現況需依自己的 binding、grant、operation 與刪除確認契約判讀。
 
 ## pi 框架提供什麼
 
@@ -31,18 +22,22 @@
 
 ```text
 使用者
-  └─ HTTP／SSE → 本機 Orchestrator
-                   ├─ 本機 Agent → 本機 Runner（例如 worker-a）
-                   └─ 遠端 Agent → 對方 Orchestrator → 對方 Runner（例如 worker-b）
+  └─ HTTP／SSE → 本機 Orchestrator（A2A Client）
+                   ├─ 本機 Agent：聊天 Prompt SSE；委派 A2A → 本機 Runner
+                   └─ 遠端 Agent：讀 a2a.cardUrl → A2A → Card 宣告的 A2A Server
+                                   （對方 Runner 直接公開，或對方 Orchestrator Gateway）
 ```
 
 ### 請求與委派
 
-- 每次 prompt／委派有一個 `runId`、`parentRunId`、`traceId` 與絕對期限；Run 狀態存在磁碟。
-- 委派憑證是短效 HMAC，綁定 direct Session、Agent、使用者、Run 與期限；跨 Orchestrator 轉送仍以共用密鑰 `A2A_SHARED_SECRET` 認證，並以 `X-Forwarded-User` 傳遞使用者。
+- 每次 prompt／委派有 Run 與絕對期限，委派另關聯父 Run；Run 狀態存在磁碟。
+- 來源准入使用短效 capability，綁定 direct Session、Agent、使用者、Run 與期限。目標 A2A 使用服務密鑰；delegation profile 依服務認證及 forwarded user 執行，managed direct 另以 Session grant 驗證 issuer／subject、audience、context 與 scope。
+- Card 宣告 delegation profile 時，委派 envelope 的目標 ID 取自 Card 的 `params.agentId`，`childSessionId` 即 A2A `contextId`；未宣告時送標準文字 Task，不保證對方的子 Session 模式與單層限制。
 - 本機與遠端使用相同的子 Session ID（由父 Session＋目標 Agent 決定）。
 - 目標回報 `SESSION_BUSY` 時立即失敗，不重試。
 - SSE 解析使用 `StringDecoder`，避免中文等多位元組字元在分段處損壞。
+
+managed direct 若需要從遠端繼續委派，須經目標 Gateway 建立隱藏准入索引並簽發當地 capability；Runner 直接公開的 Session Extension 不會自動產生此索引。
 
 ### 逾時與錯誤
 
@@ -53,52 +48,26 @@
 
 ### 檔案
 
-- 送出：當回合附件在跨主機時先上傳到目標主機的 FileService，並檢查擁有者與路徑。
-- 交回：只交付 `delegate_status.artifacts` 列出的檔案（最多 8 個），經 SHA-256 驗證後存回來源 FileService。
+目前 cwd 為 `/agent-data/<userId>`，所有 Agent／Session 共用已驗證使用者檔案樹。AGENTS.md／Skills／工具從 `/agent-config` 載入，程式依 Dockerfile 放置；使用者交付物直接寫入共用根目錄，再以 `link_file` 取得入口下載連結。平台不建立固定分類目錄，詳見[檔案管理](../ARCHITECTURE.md#檔案管理)。
+
+帶檔工作要求 Card 宣告相同 storageDomainId；direct 以 Session grant 固定儲存使用者，委派以短效 storageGrant 綁定同一根目錄。入口與目標分別驗證參照，A2A 不傳檔案本體。入口檔案 API 驗證登入者後讀取共用使用者檔案。
 
 ### 刪除
 
-- 刪除父 Session 時連同子樹一起刪除（包含其他主機上的子 Session）。
-- 先標記 `deleting`，全部確認才真正刪除；否則回 202 `SESSION_DELETE_PENDING`，由背景重試。
-- 父 Session 在其他主機的委派子 Session，閒置超過 `SESSION_MAX_AGE_DAYS`（預設 30）且來源主機明確回答父 Session 不存在時才移除；來源連不上時保留。
+- 刪除父 Session 時連同子樹一起處理；先標記 `deleting`，全部確認才真正刪除，否則回 202 `SESSION_DELETE_PENDING`，由背景重試。
+- 跨主機 direct 透過 Session v1 DELETE 刪除遠端 context，只有 200 `deleted` 才算完成。
+- 跨主機委派 child：來源保存 Card 宣告的 delegatedDeletion 刪除 binding；遠端以 signed delegated grant 清理 context、對應主體的 Task 及 Gateway 索引。未確認時回 202 並保留重試資訊。Gateway 的閒置孤兒清理另保留為補救：超過 `SESSION_MAX_AGE_DAYS`（預設 30）且來源明確回答父 Session 不存在時才執行；來源失聯時保留。
 
-程式位置：[`src/orchestrator/a2a-router.ts`](../../src/orchestrator/a2a-router.ts)、[`src/routes/a2a.ts`](../../src/routes/a2a.ts)、[`src/routes/sessions.ts`](../../src/routes/sessions.ts)、[`container/runner/src/tools/delegate.ts`](../../container/runner/src/tools/delegate.ts)。
+程式位置：[`src/a2a/card.ts`](../../src/a2a/card.ts)、[`src/a2a/client.ts`](../../src/a2a/client.ts)、[`src/a2a/session-client.ts`](../../src/a2a/session-client.ts)、[`src/routes/a2a.ts`](../../src/routes/a2a.ts)、[`src/routes/sessions.ts`](../../src/routes/sessions.ts)、[`container/runner/src/tools/delegate.ts`](../../container/runner/src/tools/delegate.ts)、[`container/runner/src/a2a/server.ts`](../../container/runner/src/a2a/server.ts)。
 
-## 限制與待補
+## 後續改善與驗收
 
-最高優先：
-
-- Runner 除 `/health` 外要求共用密鑰標頭，但密鑰也在 Runner 的環境變數中，內建 shell 讀得到；Runner API 不驗證 Session 擁有者，因此可能繞過委派憑證直接呼叫 Runner。
-- 跨 Orchestrator 信任是整個節點共用的密鑰；沒有每個節點的 audience、nonce／防重放，`X-Forwarded-User` 沒有簽章，可被偽造。
-
-其次：
-
-- 缺少時間戳、請求摘要與有上限的重放快取。
-- Runner 掛載模型認證並把多個秘密放在環境變數，shell 讀得到。
-- 串流沒有事件序號與續傳游標，重連可能遺失或重複事件。
-- 結果的記憶體快取重啟後會遺失（Run 狀態仍在磁碟）；沒有跨節點交易或事件游標。
-- Prompt 預覽或完整 provider 紀錄可能複製敏感內容。
-- 跨主機附件依賴受信任的 Orchestrator 轉送；完整性檢查無法防範持有共用密鑰的惡意節點。
-
-## 建議方向與驗收
-
-- 保留各 Agent 的對外連接埠，但以「每個 Agent 的身分＋Session 授權」取代共用密鑰；不要以關閉連接埠代替認證設計。
-- Orchestrator → Runner 使用短效簽章（JWT 或 mTLS），內容包含簽發者、audience、Agent、使用者、Session、請求、期限、nonce，並綁定請求本文摘要；接收端使用有上限的重放快取。
-- SSE 事件帶 `streamId＋sequence`，支援快照與續傳。
-- 背景結果持久化，傳輸只傳參照。
-- 秘密由代理服務發放短效、限範圍的權杖，不整個掛載認證目錄。
-
-驗收：
-
-- 未驗證、過期、audience 錯誤、重放、本文遭竄改的請求全部被拒絕。
-- 沒有 Agent 範圍認證的來源即使連得到 Runner 連接埠，也無法讀寫 Session 或執行工作。
-- 斷線重連後事件只呈現一次，副作用至少做到冪等。
-- 遠端取消能真正停止目標工作並留下最終狀態。
-- 任何 Agent 都讀不到不屬於它的長效憑證。
+- 外部 Agent 自動發現仍待設計，不能把 list_agents 當成網路掃描或健康檢查。
+- 補兩台異質實機的 SMB／A2A、失聯恢復與憑證變更驗收；目前本機 Docker 節點測試範圍見[檔案管理](../ARCHITECTURE.md#檔案管理)。
 
 ## 相關文件
 
-- [Ch.07 並行](07-concurrency.md)：逾時、取消與錯誤碼
-- [Ch.08 子代理人](08-sub-agents.md)：委派規則與檔案交付
+- [並行](07-concurrency.md)：逾時、取消與錯誤碼
+- [子代理人](08-sub-agents.md)：委派規則與檔案交付
 - [SECURITY.md](../SECURITY.md)：認證與秘密管理
 - [AGENT.md](../AGENT.md)：多主機部署設定

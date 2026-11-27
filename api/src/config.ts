@@ -3,11 +3,11 @@ export const config = {
   host: process.env.API_HOST || "0.0.0.0",
 
   pg: {
-    host: process.env.DB_HOST || "192.168.8.199",
+    host: process.env.DB_HOST || "localhost",
     port: parseInt(process.env.DB_PORT || "5432", 10),
     user: process.env.DB_USER || "postgres",
-    password: process.env.DB_PASSWORD || "postgres",
-    database: process.env.DB_NAME || "xxx",
+    password: process.env.DB_PASSWORD || "",
+    database: process.env.DB_NAME || "agent-bot",
   },
 
   members: {

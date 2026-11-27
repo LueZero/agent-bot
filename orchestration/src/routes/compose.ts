@@ -21,6 +21,7 @@ import { promisify } from 'util';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import type { Request, Response, NextFunction } from 'express';
+import { COMPOSE_FILES, composeFileArgs } from '../utils/compose-config.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -31,16 +32,7 @@ const COMPOSE_DIR = process.env.COMPOSE_DIR
   : path.resolve(__dirname, '..', '..');
 
 // ── 允許操作的 service 名稱（排除 agent-base 與 orchestrator）──────────────
-const ALLOWED_SERVICES = new Set([
-  'agent-main'
-]);
-
-// ── compose 環境 → compose 檔案名稱 ─────────────────────────────────────────
-const COMPOSE_FILES: Record<string, string> = {
-  dev:  'docker-compose.yml',
-  qas:  'docker-compose-qas.yml',
-  prod: 'docker-compose-prod.yml',
-};
+const ALLOWED_SERVICES = new Set(['agent-main']);
 
 const defaultComposeEnv = (): string => process.env.DEPLOY_ENV ?? 'dev';
 
@@ -98,7 +90,7 @@ async function getContainerState(name: string): Promise<ContainerState> {
 
 // ── 服務靜態 metadata（供前台顯示）──────────────────────────────────────────
 const SERVICE_META: Record<string, { name: string; port: number; description: string }> = {
-  'agent-main':  { name: 'Main',  port: 8001, description: '主 Agent Runner' }
+  'agent-main': { name: 'Main', port: 8001, description: '主 Agent Runner' },
 };
 
 // ── 路由建立 ─────────────────────────────────────────────────────────────────
@@ -158,7 +150,7 @@ export function buildComposeRouter() {
       return res.status(400).json({ error: `Invalid env "${env}"` });
     try {
       const { stdout, stderr } = await execFileAsync('docker', [
-        'compose', '-f', path.join(COMPOSE_DIR, COMPOSE_FILES[env]),
+        'compose', ...composeFileArgs(COMPOSE_DIR, env),
         'up', '-d', '--no-build', '--pull', 'never', serviceId,
       ], { cwd: COMPOSE_DIR, env: NO_BUILDKIT });
       res.json({ success: true, serviceId, action: 'start', stdout, stderr });
@@ -178,7 +170,7 @@ export function buildComposeRouter() {
       return res.status(400).json({ error: `Invalid env "${env}"` });
     try {
       const { stdout, stderr } = await execFileAsync('docker', [
-        'compose', '-f', path.join(COMPOSE_DIR, COMPOSE_FILES[env]),
+        'compose', ...composeFileArgs(COMPOSE_DIR, env),
         'stop', serviceId,
       ], { cwd: COMPOSE_DIR });
       res.json({ success: true, serviceId, action: 'stop', stdout, stderr });
@@ -198,7 +190,7 @@ export function buildComposeRouter() {
       return res.status(400).json({ error: `Invalid env "${env}"` });
     try {
       const { stdout, stderr } = await execFileAsync('docker', [
-        'compose', '-f', path.join(COMPOSE_DIR, COMPOSE_FILES[env]),
+        'compose', ...composeFileArgs(COMPOSE_DIR, env),
         'restart', serviceId,
       ], { cwd: COMPOSE_DIR });
       res.json({ success: true, serviceId, action: 'restart', stdout, stderr });
@@ -216,7 +208,7 @@ export function buildComposeRouter() {
       return res.status(400).json({ error: `Service "${serviceId}" not in allowlist` });
     if (!COMPOSE_FILES[env])
       return res.status(400).json({ error: `Invalid env "${env}"` });
-    const composeArgs = ['-f', path.join(COMPOSE_DIR, COMPOSE_FILES[env])];
+    const composeArgs = composeFileArgs(COMPOSE_DIR, env);
     try {
       // 先停止，再移除容器（忽略 stop 錯誤，rm 才是關鍵）
       await execFileAsync('docker', ['compose', ...composeArgs, 'stop', serviceId], { cwd: COMPOSE_DIR }).catch(() => {});
@@ -241,7 +233,7 @@ export function buildComposeRouter() {
       return res.status(400).json({ error: `Invalid env "${env}"` });
     try {
       const { stdout, stderr } = await execFileAsync('docker', [
-        'compose', '-f', path.join(COMPOSE_DIR, COMPOSE_FILES[env]),
+        'compose', ...composeFileArgs(COMPOSE_DIR, env),
         'up', '-d', '--build', serviceId,
       ], { cwd: COMPOSE_DIR, env: NO_BUILDKIT });
       res.json({ success: true, serviceId, action: 'build', stdout, stderr });
@@ -268,27 +260,27 @@ export function buildComposeRouter() {
     if (!['start', 'stop', 'down', 'restart', 'build'].includes(action))
       return res.status(400).json({ error: `Invalid action "${action}"` });
 
-    const composeFile = path.join(COMPOSE_DIR, COMPOSE_FILES[env]);
+    const composeArgs = composeFileArgs(COMPOSE_DIR, env);
     let args: string[];
     switch (action) {
       case 'start':
         // --no-build: 不重新 build；--pull never: 不嘗試 pull（必須先用 Build & Up 建好 image）
         // --progress 放在 -f 之前（docker compose 全域旗標）
-        args = ['compose', '--progress', 'plain', '-f', composeFile,
+        args = ['compose', '--progress', 'plain', ...composeArgs,
                 'up', '-d', '--no-build', '--pull', 'never', serviceId];
         break;
       case 'stop':
-        args = ['compose', '--progress', 'plain', '-f', composeFile, 'stop', serviceId];
+        args = ['compose', '--progress', 'plain', ...composeArgs, 'stop', serviceId];
         break;
       case 'restart':
-        args = ['compose', '--progress', 'plain', '-f', composeFile, 'restart', serviceId];
+        args = ['compose', '--progress', 'plain', ...composeArgs, 'restart', serviceId];
         break;
       case 'down':
-        args = ['compose', '--progress', 'plain', '-f', composeFile, 'rm', '-sf', serviceId];
+        args = ['compose', '--progress', 'plain', ...composeArgs, 'rm', '-sf', serviceId];
         break;
       case 'build':
       default:
-        args = ['compose', '--progress', 'plain', '-f', composeFile, 'up', '-d', '--build', serviceId];
+        args = ['compose', '--progress', 'plain', ...composeArgs, 'up', '-d', '--build', serviceId];
     }
 
     // SSE headers

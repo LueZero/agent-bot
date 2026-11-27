@@ -12,11 +12,15 @@ export HOME=/home/node
 
 # 建立必要目錄（以 root 身份執行，可處理 volume 掛載後目錄為 root 所有的情況）
 RUNNER_LOGS="${RUNNER_LOGS_DIR:-/logs/agents/main}"
-mkdir -p "${WORKSPACE_DIR:-/workspace}" "${SESSIONS_DIR:-/sessions}" /shared "$RUNNER_LOGS"
+FILE_ROOT="${FILE_ROOT:-/agent-data}"
+if [ ! -r "$FILE_ROOT/.agent-storage.json" ]; then
+  echo "[entrypoint] Shared storage is not initialized or mounted at $FILE_ROOT" >&2
+  exit 1
+fi
+mkdir -p "${SESSIONS_DIR:-/sessions}" "$RUNNER_LOGS"
 
 # 修正 volume 掛載後可能由 root 建立的目錄擁有者，讓 node 用戶可寫入
-# /shared 也一併修正：volume 掛載後可能為 root 所有，導致 node user 無法讀取共享檔
-chown -R node:node "${WORKSPACE_DIR:-/workspace}" "${SESSIONS_DIR:-/sessions}" /shared "$RUNNER_LOGS" 2>/dev/null || true
+chown -R node:node "${SESSIONS_DIR:-/sessions}" "$RUNNER_LOGS" 2>/dev/null || true
 
 echo "[entrypoint] Starting agent runner..."
 echo "[entrypoint] Agent: ${AGENT_ID:-unknown}, Port: ${PORT:-3000}"

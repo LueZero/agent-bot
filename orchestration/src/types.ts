@@ -9,6 +9,28 @@
 /** 代理人工具白名單 */
 export type BuiltinTool = 'read' | 'bash' | 'edit' | 'write' | 'grep' | 'find' | 'ls';
 
+export interface AgentCardSkillConfig {
+  id: string;
+  name: string;
+  description: string;
+  tags?: string[];
+  examples?: string[];
+  inputModes?: string[];
+  outputModes?: string[];
+}
+
+export interface AgentCardProviderConfig {
+  organization: string;
+  url: string;
+}
+
+export interface AgentA2AConfig {
+  cardUrl?: string;
+  version?: string;
+  provider?: AgentCardProviderConfig;
+  skills?: AgentCardSkillConfig[];
+}
+
 /** 代理人設定（來自 agents/<name>/agent.json） */
 export interface AgentDefinition {
   /** 唯一識別符 */
@@ -33,6 +55,8 @@ export interface AgentDefinition {
   skillsMounts?: Record<string, string>;
   /** 是否允許代理人被 A2A 呼叫 */
   a2aEnabled?: boolean;
+  /** Card URL 是入口路由設定；version/provider/skills 是 Agent Server 的公開 metadata。 */
+  a2a?: AgentA2AConfig;
   /** 代理人是否可在直接 Session 中發起委派 */
   delegation?: {
     enabled: boolean;
@@ -42,29 +66,31 @@ export interface AgentDefinition {
   /** delegated Session 是否可載入 pi-subagents */
   allowSubagentWhenDelegated?: boolean;
   /**
-   * 代理人 HTTP 端點（獨立 agent runner 的 URL）。
-   * 設定後 orchestrator 將直接代理 session/訊息到此端點，無需 Docker 容器管理。
+   * 本機代理人的 Runner HTTP 端點；聊天走 direct SSE，委派讀取此端點的 Agent Card。
+   * 與 `a2a.cardUrl` 互斥：只設 `a2a.cardUrl` 的代理人視為遠端，聊天與委派皆走 A2A。
    * @example "http://localhost:3001"
    */
   endpoint?: string;
   /** 模型 Context Window 大小（tokens）；從 agent.json 直接傳至前台供 token 用量顯示 */
   contextWindow?: number;
-  /**
-   * 代理人所在 Orchestrator；若與自身位址相符，登錄時改用本機 endpoint。
-   * @example "http://worker-host:9000"
-   */
-  remoteOrchestrator?: string;
-  /**
-   * 遠端 worker 上的代理人 ID。
-   * 不填則預設與本機 agent ID 相同。
-   */
-  remoteAgentId?: string;
 }
 
 // ── Session ────────────────────────────────────────────────────────────────
 
 /** 會話狀態；deleting = 已受理刪除、仍在清理各端資料，不接受新工作。 */
-export type SessionStatus = 'active' | 'idle' | 'archived' | 'deleting';
+export type SessionStatus = 'creating' | 'active' | 'idle' | 'archived' | 'deleting';
+
+export interface SessionA2ABinding {
+  /** Scoped cleanup of a delegated context; direct contexts omit this field. */
+  mode?: 'delegated';
+  storageDomainId?: string;
+  profile: 'agent-bot-session-v1';
+  cardUrl: string;
+  interfaceUrl: string;
+  managementUrl: string;
+  contextId: string;
+  agentId: string;
+}
 
 /** Pending cleanup of a session tree; kept on the deleted root until every Runner and remote node confirms. */
 export interface SessionDeletion {
@@ -78,6 +104,7 @@ export interface SessionDeletion {
 export interface SessionRecord {
   sessionId: string;
   userId: string;
+  storageUserId?: string;
   agentId: string;
   createdAt: number;
   lastActivityAt: number;
@@ -97,9 +124,16 @@ export interface SessionRecord {
    */
   agentEndpoint?: string;
   /**
-   * 跨主機代理人：若設定，表示此 session 實際運行在遠端 worker。
+   * 遠端代理人的 Agent Card URL（跨主機 Session 與跨主機委派子記錄）。
+   * 遠端委派以 `a2aCleanup` 保存已驗證的刪除介面；不支援時保留待清理狀態。
    */
-  remoteOrchestrator?: string;
+  a2aCardUrl?: string;
+  /** Pinned remote endpoints and context; never re-resolved from a changed Catalog for an existing Session. */
+  a2a?: SessionA2ABinding;
+  /** Pinned remote deletion capability; does not change delegated chat/history routing. */
+  a2aCleanup?: SessionA2ABinding;
+  /** Target-side admission index for a managed remote context, not a second user-facing Session. */
+  executionContext?: boolean;
   /**
    * 跨主機委派子 Session：發起委派的來源 Orchestrator。
    * 閒置清理前向它確認父 Session 是否仍存在。
@@ -218,6 +252,7 @@ export interface AgentMessageRequest {
   message: string;
   /** 隨附的檔案 ID（由 file service 上傳後取得） */
   attachmentIds?: string[];
+  fileRefs?: import('./files/shared-storage.js').FileReference[];
   /** 覆蓋模型 */
   modelOverride?: string;
 }
@@ -262,11 +297,13 @@ export type AgentStreamEvent =
 /** 已上傳檔案的描述子 */
 export interface UploadedFile {
   fileId: string;
+  fileRef?: import('./files/shared-storage.js').FileReference;
+  relativePath?: string;
   originalName: string;
   mimeType: string;
   sizeBytes: number;
   uploadedBy: string;
-  /** 相對於 UPLOAD_ROOT 的儲存路徑 */
+  /** 相對於 FILE_ROOT 的儲存路徑 */
   storagePath: string;
   uploadedAt: number;
   /** 是否公開共享（所有 session 都可存取） */
@@ -293,6 +330,9 @@ export interface DelegationArtifact {
 
 /** A2A 呼叫請求（本機或跨主機） */
 export interface A2ARequest {
+  fileRefs?: import('./files/shared-storage.js').FileReference[];
+  filePaths?: string[];
+  storageBinding?: import('./files/shared-storage.js').StorageBinding;
   executionPolicy?: unknown;
   /** 來源代理人 ID */
   fromAgentId: string;
@@ -317,12 +357,12 @@ export interface A2ARequest {
   forwardedUserId?: string;
   /**
    * 委派時要同步給目標代理人的附件 fileId 陣列（Pi 端的 localFileId）。
-   * A2ARouter 會自動上傳到目標代理人的 session 後再發起委派。
+   * 本機目標由 A2AClient 解析成容器路徑後帶入；跨主機目標帶附件會回 ATTACHMENT_UNSUPPORTED。
    */
   shareFileIds?: string[];
   /**
    * shareFileIds 處理完後填入的已解析附件（含容器路徑）。
-   * 由 a2a.ts 路由在 shareFileIds 同步完成後填入，A2ARouter 直接帶給 runner。
+   * 由 a2a.ts 路由在 shareFileIds 同步完成後填入，A2AClient 直接帶給 runner。
    */
   resolvedAttachments?: Array<{
     fileId: string;

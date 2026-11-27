@@ -80,6 +80,7 @@ test('central policy reaches direct, compact, A2A and bounded controls without h
   const { buildMessagesRouter } = await import('../src/routes/messages.ts');
   const { buildA2ARouter } = await import('../src/routes/a2a.ts');
   const { issueDelegationCapability } = await import('../src/orchestrator/delegation-capability.ts');
+  const { startDelegation } = await import('./helpers/a2a-client.mjs');
   const { serveExecutionPolicy } = await import('../src/orchestrator/execution-policy.ts');
   const { forwardDownload } = await import('../src/utils/request-lifecycle.ts');
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-policy-test-'));
@@ -140,7 +141,11 @@ test('central policy reaches direct, compact, A2A and bounded controls without h
     getA2A: id => ({ id, endpoint }),
   };
   app.use('/a2a', buildA2ARouter({
-    call: async req => { delegated.push(req); return { status: 'done' }; },
+    callStream: async (req, emit) => {
+      delegated.push(req);
+      emit({ type: 'delegation_end' });
+      return { status: 'done' };
+    },
   }, registry, store));
   const base = await listen(app);
   const post = (route, body, headers = {}) => fetch(`${base}${route}`, {
@@ -162,11 +167,11 @@ test('central policy reaches direct, compact, A2A and bounded controls without h
   assert.equal((await post('/api/messages/follow-up', common)).status, 409);
   const capability = issueDelegationCapability({ sessionId: 'parent', agentId: 'main', userId: 'u1' });
   assert.equal((await fetch(`${base}/a2a/runtime-policy`, { headers: { 'X-Delegation-Capability': capability } })).status, 403);
-  const a2a = await post('/a2a/call', {
+  const a2a = await startDelegation(base, {
     fromSessionId: 'parent', fromAgentId: 'main', toAgentId: 'other', prompt: 'task',
     executionPolicy: { ...baseline, runTimeoutMs: 100 },
   }, { 'X-Delegation-Capability': capability });
-  assert.equal(a2a.status, 200);
+  assert.equal((await a2a.done).state, 3);
   assert.equal(delegated[0].executionPolicy.runTimeoutMs, 100);
   assert.equal(delegated[0].executionPolicy.connectTimeoutMs, 70);
   const compressed = await fetch(`${base}/compressed`);

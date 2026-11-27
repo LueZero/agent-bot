@@ -1,11 +1,5 @@
 import type { LucideIcon } from 'lucide-react'
-import {
-  Bot, MessageSquare, UserCog,
-  Flame, Map as MapIcon,
-  SlidersHorizontal, Box, FolderOpen,
-  Eye,
-  Bell, Activity, History, Users, UsersRound, Phone, Factory, Cpu, ClipboardList, Wrench, Trophy,
-} from 'lucide-react'
+import { Bot, MessageSquare, UserCog, Trophy } from 'lucide-react'
 import type { ReactElement } from 'react'
 
 // ── 頁面 ─────────────────────────────────────────

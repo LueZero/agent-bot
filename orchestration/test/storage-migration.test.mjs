@@ -1,0 +1,33 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { initializeStorageRoot, safeUserId } from '../src/files/shared-storage.ts';
+
+test('legacy migration previews without mutation, copies with ownership, and preserves conflicts and originals', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'storage-migrate-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const target = path.join(root, 'share'), legacy = path.join(root, 'uploads');
+  await initializeStorageRoot(target, 'migration-test');
+  await fs.mkdir(path.join(legacy, 'old-user'), { recursive: true });
+  const original = path.join(legacy, 'old-user', 'old_report.txt');
+  await fs.writeFile(original, 'original');
+  await fs.writeFile(path.join(legacy, 'files.json'), JSON.stringify([{ fileId: 'old', uploadedBy: 'user@example.com', originalName: 'report.txt', storagePath: 'old-user/old_report.txt' }]));
+  const script = fileURLToPath(new URL('../scripts/migrate-shared-storage.mjs', import.meta.url));
+  const run = args => promisify(execFile)(process.execPath, [script, '--root', target, '--domain', 'migration-test', '--uploads-root', legacy, ...args]);
+  assert.equal(JSON.parse((await run([])).stdout).imported[0].action, 'would-copy');
+  assert.deepEqual(await fs.readdir(target), ['.agent-storage.json']);
+  assert.equal(JSON.parse((await run(['--apply'])).stdout).imported[0].action, 'copied');
+  const output = path.join(target, safeUserId('user@example.com'), 'report.txt');
+  assert.equal(await fs.readFile(output, 'utf8'), 'original');
+  assert.equal(await fs.readFile(original, 'utf8'), 'original');
+  assert.equal(JSON.parse((await run(['--apply'])).stdout).skipped.length, 1);
+  await fs.writeFile(output, 'new user data');
+  await assert.rejects(run(['--apply']), error => error.code === 2 && JSON.parse(error.stdout).conflicts.length === 1);
+  assert.equal(await fs.readFile(output, 'utf8'), 'new user data');
+  assert.equal(await fs.readFile(original, 'utf8'), 'original');
+});

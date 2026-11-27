@@ -1,6 +1,8 @@
 // Prepare the simulated second host (Node B): its own agents/ and data/ directories, same source code.
-// Node B hosts the remote worker (E2E_REMOTE_WORKER) and routes `main` back to Node A, so both
-// delegation directions and every file transfer must cross the Orchestrator HTTP APIs.
+// Node B hosts the remote worker (E2E_REMOTE_WORKER) and registers `main` as a remote A2A agent on Node A,
+// so both delegation directions cross hosts over A2A only.
+// Node A must register the worker with `a2a.cardUrl` pointing at Node B's Card, for example
+// `http://localhost:9001/a2a/agents/<worker>/.well-known/agent-card.json` (no `endpoint`).
 // Usage: node test/e2e/nodeb-setup.mjs   → prints the Node B directory
 import fs from 'node:fs';
 import os from 'node:os';
@@ -28,18 +30,23 @@ const writeJson = (p, v) => { fs.mkdirSync(path.dirname(p), { recursive: true })
 
 // On Node B the worker is local and may start delegations of its own (reverse direction B → A).
 const worker = readJson(path.join(A, 'agents', remote, 'agent.json'));
-delete worker.remoteOrchestrator; delete worker.remoteAgentId;
+if (worker.a2a) delete worker.a2a.cardUrl;
 worker.endpoint = runnerUrl;
 worker.tools = [...new Set([...worker.tools, 'list_agents', 'delegate_agent'])];
 writeJson(path.join(B, 'agents', remote, 'agent.json'), worker);
 
-// Node B reaches `main` through Node A's Orchestrator.
+// Node B reaches `main` through the Agent Card that Node A's gateway publishes.
 const main = readJson(path.join(A, 'agents/main/agent.json'));
 delete main.endpoint;
-main.remoteOrchestrator = process.env.NODE_A_URL ?? 'http://localhost:9000';
+const nodeA = (process.env.NODE_A_URL ?? 'http://localhost:9000').replace(/\/+$/, '');
+main.a2a = { ...main.a2a, cardUrl: `${nodeA}/a2a/agents/main/.well-known/agent-card.json` };
 writeJson(path.join(B, 'agents/main/agent.json'), main);
 fs.copyFileSync(path.join(A, 'agents/runtime-policy.json'), path.join(B, 'agents/runtime-policy.json'));
-for (const d of ['data/workspace/uploads', `data/workspace/agents/${remote}`, `data/sessions/agents/${remote}`, 'logs/agents']) {
+for (const d of [`data/sessions/agents/${remote}`, 'logs/agents']) {
   fs.mkdirSync(path.join(B, d), { recursive: true });
 }
+const sharedRoot = fs.realpathSync(process.env.E2E_SHARED_ROOT ?? path.join(A, 'data/agent-data'));
+const marker = readJson(path.join(sharedRoot, '.agent-storage.json'));
+fs.writeFileSync(path.join(B, 'shared-storage.env'), 'FILE_ROOT=' + sharedRoot.replaceAll('\\', '/') + '\nCONTAINER_FILE_ROOT=/agent-data\nSTORAGE_DOMAIN_ID=' + marker.storageDomainId + '\n');
 console.log(B);
+console.log('Start Node B with --env-file=shared-storage.env; its Runner mounts the same share at /agent-data.');
