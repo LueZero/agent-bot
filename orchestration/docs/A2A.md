@@ -109,15 +109,20 @@ Session Extension 的 `params` 宣告 `profile: "agent-bot-session-v1"`、`agent
 | `PUT /contexts/:contextId` | body `{mode:"direct"}`，`Idempotency-Key=contextId`；同一身分與 context 冪等建立 |
 | `GET /contexts/:contextId` | 查詢 creating／active／deleting／deleted |
 | `GET /contexts/:contextId/operations/:runId` | 查詢持久 operation／Task 對應，不執行新工作 |
+| `GET /contexts/:contextId/runtime` | 可選的實際 Run、模型、工具與使用者等待訊息；需要 read grant，不建立或還原 Session |
 | `POST /contexts/:contextId/cancel` | 以 `{runId}` 取消指定執行；未指定時取消 context 內工作 |
 | `POST /contexts/:contextId/steer`、`/follow-up` | 以 `{runId,message}` 控制目前執行 |
 | `DELETE /contexts/:contextId` | 先保存 tombstone，再停止及清理；200 `deleted` 為完成，202 為待確認 |
 
 每輪訊息以 Session metadata 帶 `operationId=runId`，目標先保留 operation 與內容摘要，再啟動 Task；同 ID 同內容回原 Task，不同內容回衝突。Compact 也走獨立 operation。
 
+Card 的 Session extension 以 `params.observationVersion:1` 宣告 runtime 查詢。來源在新 context 的 binding 保存此能力；Gateway 沿用相同 read grant 轉送至 Runner。舊 binding 或外部端點不支援時，仍使用原有生命週期／Run 查詢，不能據此推測工具或等待訊息，也不會為了讀狀態重新派送工作。委派刪除 binding 仍只授權清理，不增加對子對話送訊息的權限。
+
 遠端 direct 斷線不取消 Task，使用同 Run 與 `Last-Event-ID` 續接；確認 Task 終態才送 Web 結束事件。經 Gateway 的 managed direct 另有隱藏准入索引，可為目標 Run 簽發當地委派 capability；直接公開 Runner 不會自動建立 Orchestrator 的這份准入索引。
 
 Session 刪除與 Task 取消是不同操作。Runner 的 Session v1 `params.delegatedDeletion:true` 宣告委派 context 可連動刪除；來源在派送前保存同 origin 的刪除 binding，以帶有 `mode:"delegated"` 的刪除 grant 呼叫該 context。委派仍由原本的 delegation envelope 建立；刪除時才建立或更新生命週期 tombstone。Gateway 依委派主體驗證自己的索引，Runner 依 caller namespace 清除 Task，不能刪到其他主體的 Task。只有 200 `deleted` 才完成；不支援或無法確認的目標保留為待清理。完整流程見[對話管理](ARCHITECTURE.md#對話管理)。
+
+同一 caller 的 Task 目錄可能包含多個對話。清掉最後一個 Task 才移除空目錄；空的 `tasks/`、`a2a/` 按需建立，啟動也會清理舊空目錄。其他 caller、其他對話及 `contexts/` 的最小防重播紀錄會保留。Task 與 context 寫入和空目錄清理共用儲存佇列，清理不使用遞迴刪除。
 
 ## 認證與相容性
 

@@ -81,6 +81,8 @@ export interface AgentDefinition {
 export type SessionStatus = 'creating' | 'active' | 'idle' | 'archived' | 'deleting';
 
 export interface SessionA2ABinding {
+  /** Optional read-only runtime view, pinned when the context is created. */
+  observationVersion?: 1;
   /** Scoped cleanup of a delegated context; direct contexts omit this field. */
   mode?: 'delegated';
   storageDomainId?: string;

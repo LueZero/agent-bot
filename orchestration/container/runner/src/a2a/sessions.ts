@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { StreamResponse } from '@a2a-js/sdk';
 import { A2A_SHARED_SECRET, SESSIONS_DIR, STORAGE_DOMAIN_ID } from '../config.js';
 import type { StorageBinding } from '../shared-storage.js';
+import { mutateA2AStorage } from './storage-mutations.js';
 
 export const SESSION_EXTENSION = 'urn:agent-bot:session:v1';
 export type Scope = 'create' | 'read' | 'delete' | 'cancel' | 'send';
@@ -123,20 +124,22 @@ export class SessionJournal {
   }
 
   async save(context: ManagedContext): Promise<void> {
-    await fs.mkdir(this.root, { recursive: true });
-    const filename = this.filename(context.contextId);
-    const staging = `${filename}.${randomUUID()}.pending`;
-    try {
-      const file = await fs.open(staging, 'wx');
-      try { await file.writeFile(JSON.stringify(context), 'utf8'); await file.sync(); }
-      finally { await file.close(); }
-      await fs.rename(staging, filename);
-      if (process.platform !== 'win32') {
-        const directory = await fs.open(this.root, 'r');
-        try { await directory.sync(); } finally { await directory.close(); }
-      }
-    } finally { await fs.rm(staging, { force: true }); }
-    this.contexts.set(context.contextId, context);
+    return mutateA2AStorage(path.dirname(this.root), async () => {
+      await fs.mkdir(this.root, { recursive: true });
+      const filename = this.filename(context.contextId);
+      const staging = `${filename}.${randomUUID()}.pending`;
+      try {
+        const file = await fs.open(staging, 'wx');
+        try { await file.writeFile(JSON.stringify(context), 'utf8'); await file.sync(); }
+        finally { await file.close(); }
+        await fs.rename(staging, filename);
+        if (process.platform !== 'win32') {
+          const directory = await fs.open(this.root, 'r');
+          try { await directory.sync(); } finally { await directory.close(); }
+        }
+      } finally { await fs.rm(staging, { force: true }); }
+      this.contexts.set(context.contextId, context);
+    });
   }
 
   owned(context: ManagedContext | undefined, grant: SessionGrant): ManagedContext {

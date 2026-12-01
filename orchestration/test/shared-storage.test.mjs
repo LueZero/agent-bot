@@ -27,6 +27,20 @@ test('storage is explicitly provisioned and a missing share is never recreated',
   await assert.rejects(storageUserRoot(root, 'shared-main', 'u1'), { code: 'STORAGE_UNAVAILABLE' });
   await assert.rejects(fs.stat(path.join(root, 'u1')), { code: 'ENOENT' });
 });
+
+test('workspace directory listing and moves include empty folders and remain inside the owner root',async t=>{
+  const {root,files}=await fixture(t);
+  await files.createDirectory('empty','u1');
+  assert.ok((await files.listDirectory('','u1')).some(entry=>entry.name==='empty'&&entry.isDirectory));
+  await files.saveFile({uploadedBy:'u1',originalName:'report.txt',relativePath:'empty/report.txt',buffer:Buffer.from('report')});
+  await files.movePath('empty','renamed','u1');
+  assert.equal((await files.listByUser('u1'))[0].relativePath,'renamed/report.txt');
+  assert.deepEqual(await files.listDirectory('','u2'),[]);
+  for(const target of ['../u2/stolen','/outside','C:\\outside'])await assert.rejects(files.movePath('renamed',target,'u1'));
+  await assert.rejects(files.movePath('renamed','renamed/child','u1'));
+  assert.equal((await fs.readFile(path.join(await files.userRoot('u1'),'renamed','report.txt'),'utf8')),'report');
+  assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir())+path.sep));
+});
 test('uploads and direct Agent output are visible across nodes without an index or copies', async t => {
   const { root, files } = await fixture(t);
   const peer = new FileService(root);

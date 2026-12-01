@@ -412,7 +412,7 @@ export function buildA2ARouter(
     if (!agent) return res.status(404).json({ error: 'Local A2A Agent not found' });
     if (!isValidSessionId(req.params.contextId)) return res.status(400).json({ error: 'Invalid context ID' });
     const suffix = String((req.params as Record<string, unknown>)['0'] ?? '');
-    if (!/^(?:\/(?:cancel|steer|follow-up)|\/operations\/[A-Za-z0-9_-]{1,80})?$/.test(suffix)) {
+    if (!/^(?:\/(?:cancel|steer|follow-up|runtime)|\/operations\/[A-Za-z0-9_-]{1,80})?$/.test(suffix)) {
       return res.status(404).json({ error: 'Unsupported Session operation' });
     }
     if (req.method === 'PUT' && (suffix || req.get('idempotency-key') !== req.params.contextId || req.body?.mode !== 'direct')) {

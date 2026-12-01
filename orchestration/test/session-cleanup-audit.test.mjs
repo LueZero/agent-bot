@@ -11,6 +11,7 @@ process.env.A2A_SHARED_SECRET = 'cleanup-audit-secret';
 process.env.AGENT_ID = 'audit-worker';
 await fs.mkdir(process.env.SESSION_ROOT, { recursive: true });
 const { SessionStore } = await import('../src/session/session-store.ts');
+const { workspaceUiStore,workspaceSessionId } = await import('../src/workspace/ui-store.ts');
 const { removeSessionTree } = await import('../src/routes/sessions.ts');
 const { buildRunnerA2ACardJson } = await import('../container/runner/src/a2a/server.ts');
 test.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -44,7 +45,12 @@ async function tree(id, peer) {
 test('parent deletion follows a remote managed delegated child instead of dropping only its local index', async (t) => {
     const peer = await target(t, true);
     const store = await tree('managed-delete-audit', peer);
+    const parent=workspaceSessionId('main','managed-delete-audit'),child=workspaceSessionId('remote-alias','managed-delete-audit-child');
+    await workspaceUiStore.change('audit-alice','main',value=>{value.names[parent]='parent';value.previews={[parent]:'parent preview',[child]:'child preview'};value.state.readAt={[parent]:1}});
+    await workspaceUiStore.change('audit-alice','retired-agent',value=>{value.previews={[child]:'child in a different scope'}});
     const failures = await removeSessionTree(store, undefined, 'managed-delete-audit', 'audit-alice');
+    assert.equal((await workspaceUiStore.read('audit-alice','main')).previews,undefined);
+    assert.equal((await workspaceUiStore.read('audit-alice','retired-agent')).previews,undefined);
     assert.deepEqual(failures, []);
     assert.ok(peer.removed.includes('managed-delete-audit-child'), 'remote child deletion was never requested');
     assert.equal(store.get('managed-delete-audit'), undefined);
@@ -52,7 +58,10 @@ test('parent deletion follows a remote managed delegated child instead of droppi
 test('a remote peer without deletion support stays pending rather than reporting complete deletion', async (t) => {
     const peer = await target(t, false);
     const store = await tree('unmanaged-delete-audit', peer);
+    const parent=workspaceSessionId('main','unmanaged-delete-audit');
+    await workspaceUiStore.change('audit-alice','main',value=>{value.previews={[parent]:'pending removal'}});
     const failures = await removeSessionTree(store, undefined, 'unmanaged-delete-audit', 'audit-alice');
+    assert.equal((await workspaceUiStore.read('audit-alice','main')).previews,undefined);
     assert.ok(failures.length > 0, 'unconfirmed remote data was silently declared deleted');
     assert.equal(store.get('unmanaged-delete-audit').status, 'deleting');
 });

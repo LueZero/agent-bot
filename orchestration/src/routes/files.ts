@@ -67,6 +67,14 @@ export function buildFilesRouter(fileService: FileService) {
     try { await fileService.createDirectory(req.body.relativePath, getUserId(req)); res.status(201).json({ ok: true }); }
     catch (err: any) { res.status(err.status ?? 400).json({ error: err.message, code: err.code }); }
   });
+  router.get('/directory', async (req, res) => {
+    try { res.json({ entries: await fileService.listDirectory(String(req.query.path ?? ''), getUserId(req)) }); }
+    catch (err: any) { res.status(err.status ?? 400).json({ error: err.message, code: err.code }); }
+  });
+  router.post('/move', async (req, res) => {
+    try { await fileService.movePath(req.body.source, req.body.destination, getUserId(req)); res.json({ ok: true }); }
+    catch (err: any) { res.status(err.status ?? 400).json({ error: err.message, code: err.code }); }
+  });
 
   router.delete('/path/*', async (req, res) => {
     try { await fileService.deletePath((req.params as any)[0], getUserId(req), req.query.recursive === 'true'); res.json({ ok: true }); }

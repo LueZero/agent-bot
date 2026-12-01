@@ -29,6 +29,7 @@ import { loadSessionHistory } from '../services/session-history.service.js';
 import { isValidSessionId } from '../utils/session-id.js';
 import { getPromptExecution, readPromptExecution, RUN_ID_PATTERN } from '../services/prompt-execution.service.js';
 import { SessionTombstones } from '../utils/session-tombstones.js';
+import { observeSession } from '../services/session-observation.service.js';
 
 export function createSessionRouter(options: {
   cleanupA2ATasks?: (sessionId: string, sessionOwner?: string) => Promise<void>;
@@ -40,6 +41,21 @@ export function createSessionRouter(options: {
   // DELETE (or a retried POST) must wait for it, otherwise the session is recreated after deletion.
   const creating = new Map<string, Promise<unknown>>();
   const settled = (sessionId: string) => creating.get(sessionId)?.catch(() => undefined);
+  router.get('/sessions/:sessionId/runtime', async (req, res) => {
+    const { sessionId } = req.params;
+    if (!isValidSessionId(sessionId)) return res.status(400).json({ error: 'Invalid session ID' });
+    res.set('Cache-Control', 'no-store');
+    try {
+      await tombstones.ready;
+      if (tombstones.has(sessionId)) return res.status(410).json({ error: 'Session deleted', code: 'SESSION_DELETED' });
+      // Do not call getOrRestoreSession: observation must have no execution effects.
+      const entry = getSession(sessionId);
+      if (!entry) await fs.access(path.join(SESSIONS_DIR, sessionId, `${sessionId}.meta.json`));
+      res.json(observeSession(entry, getPromptExecution(sessionId), promptProcessingLock.has(sessionId)));
+    } catch (error) {
+      res.status((error as NodeJS.ErrnoException).code === 'ENOENT' ? 404 : 503).json({ error: 'Session runtime unavailable', code: 'STATE_UNAVAILABLE' });
+    }
+  });
   // The compensating DELETE can also be handled before a delayed POST reaches this router
   // (two sockets, no ordering guarantee). Remember such IDs so the late POST cannot recreate them;
   // session IDs are never reused after deletion, so refusing them is safe.

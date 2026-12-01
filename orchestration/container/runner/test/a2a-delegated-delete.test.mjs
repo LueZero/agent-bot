@@ -23,6 +23,9 @@ test('deleting a managed delegated context cleans its legacy Tasks without delet
     const caller = userName => ({ tenant: '', user: { isAuthenticated: true, userName } });
     await store.save(task, caller('audit-alice'));
     await store.save({ ...task, id: 'other-user-task' }, caller('audit-bob'));
+    const taskRoot = path.join(root, 'a2a', 'tasks');
+    const originalScopes = await fs.readdir(taskRoot);
+    assert.equal(originalScopes.length, 2);
     const app = express();
     app.use(runnerAuth);
     app.use(express.json());
@@ -40,6 +43,8 @@ test('deleting a managed delegated context cleans its legacy Tasks without delet
     assert.equal(response.status, 200, await response.clone().text());
     assert.equal(await store.load('audit-task', caller('audit-alice')), undefined, 'delegated Task JSON remains after successful deletion');
     assert.equal((await store.load('other-user-task', caller('audit-bob'))).id, 'other-user-task');
+    assert.equal((await fs.readdir(taskRoot)).length, 1, 'the deleted caller empty directory must be removed');
+    assert.ok(await fs.stat(path.join(root, 'a2a', 'contexts')), 'the deletion journal must remain');
     const repeated = await fetch(base + '/a2a/session/v1/contexts/' + contextId, { method: 'DELETE', headers: { 'X-A2A-Secret': TEST_A2A_SECRET, 'X-Agent-Bot-Grant': token } });
     assert.equal(repeated.status, 200, 'Repeated cleanup must match its persisted storage binding');
     const restarted = new PersistentTaskStore(path.join(root, 'a2a', 'tasks'));

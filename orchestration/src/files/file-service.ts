@@ -106,4 +106,35 @@ export class FileService {
     return this.describePath(relativePath, userId);
   }
   async userRoot(userId: string): Promise<string> { return storageUserRoot(this.root, this.storageDomainId, userId); }
+  async movePath(source: string, destination: string, userId: string): Promise<void> {
+    const from = relativeFilePath(source), to = relativeFilePath(destination);
+    if (from === to) return;
+    if (to.startsWith(from + '/')) throw new StorageError('INVALID_PATH', 'Cannot move a directory into itself', 400);
+    const root = await this.userRoot(userId);
+    const original = await resolveStoragePath(this.root, this.storageDomainId, userId, from);
+    const target = await resolveStoragePath(this.root, this.storageDomainId, userId, to, true);
+    // Verify both absolute paths stay below this user's validated share before moving a tree.
+    for (const value of [original, target]) {
+      const relative = path.relative(root, value);
+      if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) throw new StorageError('ACCESS_DENIED', 'Move must stay inside the user root', 403);
+    }
+    const stat = await fs.lstat(original);
+    if (stat.isFile()) resolveUploadType(to, Buffer.alloc(0));
+    await withStoragePathLock(target, async () => {
+      try { await fs.lstat(target); throw new StorageError('FILE_CONFLICT', 'Destination already exists', 409); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      await fs.rename(original, target);
+    });
+  }
+  async listDirectory(relativePath: string, userId: string) {
+    await this.ready;
+    const root = await this.userRoot(userId);
+    const directory = relativePath ? await resolveStoragePath(this.root, this.storageDomainId, userId, relativePath) : root;
+    const entries = await fs.readdir(directory, { withFileTypes: true });
+    const visible = entries.filter(entry => !entry.isSymbolicLink() && !entry.name.startsWith('.upload-'));
+    return Promise.all(visible.map(async entry => {
+      const stat = await fs.stat(path.join(directory, entry.name));
+      return { name: entry.name, isDirectory: entry.isDirectory(), size: stat.size, modifiedAt: stat.mtimeMs };
+    }));
+  }
 }

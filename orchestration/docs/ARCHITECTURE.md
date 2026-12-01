@@ -18,6 +18,8 @@
   - [對話與執行的關係](#對話與執行的關係)
   - [建立、續聊與歷史](#建立續聊與歷史)
   - [執行、重連與停止](#執行重連與停止)
+  - [聊天工作區的狀態與能力](#聊天工作區的狀態與能力)
+  - [用量與 Context 顯示](#用量與-context-顯示)
   - [刪除與保留](#刪除與保留)
   - [執行政策與逾時](#執行政策與逾時)
 - [檔案管理](#檔案管理)
@@ -45,12 +47,18 @@ flowchart LR
 
 | 元件 | 主要責任 | 資料歸屬 |
 |---|---|---|
-| Pi Web | 選代理人、送訊息、顯示進度與結果、管理檔案 | 持有登入 Token、Run ID 與續接游標 |
+| Agent Bot Web | 選代理人、送訊息、顯示進度與結果、管理檔案 | 持有登入 Token、Run ID 與續接游標 |
 | Orchestrator | 驗證使用者、管理 Session／Run、查詢代理人、委派准入、A2A Client、檔案 API | 使用者對話索引、父子關係、遠端 binding、Run／Task 對應及遠端直聊的 UI 歷史 |
 | Runner | 執行模型與工具、保存模型脈絡、提供 A2A Server | JSONL 歷史、執行紀錄、A2A Task 與操作日誌 |
 | Gateway（選用） | 在遠端 Orchestrator 公開某個本機 Agent 的 Card 與 A2A／Session 路由 | 隱藏的准入與接收索引；實際工作仍由 Runner 執行 |
 
 前端不組裝 Runner URL，也不保管遠端服務憑證。Session 與檔案 API 的所有權由伺服器檢查；Runner 的共用密鑰與多使用者檔案系統隔離限制，統一見 [SECURITY.md](SECURITY.md)。
+
+Agent Bot 的 `/chat` 整合 [agegr/pi-web](https://github.com/agegr/pi-web) 聊天工作區，包含對話清單、工具執行過程、檔案樹及右側文件／互動網站預覽。代理人選擇、對話分析與有權限者的排程入口接在聊天上方「工具」之後；手機版放在同一工具列的「更多」區。平台功能由左側 Agent Bot 選單開啟，左下角開啟設定與帳號操作；設定中的模型與技能資訊取自平台代理人配置。
+
+圖片保留在聊天內；檔案上傳及預覽由入口驗證本人檔案權限。前端沿用平台的 Session、Run、A2A 與 SMB 契約，不需要上游 Next.js 後端。詳細接線及功能範圍見[串流介面與呈現層](pi-agent-design/13-web-interface.md)。
+
+對話名稱、預覽、釘選、封存與已讀屬顯示資料，保存於 `SESSION_ROOT/workspace-ui`，依使用者與代理人分開，不改變執行端 Session。刪除仍使用下述對話與委派清理流程；模型、工具及技能由 Agent 配置管理。
 
 ## 對話流程
 
@@ -67,7 +75,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    W["使用者／Pi Web"] -->|1. 上傳檔案| O["入口 Orchestrator"]
+    W["使用者／Agent Bot"] -->|1. 上傳檔案| O["入口 Orchestrator"]
     O -->|2. 寫入使用者目錄<br/>回傳附件參照| N[("共用 SMB<br/>/agent-data/userId/")]
     W -->|3. 訊息＋選定檔案參照| O
     O -->|4. direct Session／Prompt SSE<br/>綁定 cwd 與授權附件| R["本機 Runner"]
@@ -91,7 +99,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    W["使用者／Pi Web"] -->|1. 上傳檔案| O["入口 Orchestrator<br/>A2A Client"]
+    W["使用者／Agent Bot"] -->|1. 上傳檔案| O["入口 Orchestrator<br/>A2A Client"]
     O -->|2. 直接寫入、取得參照| N[("同一 SMB 使用者目錄<br/>兩端容器均掛載 /agent-data")]
     O <-->|3. 驗證 Session v1<br/>及共用檔案能力| C["遠端 Agent Card"]
     O -->|4. context／A2A Message<br/>訊息＋授權檔案參照| R["遠端 A2A Server<br/>Runner／Gateway"]
@@ -115,7 +123,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    W["使用者／Pi Web"] -->|1. 上傳| O["來源 Orchestrator<br/>准入檢查、A2A Client"]
+    W["使用者／Agent Bot"] -->|1. 上傳| O["來源 Orchestrator<br/>准入檢查、A2A Client"]
     O -->|2. 直接寫入 SMB| N[("共用 SMB<br/>同一使用者檔案樹")]
     P["父 Runner<br/>direct Session／父 Run"] -->|3. list_agents → 委派工具<br/>任務＋檔案參照| O
     N -->|父 Agent 讀取附件／產出| P
@@ -140,7 +148,7 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    W["使用者／Pi Web"] -->|1. 上傳| O["來源 Orchestrator<br/>准入檢查、A2A Client"]
+    W["使用者／Agent Bot"] -->|1. 上傳| O["來源 Orchestrator<br/>准入檢查、A2A Client"]
     O -->|2. 寫入使用者目錄| N[("主機 A 與 B 共用 SMB<br/>容器內同為 /agent-data")]
     P["父 Runner<br/>direct Session／父 Run"] -->|3. list_agents → 委派工具<br/>任務＋檔案參照| O
     O -->|4. Card 驗證儲存域<br/>A2A Task＋授權參照| T["遠端 Runner／Gateway<br/>delegated child context"]
@@ -221,6 +229,8 @@ Orchestrator 管使用者擁有權與父子索引；Runner 管模型歷史與執
 - **委派 child**：以父 Session＋目標 Agent 產生固定識別；再次委派時沿用。經遠端 Gateway 時，目標另存隱藏接收索引，供准入與清理使用。
 - 使用者可列出與操作自己的對話；child 是唯讀檢視，後續要求由父對話再次委派。
 
+工作區以「代理人＋Session ID」辨識對話，後端仍使用原有識別碼。直接開啟委派子對話時，上方顯示返回父對話按鈕；前端先在本人全部對話中核對父對話與代理人，再切換至該代理人的工作區。父對話已不存在或代理人無法存取時顯示原因，不建立替代對話。切換工作區只改變檢視，不送出 Prompt 或啟動委派。
+
 跨主機 direct 若還需要在遠端發起委派，應經目標 Orchestrator Gateway：它保存隱藏准入索引並為遠端 Run 簽發 capability。單獨公開 Runner 的 Session Extension 不會自動具備這項委派准入能力。
 
 ### 執行、重連與停止
@@ -237,16 +247,49 @@ Orchestrator 管使用者擁有權與父子索引；Runner 管模型歷史與執
 
 遠端 direct 須先確認 A2A Task 終態，才回 Web 終止事件。委派內部 SSE 可在同一程序內以相同 Run 重連回放；它的記憶體回放不等於遠端 direct 的持久事件紀錄。取消不回滾已發生的外部變更，也不刪除 child。
 
+### 聊天工作區的狀態與能力
+
+聊天工作區由 Orchestrator 查詢實際狀態，不只依賴目前瀏覽器保存的 Run ID。查詢不建立或還原 AgentSession、不啟動模型，也不重送 Prompt。
+
+```mermaid
+flowchart LR
+    W["Agent Bot 工作區<br/>狀態、工具、等待訊息"] -->|JWT＋Session／Agent| O["Orchestrator<br/>檢查所有權與 Run 紀錄"]
+    O -->|本機：唯讀 runtime| L["Runner<br/>執行鎖＋Pi AgentSession"]
+    O -->|遠端：固定 Session binding<br/>read grant| A["A2A Session v1<br/>runtime 查詢"]
+    A --> L
+    L -->|實際 Run、模型、工具<br/>使用者等待訊息| O
+    O -->|狀態＋可用操作| W
+```
+
+- `GET /api/sessions/:id/runtime?agentId=...` 回傳 `idle／running／cancelling／unknown`、實際 Run、模型、工具參數及可用操作。工具取自目前 Session 實際啟用的工具；Session 未載入或舊端點不支援時標示未取得，不以設定檔冒充實際能力。
+- 清單使用 `POST /api/sessions/runtime`，每批最多 32 筆、最多四筆並行，整批先驗證所有權；只讀指定 Session 的 Run 紀錄，不掃描其他使用者。委派子對話維持唯讀。
+- 換瀏覽器或重新整理後可找到後端既有 Run，查詢並停止同一 Run。這種觀察不重開 Prompt 串流；執行完成後重新載入歷史。本機原串流斷線的取消行為不變。
+- `unknown` 和 `cancelling` 不接受新工作；未能確認結果不推定閒置。有明確 Run 身分時仍可要求停止，控制請求由原端點再次驗證。
+- steer 與 follow-up 沿用 SDK 兩種輸入時機，不建立第二個 Run 佇列。畫面只顯示目前程序已接收、且仍在 SDK 等待的使用者補充文字，濾掉內部提示；受理不代表已執行，不提供全域先後順序或佇列撤回。
+
+遠端狀態查詢是 Session v1 的可選能力 `observationVersion:1`，建立 context 時一起固定保存。舊 binding 不重新解析 Card 或換端點；僅使用原有生命週期與 Run 紀錄，無法確認時顯示未知，工具與等待訊息標示不支援。舊本機 Runner 可讀原有執行鎖，完整工具與等待訊息需要重新建置 Runner 映像。
+
+遠端委派子對話以來源的 Run 紀錄顯示完成或待確認；刪除 grant 不會擴權成讀取能力或傳送訊息。
+
+### 用量與 Context 顯示
+
+聊天上方摘要與點開後的統計使用同一份用量，包含輸入、輸出、快取讀取／寫入與已回報費用。這是目前選取對話的累計值；父對話與各委派子對話分別計算，不合併成整棵委派樹的帳單。
+
+- `GET /api/sessions/:id/stats?agentId=...&live=0` 讀取已保存資料。本機及遠端 direct 的累計用量來自 Session 索引；委派子對話優先加總同一使用者、代理人及 Session 的 Run 用量，沒有 Run 用量時使用索引值。
+- Context 佔用表示目前模型脈絡的大小，與累計 Token 不同。本機即時查詢只對宣告唯讀觀察能力且已載入的 Runner 讀取 stats；遠端 direct 使用已保存的 Context 回報。未取得時不以累計 Token 推算百分比。
+- 尚未回報用量時保留對話名稱與統計入口。讀取統計不還原 AgentSession、不啟動模型，也不重送 Prompt。
+
 ### 刪除與保留
 
 ```mermaid
 flowchart LR
     U["刪除父對話"] --> T["依使用者／父 Agent 找子樹<br/>保存 tombstone、標記 deleting"]
-    T --> C["停止各端工作<br/>清理 Session JSONL／Task"]
-    C --> Q{"收到清理確認？"}
+    T --> I["清理父／子對話 UI 紀錄<br/>名稱、預覽、釘選、封存、已讀"]
+    I --> C["停止各端工作<br/>清理 Session JSONL／Task"]
+    C --> Q{"執行與 UI 資料都已確認清理？"}
     Q -->|是| D["移除 Session／Run／Task 資料<br/>保留最小 tombstone"]
     Q -->|否| P["202 SESSION_DELETE_PENDING<br/>保留 binding、背景重試"]
-    P --> C
+    P --> I
 ```
 
 | 對話位置 | 目前清理方式 |
@@ -255,8 +298,16 @@ flowchart LR
 | 跨主機 direct | Session v1 DELETE；只有 HTTP 200 且 `status:"deleted"` 才算完成。Gateway 另處理其隱藏索引與 children |
 | 跨主機委派 child | Card 的 Session v1 擴充宣告 `delegatedDeletion:true` 時，來源保存刪除 binding，以簽章 delegated grant 呼叫遠端 DELETE；Gateway 清理其索引，Runner 停止工作並清除該使用者的 Session／Task。確認 200 `deleted` 後才清除來源記錄 |
 | 未提供刪除能力或缺少端點 | 保留 `deleting` 與清理資訊，回 202；無法確認遠端資料已刪除，不將它當成完成 |
+| Web UI 索引 | 清理父／子對話在各代理人 UI 檔案中的名稱、預覽、釘選、封存與已讀紀錄；其他有效對話與專案設定保留 |
+| 瀏覽器 | 接受刪除後清除父／子對話的草稿、歷史快取與 Run 紀錄；重新整理清單也會清理已不存在的對話快取 |
 
 子樹依相同使用者、父 Session 與父 Agent 關聯走訪，不只靠相同 Session ID 拼接跨節點身分。刪除先保存 tombstone，禁止新工作及遲到的 Run 寫入；待執行停止、各端清理確認後，刪除 Session JSONL、Run 與 Task JSON。保留的最小 tombstone 用於拒絕重播；已刪除 context 的 operation 事件會清空。
+
+`a2a/tasks/<呼叫者雜湊>/` 由同一呼叫者的多個對話共用。最後一個 Task 刪除後會清除空目錄，空的 `tasks/` 與 `a2a/` 也會收回，下次寫入再建立；Runner 啟動也會清理空 Task 目錄。目錄只以非遞迴方式刪除，其他 Task 或 `contexts/` 防重播紀錄存在時保留。Task 寫入、目錄清理與 context 紀錄寫入共用儲存佇列，避免與新工作同時建立目錄時互相干擾。
+
+這項清理在 Runner 映像內執行。更新需重建 `agent-base` 和引用它的 Agent 映像，再重建容器；單純重啟舊映像的容器不會載入新版程式。
+
+`workspace-ui/<雜湊>.json` 是「使用者＋代理人」共用的顯示索引，不是一個對話一份檔案。刪除會移除相關 Session 的欄位；若只剩預設工作區排序就移除整份空檔案。其他有效對話或專案設定仍需要時，檔案會保留或重新建立。啟動、每小時維護及 UI 讀寫都會核對 Session 索引清理舊資料；寫入與清理共用序列佇列，並在實際寫入前重查所有權與刪除狀態。UI 清理未確認也會列入待重試，不能回報完整刪除。
 
 未確認的刪除以 5 至 60 分鐘退避重試；沒有相容刪除能力的外部目標需由管理者處理，標準 A2A 本身不提供通用 context 刪除。SMB 使用者檔案仍由檔案管理保留，按日日誌依[日誌管理](#日誌管理)的保存規則處理。
 
@@ -397,11 +448,12 @@ Skill／程式以輸出參數指定 Runtime 使用者目錄內的交付路徑。
 |---|---|
 | 上傳 | POST /api/files/upload，multipart file；可選 relativePath、overwrite=true |
 | 清單 | GET /api/files，列目前使用者完整檔案樹 |
+| 目錄內容／移動 | GET /api/files/directory、POST /api/files/move；在目前使用者根目錄內操作 |
 | 下載 | GET /api/files/:fileId 或 /api/files/path/<relativePath> |
 | 目錄／改名／刪除 | POST /api/files/directories、PATCH /api/files/:fileId、DELETE /api/files/:fileId；目錄刪除須明確 recursive=true |
 | Agent 交付 | link_file({path})；委派另呼叫 delegate_status({artifacts:[path]}) |
 
-Web 顯示「使用者檔案」與「本輪附件」；選取或移除附件只改變本輪輸入，不刪檔。實際刪檔是另一個明確操作。
+工作區檔案樹的 `/workspace` 對應本人 SMB 根目錄；上傳及貼上圖片先保存，再將 `fileRef` 放入訊息。輸入框可用 `@` 引用本人檔案；圖片留在對話中，文件、HTML 與網站可在右側面板開啟。移除待送附件只改變本輪輸入；檔案樹中的刪除才會刪除實體檔案。
 
 新 share 由提供儲存的主機初始化一次；遠端以 SMB 位址與帳密配置 Docker，或先由主機掛載，再掛入容器。舊資料提供預覽優先、不刪原檔、不覆寫衝突的匯入工具，見 [DEPLOYMENT.md](DEPLOYMENT.md#共用-smb-掛載)。
 

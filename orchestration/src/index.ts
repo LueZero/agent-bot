@@ -32,6 +32,7 @@ import { buildSessionsRouter, purgeOrphanedDelegations, reconcileRuns, retryPend
 import { storageProbe } from './utils/storage-probe.js';
 import { buildMessagesRouter } from './routes/messages.js';
 import { buildFilesRouter } from './routes/files.js';
+import { buildWorkspaceUiRouter, workspaceUiStore, retainWorkspaceSession } from './workspace/ui-store.js';
 import { buildA2ARouter } from './routes/a2a.js';
 import { authRouter } from './routes/auth.js';
 import { authMiddleware } from './middleware/auth.js';
@@ -84,6 +85,8 @@ async function bootstrap() {
     try {
       await reconcileRuns(sessionStore, PROCESS_STARTED_AT);
       if (sessionStore.indexLoaded) {
+        const cleaned = await workspaceUiStore.sweep(id => retainWorkspaceSession(sessionStore, id));
+        if (cleaned.errors.length) console.warn('[maintenance] Workspace presentation cleanup incomplete:', cleaned.errors);
         await retryPendingDeletions(sessionStore, fileService);
         await purgeOrphanedDelegations(sessionStore, fileService);
       }
@@ -208,6 +211,7 @@ async function bootstrap() {
   app.use('/api/sessions', authMiddleware, buildSessionsRouter(sessionStore, fileService));
   app.use('/api/messages', authMiddleware, buildMessagesRouter(sessionStore, fileService));
   app.use('/api/files', authMiddleware, buildFilesRouter(fileService));
+  app.use('/api/workspace/ui', authMiddleware, buildWorkspaceUiRouter(sessionStore));
   // A2A 路由（不使用 JWT，使用 X-A2A-Secret）
   app.use('/a2a', buildA2ARouter(a2aClient, agentRegistry, sessionStore, fileService));
   (app as any)._a2aClient = a2aClient;

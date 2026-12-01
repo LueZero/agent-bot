@@ -1,12 +1,12 @@
 import type { LucideIcon } from 'lucide-react'
 import { Bot, MessageSquare, UserCog, Trophy } from 'lucide-react'
-import type { ReactElement } from 'react'
+import { lazy, Suspense, type ReactElement } from 'react'
 
 // ── 頁面 ─────────────────────────────────────────
 import AgentsPage from './pages/bot/AgentsPage'
-import ChatPage from './pages/bot/ChatPage'
 import MembersPage from './pages/bot/MembersPage'
 import LeaderboardPage from './pages/bot/LeaderboardPage'
+const ChatPage = lazy(() => import('./pages/bot/ChatPage'))
 
 export interface NavItem {
   to: string
@@ -21,7 +21,7 @@ export interface NavItem {
 export interface NavSubGroupDef {
   group: string
   children: NavItem[]
-} 
+}
 
 export type NavChild = NavItem | NavSubGroupDef
 
@@ -43,7 +43,7 @@ export const NAV_GROUPS: NavGroupDef[] = [
     group: 'BOT',
     children: [
       { to: '/agents', icon: Bot, label: '代理人', bar: true, element: <AgentsPage />, menuKey: 'agents' },
-      { to: '/chat', icon: MessageSquare, label: '會話', bar: false, element: <ChatPage />, menuKey: 'chat' },
+      { to: '/chat', icon: MessageSquare, label: '會話', bar: false, element: <Suspense fallback={<p className="p-4 text-th-text-3">載入工作區…</p>}><ChatPage /></Suspense>, menuKey: 'chat' },
       { to: '/leaderboard', icon: Trophy, label: '排行榜', bar: false, element: <LeaderboardPage />, menuKey: 'leaderboard' },
       { to: '/members', icon: UserCog, label: '會員', bar: false, element: <MembersPage />, menuKey: 'members', adminOnly: true },
     ],

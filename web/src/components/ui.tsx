@@ -3,7 +3,7 @@ import { type LucideIcon } from 'lucide-react'
 import clsx from 'clsx'
 
 /**
- * IoT — 工業科技 HUD 風格共用元件。
+ * 工業科技 HUD 風格共用元件。
  * 設計語彙：深太空底色、電光藍主調、HUD 角飾、氖光描邊、等寬數據字型。
  */
 

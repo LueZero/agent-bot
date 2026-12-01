@@ -61,6 +61,13 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
     if (!entry) return res.status(404).json({ error: 'Session not found' });
     res.json(entry);
   });
+  runnerApp.get('/sessions/:id/runtime', (req, res) => {
+    if (!runtimeSessions.has(req.params.id)) return res.sendStatus(404);
+    res.json({ version: 1, observedAt: Date.now(), availability: 'available', state: 'idle', loaded: true, activeRun: null,
+      model: { id: 'remote-actual', name: 'Remote', provider: 'test' }, thinkingLevel: 'off',
+      capabilities: { resolved: true, tools: [{ name: 'read', description: 'Remote read', parameters: { type: 'object' } }] },
+      queues: { supported: true, scope: 'user', steering: [], followUp: [] } });
+  });
   runnerApp.delete('/sessions/:id', (req, res) => {
     runtimeSessions.delete(req.params.id);
     res.json({ ok: true });
@@ -156,6 +163,16 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
   assert.equal(session.status, 'active');
   assert.equal(session.a2a.managementUrl, `${targetUrl}/a2a/agents/remote-agent/session/v1`);
   assert.equal(runtimeSessions.size, 1);
+  assert.equal(session.a2a.observationVersion, 1);
+  const observed = await fetch(`${ownerUrl}/api/sessions/${session.sessionId}/runtime?agentId=remote-alias`);
+  assert.equal(observed.status, 200); const runtime = await observed.json();
+  assert.equal(runtime.state, 'idle'); assert.equal(runtime.model.id, 'remote-actual'); assert.equal(runtime.capabilities.tools[0].name, 'read');
+  assert.equal(promptCounts.size, 0, 'A2A runtime view must not prompt');
+  assert.equal((await fetch(`${ownerUrl}/api/sessions/${session.sessionId}/runtime?agentId=remote-alias`, { headers: { 'x-test-user': 'bob' } })).status, 404);
+  const staleBinding = { ...store.get(session.sessionId), a2a: { ...session.a2a } }; delete staleBinding.a2a.observationVersion;
+  const { observeOwnedSession } = await import('../src/workspace/session-observation.ts');
+  const legacyObservation = await observeOwnedSession(store, staleBinding);
+  assert.equal(legacyObservation.availability, 'unsupported'); assert.equal(legacyObservation.state, 'idle'); assert.equal(legacyObservation.capabilities.resolved, false);
   const payload = { sessionId: session.sessionId, message: 'hello', runId: 'stable-run', fileRefs: [selected.fileRef] };
   const first = await request('/api/messages/send', payload);
   assert.equal(first.status, 200);

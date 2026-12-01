@@ -8,6 +8,8 @@
  */
 
 import { Router } from 'express';
+import { buildSessionObservationRouter } from '../workspace/session-observation.js';
+import { sessionUsage } from '../session/session-usage.js';
 import { z } from 'zod';
 import { singleFileUpload } from '../utils/upload.js';
 import fetch from 'node-fetch';
@@ -27,6 +29,7 @@ import {
 import { runnerAuthHeaders } from '../utils/runner-auth.js';
 import { failureCode, fetchWithHeaderTimeout, forwardDownload, requestLifecycle, RUN_ID_PATTERN } from '../utils/request-lifecycle.js';
 import { nanoid } from 'nanoid';
+import { workspaceUiStore, retainWorkspaceSession, workspaceSessionId } from '../workspace/ui-store.js';
 import { withExecutionPolicy, requestPolicy, readNodePolicy, policyForRun } from '../orchestrator/execution-policy.js';
 import { abortTimeoutMs, failureMessage } from '../utils/execution-policy.js';
 import { consumeSSE, StreamFailure } from '../utils/sse.js';
@@ -109,6 +112,13 @@ async function removeSessionTreeOnce(
   const allRecords = await sessionStore.markDeleting(sessionId, userId);
   if (!allRecords.length) return [];
   const failures: string[] = [];
+  try {
+    const targets = new Set(allRecords.map(record => workspaceSessionId(record.agentId, record.sessionId)));
+    const cleanup = await workspaceUiStore.sweep(id => retainWorkspaceSession(sessionStore, id), targets);
+    if (cleanup.errors.length) failures.push('Workspace presentation cleanup could not be confirmed');
+  } catch (error) {
+    failures.push('Workspace presentation cleanup failed: ' + String(error));
+  }
   for (const r of allRecords) {
     if (!r.agentEndpoint && !r.a2a && !r.a2aCleanup) {
       try {
@@ -331,6 +341,7 @@ export async function reconcileRuns(sessionStore: SessionStore, processStartedAt
 
 export function buildSessionsRouter(sessionStore: SessionStore, fileService?: FileService) {
   const router = Router();
+  router.use(buildSessionObservationRouter(sessionStore));
   // 建立新 session
   router.post('/', async (req, res) => {
     const userId = getUserId(req);
@@ -688,7 +699,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     }
   });
 
-  // GET /api/sessions/:id/stats — 取得 session context 用量（proxy 到 agent runner）
+  // Read stored totals separately from a loaded Runner's current context.
   router.get('/:id/stats', async (req, res) => {
     const userId = getUserId(req);
     const agentId = req.query.agentId as string | undefined;
@@ -704,8 +715,16 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
       lastPromptActivity: null,
     };
 
+    let usage: Awaited<ReturnType<typeof sessionUsage>>;
+    try { usage = await sessionUsage(sessionStore, session); }
+    catch (error) {
+      eventLog.error('session:usage', String(error));
+      return res.status(503).json({ error: 'Session usage unavailable', code: 'USAGE_UNAVAILABLE' });
+    }
+    const storedStats = { ...emptyStats, ...usage };
+
     if (session.a2a) {
-      try { return res.json(await a2aSessionStats(session)); }
+      try { return res.json({ ...await a2aSessionStats(session), ...usage }); }
       catch (error) {
         eventLog.error('a2a:stats', String(error));
         return res.status(500).json({ error: 'Unable to read Session usage' });
@@ -713,16 +732,25 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     }
 
     const endpoint = session.agentEndpoint;
-    if (!endpoint) return res.json(emptyStats);
+    if (!endpoint || req.query.live === '0') return res.json(storedStats);
     try {
+      // Runtime v1 advertises read-only stats. Older stats handlers can restore
+      // Sessions, so do not call them merely to paint a token indicator.
+      const observed = await fetch(`${endpoint}/sessions/${encodeURIComponent(session.sessionId)}/runtime`, {
+        headers: runnerAuthHeaders(), signal: AbortSignal.timeout(3000), redirect: 'error',
+      });
+      if (!observed.ok) return res.json(storedStats);
+      const runtime = await observed.json() as { version?: unknown; loaded?: unknown };
+      if (runtime.version !== 1 || runtime.loaded !== true) return res.json(storedStats);
       const r = await fetch(`${endpoint}/sessions/${req.params.id}/stats`, {
         headers: runnerAuthHeaders(),
         signal: AbortSignal.timeout(readNodePolicy().connectTimeoutMs),
+        redirect: 'error',
       });
-      if (!r.ok) return res.json(emptyStats);
-      return res.json(await r.json());
+      if (!r.ok) return res.json(storedStats);
+      return res.json({ ...await r.json() as Record<string, unknown>, ...usage });
     } catch {
-      return res.json(emptyStats);
+      return res.json(storedStats);
     }
   });
 

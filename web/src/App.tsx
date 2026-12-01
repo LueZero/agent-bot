@@ -1,20 +1,26 @@
-import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom'
+import { BrowserRouter, Routes, Route, Navigate, useLocation, useNavigate } from 'react-router-dom'
+import { useMemo } from 'react'
+import { useAuth } from './context/AuthContext'
+import { NavigationProvider } from './context/NavigationContext'
+import { filterNavGroups, landingPath } from './lib/nav-permissions'
 import { ProtectedRoute } from './components/ProtectedRoute'
 import { NavBar } from './components/NavBar'
-import { ALL_NAV, EXTRA_ROUTES } from './nav'
+import { ALL_NAV, EXTRA_ROUTES, NAV_GROUPS } from './nav'
 import LoginPage from './pages/bot/LoginPage'
 
 /** App.tsx 內層需要 useLocation，抽出成子元件才能使用 BrowserRouter 提供的 context */
 function ProtectedLayout() {
   const location = useLocation()
+  const navigate = useNavigate()
+  const { member } = useAuth()
+  const groups = useMemo(() => filterNavGroups(NAV_GROUPS, member?.menuPermissions ?? [], member?.is_admin === true), [member])
   const isChat = location.pathname === '/chat'
   return (
-    <div className="min-h-screen bg-th-bg transition-colors duration-200">
-      <NavBar />
-      <main className={`md:ml-60 min-h-screen flex flex-col min-w-0${isChat ? '' : ' pt-12 pb-[calc(4rem+env(safe-area-inset-bottom))]'} md:pt-0 md:pb-0`}>
+    <NavigationProvider groups={groups} navigate={navigate} userId={member?.id ?? 'anonymous'}><div className={`agent-bot-layout${isChat ? ' is-workspace' : ''}`}>
+      {!isChat && <NavBar />}
+      <main className={isChat ? 'ab-workspace-main' : 'ab-platform-main'}>
         <Routes>
-          {/* 預設跳轉到 /agents */}
-          <Route path="/" element={<Navigate to="/agents" replace />} />
+          <Route path="/" element={<Navigate to={landingPath(groups)} replace />} />
           {ALL_NAV.filter(n => n.element).map(n => (
             <Route
               key={n.to}
@@ -31,7 +37,7 @@ function ProtectedLayout() {
           ))}
         </Routes>
       </main>
-    </div>
+    </div></NavigationProvider>
   )
 }
 

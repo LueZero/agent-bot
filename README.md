@@ -1,11 +1,11 @@
-# agent-bot
+# Agent Bot
 
 [![Version](https://img.shields.io/badge/version-0.1.0-blue)](https://github.com/your-org/agent-bot/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22-brightgreen)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Docker](https://img.shields.io/badge/Docker-required-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
-[![pnpm](https://img.shields.io/badge/npm-required-CB3837?logo=npm&logoColor=white)](https://www.npmjs.com/)
+[![npm](https://img.shields.io/badge/npm-required-CB3837?logo=npm&logoColor=white)](https://www.npmjs.com/)
 
 以 [`@earendil-works/pi-coding-agent`](https://github.com/earendil-works/pi) 為核心的多使用者 AI 代理人協作平台。靈感來自 [nanoclaw](https://github.com/nanocoai/nanoclaw) 的容器隔離哲學，將其延伸為企業 / 團隊場景下的 Web 平台：多人同時線上、多個專業代理人容器並行、跨主機 Agent-to-Agent 委派，以及完整的會話管理與即時串流回應。
 
@@ -13,6 +13,7 @@
 
 ## 功能
 
+- **聊天工作區** — 整合 pi-web 對話清單、工具過程、檔案樹與文件／互動網站預覽；圖片保留在聊天內
 - **多使用者管理** — JWT 鑑權，對話與檔案 API 按登入者檢查歸屬；Agent shell 的共用掛載邊界見安全文件
 - **多代理人** — 多個 Docker 容器代理人並行，各自獨立，可動態新增
 - **Agent-to-Agent（A2A）協作** — 代理人可將子任務委派給本機或跨主機的其他代理人
@@ -21,7 +22,7 @@
 - **即時串流（SSE）** — 思考過程與工具呼叫即時顯示，不需等全部完成
 - **檔案管理** — 同一 SMB 使用者目錄，上傳與產出共用，本機／跨主機 A2A 傳遞檔案參照
 - **對話壓縮** — 自動 / 手動壓縮長對話 context，兼容各模型視窗限制
-- **會話洞察** — AI 自動分析多代理人對話，產生結構化洞察並可公開至排行榜
+- **對話分析與排程** — 工作區內查看分析進度、結果與公開設定，並建立排程及檢視執行記錄
 - **多 LLM Provider** — GitHub Copilot、OpenAI、Anthropic、Gemini、Groq、DeepSeek、xAI，以及 Ollama / vLLM / LM Studio 地端模型
 
 ---
@@ -39,6 +40,8 @@ Web  :5174
                  :8001         :8002         :800x
                agent-main    agent-xxx      (自訂)
 ```
+
+聊天工作區整合 [agegr/pi-web](https://github.com/agegr/pi-web)，平台由 Orchestrator 管理使用者、Session、Run、A2A 與 SMB 檔案。代理人選擇、對話分析及排程位於聊天工具列，平台導覽與帳號設定使用同一入口；委派子對話為唯讀，可返回父對話繼續。整合範圍與來源授權見 [聊天工作區文件](web/src/components/bot/pi-chat/README.md)。
 
 每個 Agent Runner 以 `pi` SDK 運行，Orchestrator 透過 `agents/` 目錄自動掃描並載入所有代理人，無需額外設定。詳見 [orchestration/docs/ARCHITECTURE.md](orchestration/docs/ARCHITECTURE.md)。
 
@@ -154,6 +157,7 @@ docker compose down
 
 | 文件 | 說明 |
 |------|------|
+| [web/src/components/bot/pi-chat/README.md](web/src/components/bot/pi-chat/README.md) | 聊天工作區、分析／排程視窗、檔案預覽與維護方式 |
 | [orchestration/docs/ARCHITECTURE.md](orchestration/docs/ARCHITECTURE.md) | 對話流程、檔案與對話管理、日誌 |
 | [orchestration/docs/DEPLOYMENT.md](orchestration/docs/DEPLOYMENT.md) | 本機／遠端 SMB 配置與部署 |
 | [orchestration/docs/A2A.md](orchestration/docs/A2A.md) | Card、Task、遠端對話及委派 |
@@ -174,10 +178,10 @@ docker compose down
 歡迎提交 Issue 與 Pull Request。修改前請先閱讀 [ARCHITECTURE.md](orchestration/docs/ARCHITECTURE.md) 了解系統邊界，安全相關改動請同步更新 [SECURITY.md](orchestration/docs/SECURITY.md)。
 
 ```bash
-# 提交前執行型別檢查
-cd orchestration && npm run typecheck
+# 提交前執行檢查與測試
+cd orchestration && npm run typecheck && npm test
 cd ../api && npm run typecheck
-cd ../web && npm run typecheck
+cd ../web && npm run test:chat && npm run build
 ```
 
 ---
@@ -186,4 +190,4 @@ cd ../web && npm run typecheck
 
 MIT © 2026 agent-bot contributors
 
-See [LICENSE](LICENSE) for full text. This project is inspired by [nanoclaw](https://github.com/nanocoai/nanoclaw) and built on top of the [pi](https://github.com/earendil-works/pi) agent SDK.
+See [LICENSE](LICENSE) for full text. The imported pi-web workspace retains its MIT license and [third-party notices](web/src/components/bot/pi-chat/THIRD_PARTY_NOTICES.md). This project is inspired by [nanoclaw](https://github.com/nanocoai/nanoclaw) and built on top of the [pi](https://github.com/earendil-works/pi) agent SDK.

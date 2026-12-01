@@ -68,6 +68,30 @@ export class SessionStore {
     return JSON.parse(await fs.readFile(path.join(SESSION_ROOT, 'runs', sessionId, `${runId}.json`), 'utf8')) as Record<string, unknown>;
   }
 
+  /** Selected Session and target Agent only; no AgentSession is loaded. */
+  async sessionRuns(sessionId: string, agentId: string): Promise<Array<Record<string, unknown> & { runId: string }>> {
+    if (!isValidSessionId(sessionId)) throw new Error('Invalid Session identity');
+    let files: string[];
+    try { files = await fs.readdir(path.join(SESSION_ROOT, 'runs', sessionId)); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
+    const found: Array<Record<string, unknown> & { runId: string }> = [];
+    for (const file of files) {
+      const runId = file.endsWith('.json') ? file.slice(0, -5) : '';
+      if (!RUN_ID_PATTERN.test(runId)) continue;
+      let record: Record<string, unknown>;
+      try { record = await this.readRun(sessionId, runId); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error; }
+      const targetAgentId = record.agentId ?? record.toAgentId;
+      if (targetAgentId && targetAgentId !== agentId) continue;
+      found.push({ ...record, runId });
+    }
+    return found;
+  }
+
+  async pendingSessionRuns(sessionId: string, agentId: string): Promise<Array<Record<string, unknown> & { runId: string }>> {
+    return (await this.sessionRuns(sessionId, agentId)).filter(record => ['running', 'cancelling', 'unknown'].includes(String(record.status)));
+  }
+
   /** Promotes a recorded running Run to the terminal outcome the target reported or confirmed. */
   async finishRun(sessionId: string, runId: string, outcome: { status: 'done' | 'error'; errorCode?: string; errorMessage?: string }): Promise<void> {
     let record: Record<string, unknown>;

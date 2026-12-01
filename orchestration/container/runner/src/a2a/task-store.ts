@@ -5,6 +5,7 @@ import { Role, TaskState } from '@a2a-js/sdk';
 import type { ListTasksRequest, ListTasksResponse, Message, Task } from '@a2a-js/sdk';
 import type { ServerCallContext, TaskStore } from '@a2a-js/sdk/server';
 import { SESSIONS_DIR } from '../config.js';
+import { mutateA2AStorage } from './storage-mutations.js';
 
 interface StoredTask {
   savedAt: number;
@@ -80,6 +81,7 @@ export class PersistentTaskStore implements TaskStore {
   private readonly managedOwners = new Map<string, string>();
 
   constructor(private readonly root = path.join(SESSIONS_DIR, 'a2a', 'tasks')) {
+    this.root = path.resolve(root);
     this.ready = this.initialize();
   }
 
@@ -154,37 +156,73 @@ export class PersistentTaskStore implements TaskStore {
 
   async deleteContext(contextId: string, managedOwner?: string): Promise<void> {
     await this.flush();
-    const files = this.filesByContext.get(contextId);
-    if (!files) return;
-    for (const filename of [...files]) {
-      if (managedOwner !== undefined && this.managedOwners.get(filename) !== managedOwner) continue;
-      await fs.rm(filename, { force: true });
-      files.delete(filename);
-      this.managedOwners.delete(filename);
-    }
-    if (!files.size) this.filesByContext.delete(contextId);
+    await this.mutate(async () => {
+      const files = this.filesByContext.get(contextId), directories = new Set<string>();
+      for (const filename of [...files ?? []]) {
+        if (managedOwner !== undefined && this.managedOwners.get(filename) !== managedOwner) continue;
+        await fs.rm(filename, { force: true });
+        files!.delete(filename);
+        this.managedOwners.delete(filename);
+        directories.add(path.dirname(filename));
+      }
+      if (files && !files.size) this.filesByContext.delete(contextId);
+      await this.pruneEmptyDirectories(directories.size ? directories : undefined);
+    });
   }
 
   /** Platform delegated Tasks use the service caller namespace, not managed direct grants. */
   async deleteOwnerContext(contextId: string, userName: string): Promise<void> {
     await this.flush();
     const directory = this.directory({ tenant: '', user: { isAuthenticated: true, userName } });
-    const files = this.filesByContext.get(contextId);
-    if (!files) return;
-    for (const filename of [...files]) {
-      if (path.dirname(filename) !== directory) continue;
-      await fs.rm(filename, { force: true });
-      files.delete(filename);
-      this.managedOwners.delete(filename);
+    await this.mutate(async () => {
+      const files = this.filesByContext.get(contextId);
+      for (const filename of [...files ?? []]) {
+        if (path.dirname(filename) !== directory) continue;
+        await fs.rm(filename, { force: true });
+        files!.delete(filename);
+        this.managedOwners.delete(filename);
+      }
+      if (files && !files.size) this.filesByContext.delete(contextId);
+      await this.pruneEmptyDirectories([directory]);
+    });
+  }
+
+  /** Writes and directory removal must not interleave between mkdir and writeFile. */
+  private async mutate<T>(operation: () => Promise<T>): Promise<T> {
+    return mutateA2AStorage(path.dirname(this.root), operation);
+  }
+
+  private async pruneEmptyDirectories(directories?: Iterable<string>): Promise<void> {
+    const removeEmpty = async (directory: string) => {
+      try { await fs.rmdir(directory); }
+      catch (error) {
+        if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+      }
+    };
+    if (!directories) {
+      try { directories = (await fs.readdir(this.root, { withFileTypes: true })).filter(entry => entry.isDirectory() && /^[a-f0-9]{64}$/.test(entry.name)).map(entry => path.join(this.root, entry.name)); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; directories = []; }
     }
-    if (!files.size) this.filesByContext.delete(contextId);
+    for (const directory of new Set(directories)) {
+      const relative = path.relative(this.root, directory);
+      if (!/^[a-f0-9]{64}$/.test(relative)) throw new Error('Task cleanup must stay within its caller scope');
+      await removeEmpty(directory);
+    }
+    await removeEmpty(this.root);
+    // a2a is shared with the context journal. rmdir keeps it whenever anything remains.
+    const parent = path.dirname(this.root);
+    if (path.basename(this.root) === 'tasks' && path.basename(parent) === 'a2a') await removeEmpty(parent);
   }
 
   private async initialize(): Promise<void> {
-    await fs.mkdir(this.root, { recursive: true });
-    for (const entry of await fs.readdir(this.root, { withFileTypes: true })) {
+    let entries: import('node:fs').Dirent[];
+    try { entries = await fs.readdir(this.root, { withFileTypes: true }); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; await this.mutate(() => this.pruneEmptyDirectories([])); return; }
+    const directories: string[] = [];
+    for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       const directory = path.join(this.root, entry.name);
+      if (/^[a-f0-9]{64}$/.test(entry.name)) directories.push(directory);
       for (const file of await fs.readdir(directory)) {
         if (!file.endsWith('.json')) continue;
         const filename = path.join(directory, file);
@@ -196,12 +234,13 @@ export class PersistentTaskStore implements TaskStore {
         await this.write(recoverableTask(stored.task), directory, stored.managedOwner);
       }
     }
+    await this.mutate(() => this.pruneEmptyDirectories(directories));
   }
 
   private async write(task: Task, directory: string, managedOwner?: string): Promise<void> {
     const filename = path.join(directory, `${digest(task.id)}.json`);
     const previous = this.pendingWrites.get(filename) ?? Promise.resolve();
-    const write = previous.catch(() => undefined).then(async () => {
+    const write = previous.catch(() => undefined).then(() => this.mutate(async () => {
       await fs.mkdir(directory, { recursive: true });
       const temporary = `${filename}.${randomUUID()}.tmp`;
       try {
@@ -219,7 +258,7 @@ export class PersistentTaskStore implements TaskStore {
       } finally {
         await fs.rm(temporary, { force: true });
       }
-    });
+    }));
     this.pendingWrites.set(filename, write);
     try {
       await write;

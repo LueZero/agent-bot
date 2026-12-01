@@ -1,0 +1,32 @@
+.pi-chat { --font-ui: Inter, "Noto Sans TC", system-ui, sans-serif; --font-mono: "JetBrains Mono", monospace; --font-ui-weight: 400; --font-mono-weight: 400; font-family:var(--font-ui); color: var(--text); }
+.pi-workspace-portal { display:contents; }
+.pi-workspace-page { height:var(--app-viewport-height,100dvh); display:flex; flex-direction:column; min-width:0; overflow:hidden; background:var(--bg); }
+.ab-chat-controls { display:flex; align-items:stretch; height:100%; flex-shrink:0; }
+.ab-chat-controls label { display:flex; align-items:center; padding:0 8px; }
+.ab-chat-controls select { max-width:175px; min-width:0; height:26px; padding:2px 7px; border:1px solid var(--border); border-radius:6px; background:var(--bg); color:var(--text); font-size:11px; }
+.ab-chat-action { display:flex; align-items:center; justify-content:center; gap:6px; padding:0 10px; border:0; border-left:1px solid var(--border); background:transparent; color:var(--text-muted); font-size:11px; white-space:nowrap; }
+.ab-chat-action:hover:not(:disabled) { color:var(--text); background:var(--bg-hover); }
+.ab-chat-action:disabled { opacity:.4; cursor:default; }
+.ab-chat-controls.is-mobile select { max-width:118px; }
+.ab-chat-controls.is-mobile .ab-chat-action { width:36px; padding:0; }
+@media (min-width:768px) and (max-width:1279px) {
+  .ab-native-chat-actions > button { width:32px !important; padding:0 !important; }
+  .ab-native-chat-actions > button > span { display:none; }
+  .ab-chat-controls select { max-width:118px; }
+  .ab-chat-action { width:34px; padding:0; }
+  .ab-chat-action > span { display:none; }
+}
+.pi-workspace-root { flex:1; min-height:0; position:relative; overflow:hidden; }
+.pi-workspace-root > div { height:100%; }
+.pi-workspace-notice { display:flex; gap:12px; align-items:center; padding:7px 12px; background:var(--bg-panel); font-size:12px; }
+.pi-workspace-notice span { flex:1; }
+.pi-workspace-notice button { color:var(--accent); }
+.pi-artifact { padding:10px; margin:8px 0; border:1px solid var(--border); border-radius:8px; background:var(--bg-panel); }
+.pi-artifact > div { display:flex; justify-content:space-between; gap:12px; color:var(--accent); font-size:12px; }
+.pi-artifact img { display:block; max-height:460px; max-width:100%; margin-top:8px; object-fit:contain; }
+.pi-interactive { display:flex; height:100%; flex-direction:column; min-height:0; }
+.pi-interactive header { display:flex; gap:12px; padding:8px; border-bottom:1px solid var(--border); font-size:12px; }
+.pi-interactive header span { flex:1; }
+.pi-interactive header a,.pi-interactive header button { color:var(--accent); }
+.pi-interactive > p { padding:4px 8px; font-size:11px; color:var(--text-muted); }
+.pi-interactive > iframe { flex:1; min-height:0; width:100%; border:0; background:white; }

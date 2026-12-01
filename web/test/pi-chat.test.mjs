@@ -1,0 +1,528 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { build } from 'esbuild';
+import { JSDOM, VirtualConsole } from 'jsdom';
+import { webcrypto } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import postcss from 'postcss';
+import { captureVisual } from './helpers/visual-snapshot.mjs';
+
+// Use the shipped menu rules so a body portal outside the workspace loses its
+// positioning in this test too. JSDOM does not perform browser layout.
+const menuRules=[];
+postcss.parse(await readFile('src/vendor/pi-web/chat/chat.css','utf8')).walkRules(rule=>{
+  if(['.pi-chat .sidebar-menu','.pi-chat .sidebar-menu-item','.pi-chat .sidebar-sheet-layer','.pi-chat .sidebar-sheet'].includes(rule.selector))menuRules.push(rule.toString());
+});
+
+const script = (await build({
+  stdin: { contents: 'import React from "react"; import { createRoot } from "react-dom/client"; import ChatPage from "./src/pages/bot/ChatPage"; import { platformFetch } from "./src/components/bot/pi-chat/transport"; import { configureWorkspace,workspaceContext } from "./src/components/bot/pi-chat/context"; import { setChatStorageScope } from "./src/components/bot/pi-chat/storage"; import { getDraft,setDraft } from "./src/vendor/pi-web/chat/lib/draft-store"; import {setSessionViewSnapshot,getSessionViewSnapshot} from "./src/vendor/pi-web/chat/lib/session-view-cache"; window.testViews={setSessionViewSnapshot,getSessionViewSnapshot}; window.testDrafts={getDraft,setDraft};window.testScope=(userId)=>{configureWorkspace({...workspaceContext(),userId});setChatStorageScope(userId)}; window.testPlatformFetch = platformFetch; createRoot(document.getElementById("root")).render(<ChatPage/>);', resolveDir: process.cwd(), loader: 'tsx' },
+  bundle: true, write: false, outdir: '.test-output', platform: 'browser', format: 'iife', jsx: 'automatic', target: 'es2022',
+  loader: { '.css': 'empty', '.woff2': 'empty', '.woff': 'empty' }, define: { 'process.env.NODE_ENV': '"production"' }, logLevel: 'silent',
+  plugins: [{ name: 'platform-contexts', setup(build) {
+    build.onResolve({ filter: /context\/(AuthContext|AppContext)$/ }, args => ({ path: args.path, namespace: 'test-context' }));
+    build.onLoad({ filter: /.*/, namespace: 'test-context' }, args => ({ contents: args.path.endsWith('AuthContext') ? 'export function useAuth() { return { member: window.testMember, token: "test-user-token", logout: async()=>{window.testLoggedOut=true} }; }' : 'export function useApp() { return { apiConnected: true }; }', loader: 'js' }));
+  } }],
+})).outputFiles.find(file => file.path.endsWith('.js')).text;
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function until(check, description) { const end = Date.now() + 5000; while (Date.now() < end) { if (await check()) return; await sleep(20); } throw Error('Timeout: ' + description); }
+function json(value, status = 200) { return new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } }); }
+const insightFixture=sessionId=>({id:'insight-1',sessionId,userId:'alice',title:'如何整理團隊知識與代理人協作流程',summary:'將對話整理成可重複使用的工作方式，保留資料來源與實際執行結果。',agentsInvolved:['main','worker'],turnCount:4,a2aCount:1,inputTokens:1200,outputTokens:300,userPrompts:[{text:'請依據檔案整理重點並說明來源。'}],suggestedPrompts:[{text:'整理成三項行動與交付檔案。',why:'指定產出形式有助於後續工作。'}],qaPatterns:[{situation:'任務需要多位代理人處理',approach:'由父對話彙整委派結果並保留檔案參照。'}],tags:['工作流程','代理人協作'],isPartial:false,status:'draft',score:80,helpfulVotes:0,createdAt:'2026-11-30T00:00:00Z',updatedAt:'2026-11-30T00:00:00Z'});
+async function mount(t, options = {}) {
+  const calls = [], errors = [], blobs=[], flags = {version:1,revision:0,sessions:{},projects:{}}, names={}, previews={}, sessions=[], history = [
+    { id: 'user-1', role: 'user', content: '歷史問題', timestamp: '2026-11-30T00:00:00Z' },
+    { id: 'assistant-1', role: 'assistant', content: options.history ?? '原版工作區歷史回答', timestamp: '2026-11-30T00:00:01Z' },
+  ];
+  let stopped=false, activeRunId=options.serverRunning?'server-run-1':null;const deleted=new Set();
+  let tasks=[{id:'task-1',ownerUserKey:'alice',agentId:'main',agentFolder:'main',prompt:'整理今日工作資料並產出摘要，檔案路徑：/workspace/reports/daily-summary.md',scheduleType:'cron',scheduleCron:'0 9 * * *',status:'active',maxRetry:0,timeoutSec:600,tags:[],createdAt:'2026-11-30T00:00:00Z',updatedAt:'2026-11-30T00:00:00Z'}];
+  const queue={steering:[],followUp:[]};
+  const runtime=(sessionId='session-1',agentId='main')=>({version:1,sessionId,agentId,observedAt:Date.now(),availability:'available',state:options.unknown?'unknown':stopped?'idle':activeRunId?'running':'idle',loaded:true,
+    activeRun:activeRunId&&!stopped?{runId:activeRunId,kind:'prompt',deadlineAt:Date.now()+60000}:null,
+    model:{id:'actual-model',name:'實際模型',provider:'test',contextWindow:4096},thinkingLevel:'off',
+    capabilities:{resolved:true,tools:[{name:'read',description:'實際檔案讀取',parameters:{type:'object',properties:{path:{type:'string'}}}}]},
+    queues:{supported:true,scope:'user',...queue},controls:{prompt:!options.unknown&&(!activeRunId||stopped),compact:!options.unknown&&(!activeRunId||stopped),abort:!!activeRunId&&!stopped,steer:!!activeRunId&&!stopped&&!options.unknown,followUp:!!activeRunId&&!stopped&&!options.unknown,recall:false}});
+  const vc = new VirtualConsole(); vc.on('jsdomError', error => errors.push(error.detail?.stack ?? error.stack)); vc.on('error', error => errors.push(error?.stack ?? String(error)));
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost:5174' + (options.entry ?? '/chat'), runScripts: 'outside-only', pretendToBeVisual: true, virtualConsole: vc });
+  const w = dom.window;
+  w.testAnalysisFailure=!!options.analysisFailure;w.testPublishFailure=!!options.publishFailure;w.testScheduleFailure=!!options.scheduleFailure;
+  const styles=w.document.createElement('style');styles.textContent=menuRules.join('\n');w.document.head.appendChild(styles);
+  Object.assign(w, { Response, Headers, TextEncoder, TextDecoder, AbortController, AbortSignal, ReadableStream, structuredClone });
+  Object.defineProperty(w, 'crypto', { value: webcrypto });
+  w.testMember = { id: options.userId ?? 'alice', username: 'Alice', display_name:'Alice', auth_source:options.manual?'manual':'ad', is_admin: false, permissions: options.canSchedule?[{canSchedule:true,groupFolder:'main'}]:[] };
+  w.localStorage.setItem('token', 'test-user-token'); w.localStorage.setItem('chat_agent_id', 'main'); w.localStorage.setItem('chat_session_id', 'session-1');
+  if(options.mobile)Object.defineProperty(w,'innerWidth',{value:390});
+  w.matchMedia = media => ({ matches:options.mobile&&(/max-width/.test(media)||/pointer: coarse/.test(media))||false, media, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
+  w.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+  w.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} };
+  w.HTMLElement.prototype.scrollIntoView = function () {}; w.HTMLElement.prototype.scrollTo = function () {};
+  w.HTMLElement.prototype.getBoundingClientRect = () => ({ top: 0, left: 0, right: 1000, bottom: 700, width: 1000, height: 700 });
+  w.HTMLCanvasElement.prototype.getContext = () => ({ measureText: value => ({ width: String(value).length * 8 }) });
+  w.CSS = { escape: value => String(value) };
+  Object.defineProperty(w.document, 'fonts', { value: { ready: Promise.resolve(), addEventListener() {}, removeEventListener() {} } });
+  w.URL.createObjectURL = value => {blobs.push(value);return 'blob:http://localhost/generated-image'}; w.URL.revokeObjectURL = () => {};
+  w.fetch = async (input, init = {}) => {
+    const url = new URL(String(input), w.location.href), path = url.pathname.replace('/api/orchestration', '');
+    calls.push({ path, init, body: typeof init.body === 'string' ? JSON.parse(init.body) : init.body });
+    if(path==='/api/sessions/runtime')return json({sessions:JSON.parse(init.body).sessions.map(row=>runtime(row.sessionId,row.agentId))});
+    if(path.endsWith('/runtime'))return json(runtime(path.split('/')[3],url.searchParams.get('agentId')));
+    if(path==='/api/messages/steer'||path==='/api/messages/follow-up'){queue[path.endsWith('steer')?'steering':'followUp'].push(JSON.parse(init.body).message);return json({ok:true})}
+    if (path === '/api/agents') return json([{ id: 'main', name: '主要代理人', contextWindow: 32000 },...(options.withChild?[{id:'worker',name:'工作代理人',contextWindow:4096}]:[])]);
+    if (path === '/api/sessions'&&init.method!=='POST'&&options.empty) return json(sessions.filter(row=>!deleted.has(row.id)));
+    if (path.endsWith('/prompts')) return json([{ source: 'prompt', name: 'review', description: '檢查' }]);
+    if (path.endsWith('/skills')) return json([{ source: 'skill', name: 'report', description: '產生報表' }]);
+    if (path === '/api/sessions'&&init.method==='POST'){const created={id:'session-new',agentId:'main',mode:'direct',createdAt:'2026-11-30T00:00:04Z'};sessions.push(created);return json(created,201)}
+    if (path === '/api/sessions/session-1'&&init.method==='DELETE'){
+      if(options.deleteFailure)return json({error:'Unable to persist Session deletion state',code:'TOMBSTONE_UNAVAILABLE'},500);
+      deleted.add('session-1');deleted.add('child-1');
+      return options.deletePending?json({ok:false,status:'deleting',code:'SESSION_DELETE_PENDING'},202):json({ok:true});
+    }
+    if (path === '/api/sessions') return json([{ id: 'session-1', agentId: 'main', mode:options.readOnly?'delegated':'direct', firstPrompt: '既有對話', createdAt: '2026-11-30T00:00:00Z', readOnly: options.readOnly ?? false },...sessions,...(options.withChild?[{id:'child-1',agentId:'worker',mode:'delegated',parentSessionId:'session-1',parentAgentId:'main',readOnly:true,createdAt:'2026-11-30T00:00:01Z',tokenUsage:{inputTokens:0,outputTokens:0,cacheReadTokens:0,cacheWriteTokens:0,totalCostUsd:0}}]:[])].filter(row=>!deleted.has(row.id)&&!(w.testMissingParent&&row.id==='session-1')));
+    if(path==='/api/workspace/ui'){if(init.method==='POST'){const body=JSON.parse(init.body);if(body.preview)previews[body.preview.id]=body.preview.value;else if(body.name)names[body.name.id]=body.name.value;else if(body.ids)for(const id of body.ids){flags.sessions[id]??={};if(body.pinned!==undefined)flags.sessions[id].pinnedAt=body.pinned?Date.now():undefined;if(body.archived!==undefined)flags.sessions[id].archivedAt=body.archived?Date.now():undefined}flags.revision++}return json({state:flags,names,previews})}
+    if(path==='/api/agents/worker')return json({id:'worker',provider:'test',model:'worker-model'});
+    if(path==='/api/members/auth/me/password')return json({ok:true});
+    if (path.endsWith('/messages')) return json(path.includes('/child-1/')?[{id:'child-request',role:'user',content:'委派請求',timestamp:'2026-11-30T00:00:00Z'},{id:'child-result',role:'assistant',content:'委派結果',timestamp:'2026-11-30T00:00:01Z'}]:history);
+    if (path.endsWith('/stats')) return json({ sessionId: path.split('/')[3], tokenUsage: options.metering?{inputTokens:12000,outputTokens:2300,cacheReadTokens:3000,cacheWriteTokens:400,totalCostUsd:0.034}:undefined, contextUsage: options.metering&&!options.noContext?{tokens:2000,contextWindow:4096,percent:2000/4096*100}:null, contextBudget: null, activeContextActivity: null, lastPromptActivity: null });
+    if(path.endsWith('/analyze')&&init.method==='POST'){
+      if(w.testAnalysisFailure)return json({error:'分析服務暫時無法使用'},503);
+      const encode=event=>new TextEncoder().encode('data: '+JSON.stringify(event)+'\n\n');
+      return new Response(new ReadableStream({start(controller){controller.enqueue(encode({type:'progress',message:'分析測試對話'}));const finish=()=>{controller.enqueue(encode({type:'result',data:insightFixture(path.split('/')[3])}));controller.close()};if(options.analysisHold)w.finishAnalysis=finish;else finish()}}),{headers:{'Content-Type':'text/event-stream'}});
+    }
+    if(path.endsWith('/analyze/publish'))return w.testPublishFailure?json({error:'無法更新公開狀態'},503):json({...insightFixture(path.split('/')[3]),status:JSON.parse(init.body).status});
+    if(path==='/api/tasks/me/schedulable-folders')return json(['main']);
+    if(path==='/api/tasks'){
+      if(w.testScheduleFailure)return json({error:'無法讀取排程服務'},503);
+      if(init.method==='POST'){const task={...tasks[0],...JSON.parse(init.body),id:'task-created',status:'active',ownerUserKey:'alice',createdAt:'2026-11-30T00:00:00Z'};tasks.push(task);return json(task,201)}return json(tasks);
+    }
+    if(path==='/api/tasks/task-1/status'){const status=JSON.parse(init.body).status;tasks=tasks.map(task=>task.id==='task-1'?{...task,status}:task);return json({ok:true})}
+    if(path==='/api/tasks/task-1/trigger')return json({runId:'schedule-run-1'});
+    if(path==='/api/tasks/task-1/runs')return json([{id:'schedule-run-1',taskId:'task-1',sessionId:'scheduled-session',status:'done',retryCount:0,result:'工作摘要已產出：reports/daily-summary.md',triggeredAt:'2026-11-30T00:00:00Z',startedAt:'2026-11-30T00:00:01Z',finishedAt:'2026-11-30T00:00:03Z'}]);
+    if(path==='/api/tasks/task-1'&&init.method==='DELETE'){tasks=tasks.filter(task=>task.id!=='task-1');return json({ok:true})}
+    if (path === '/api/files') return json([{fileId:'plot',relativePath:'plot.png',originalName:'plot.png',fileRef:{storageDomainId:'shared-main',relativePath:'plot.png'},mimeType:'image/png',sizeBytes:10,uploadedAt:Date.now()},{fileId:'report',relativePath:'report.html',originalName:'report.html',mimeType:'text/html',sizeBytes:50,uploadedAt:Date.now()}]);
+    if(path==='/api/files/directory')return json({entries:[{name:'plot.png',isDirectory:false,size:10,modifiedAt:Date.now()},{name:'report.html',isDirectory:false,size:50,modifiedAt:Date.now()}]});
+    if (path === '/api/runtime-policy'&&options.failPolicy)return json({error:'Policy unavailable'},503);
+    if (path === '/api/runtime-policy') return json({ revision: 'test', client: { controlTimeoutMs: 30000, abortTimeoutMs: 10000 } });
+    if (path === '/api/messages/compact') return new Response([{ type: 'compaction_start' }, { type: 'compaction_end', tokensBefore: 2000, tokensAfter: 500, summary: '保留任務摘要' }, { type: 'done' }].map(event => 'data: ' + JSON.stringify(event) + '\n\n').join(''), { headers: { 'Content-Type': 'text/event-stream' } });
+    if (path === '/api/messages/send') {
+      const body = JSON.parse(init.body);
+      if(options.hold)activeRunId=body.runId;
+      history.push({ id: 'user-2', role: 'user', content: body.message, timestamp: '2026-11-30T00:00:02Z' }, { id: 'assistant-2', role: 'assistant', content: '新的串流回答', timestamp: '2026-11-30T00:00:03Z' });
+      if (options.hold) return new Response(new ReadableStream({ start(controller) {
+        const events = [{ type: 'session_start' }, ...(options.delegationProgress ? [{ type: 'tool_start', toolName: 'delegate_agent', toolCallId: 'delegate-1', args: { agentId: 'worker', task: '分析資料' } }, { type: 'tool_progress', toolName: 'delegate_agent', toolCallId: 'delegate-1', text: '遠端處理進度：正在分析資料' }] : [])];
+        controller.enqueue(new TextEncoder().encode(events.map(event => 'data: ' + JSON.stringify(event) + '\n\n').join('')));
+        init.signal?.addEventListener('abort', () => controller.error(new DOMException('Aborted', 'AbortError')), { once: true });
+      } }), { headers: { 'Content-Type': 'text/event-stream' } });
+      const events = [{ type: 'text_start', blockId: 'answer' }, { type: 'text_delta', blockId: 'answer', delta: '新的串流回答' }, { type: 'text_end', blockId: 'answer' }, { type: 'done' }];
+      return new Response(events.map(event => 'data: ' + JSON.stringify(event) + '\n\n').join(''), { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    if (path === '/api/messages/abort') {stopped=true;return json({ stopped: true })}
+    if (path.includes('/runs/')) return json({ status: (options.hold||options.serverRunning)&&!stopped?'running':stopped?'error':'done', ...(stopped?{errorCode:'CANCELLED'}:{}) });
+    if (path === '/api/files/upload') {
+      if (options.failUpload) return json({ error: '儲存服務無法寫入' }, 503);
+      const file = init.body.get('file');
+      return json({ fileId: 'image-1', originalName: file.name, relativePath: file.name, fileRef: { storageDomainId: 'shared-main', relativePath: file.name }, mimeType: file.type, sizeBytes: file.size, uploadedAt: Date.now() });
+    }
+    if (path.startsWith('/api/files/path/')) return new Response(path.endsWith('.html')?'<!doctype html><button>互動報表</button>':'image', { headers: { 'Content-Type':path.endsWith('.html')?'text/html':'image/png' } });
+    throw Error('Unexpected route ' + path);
+  };
+  t.after(() => w.close());
+  w.eval(script);
+  await until(() => options.empty ? w.document.querySelector('.new-session-brand-name')?.textContent==='Agent Bot' : w.document.body.textContent.includes(options.entry?.includes('child-1')?'委派結果':'歷史問題'), 'history').catch(error=>{throw Error(error.message+'\n'+errors.join('\n')+'\nDOM: '+w.document.body.textContent.slice(0,2500)+'\nCalls: '+calls.map(call=>call.path).join(','))});
+  return { w, calls, errors,blobs };
+}
+async function type(f, text) {
+  const input = f.w.document.querySelector('.chat-input-textarea'); assert.ok(input);
+  Object.getOwnPropertyDescriptor(f.w.HTMLTextAreaElement.prototype, 'value').set.call(input, text);
+  input.dispatchEvent(new f.w.Event('input', { bubbles: true })); await sleep(35);
+  return input;
+}
+async function send(f, text) { const input = await type(f, text); input.dispatchEvent(new f.w.KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true })); }
+
+test('server-discovered Run can be observed and stopped without replaying a prompt', async t => {
+  const f = await mount(t, { serverRunning: true });
+  await until(() => [...f.w.document.querySelectorAll('button')].some(button => button.textContent.trim() === '停止'), 'server Run stop control');
+  [...f.w.document.querySelectorAll('button')].find(button => button.textContent.trim() === '停止').click();
+  await until(() => f.calls.some(call => call.path === '/api/messages/abort'), 'server Run abort');
+  assert.equal(f.calls.find(call => call.path === '/api/messages/abort').body.runId, 'server-run-1');
+  assert.equal(f.calls.filter(call => call.path === '/api/messages/send').length, 0);
+  assert.ok(f.calls.some(call => call.path === '/api/sessions/runtime')); assert.deepEqual(f.errors, []);
+});
+
+test('actual tools, schemas and pending user controls come from the runtime snapshot', async t => {
+  const f = await mount(t, { serverRunning: true });
+  const command = body => f.w.testPlatformFetch('/pi-native-api/agent/bWFpbg.session-1', { method: 'POST', body: JSON.stringify(body) }).then(response => response.json());
+  const tools = await command({ type: 'get_tools' }); assert.equal(tools.data[0].name, 'read'); assert.equal(tools.data[0].parameters.properties.path.type, 'string');
+  await command({ type: 'steer', message: '補充測試資訊' });
+  const current = await command({ type: 'get_state' }); assert.deepEqual(JSON.parse(JSON.stringify(current.data.queuedMessages)), { steering: ['補充測試資訊'], followUp: [] });
+  assert.equal(current.data.model.id, 'actual-model'); assert.equal(current.data.queueSnapshotAvailable, true);
+  assert.equal(f.calls.filter(call => call.path === '/api/messages/send').length, 0); assert.deepEqual(f.errors, []);
+});
+
+test('unknown runtime blocks new work and displays its unconfirmed state', async t => {
+  const f = await mount(t, { unknown: true });
+  await until(() => f.w.document.body.textContent.includes('執行狀態尚未確認'), 'unconfirmed status').catch(error => { throw Error(error.message + '\nURL: ' + f.w.location.href + '\nDOM: ' + f.w.document.body.textContent.slice(0, 2000) + '\nCalls: ' + f.calls.map(call => call.path).join(',')); });
+  const result = await f.w.testPlatformFetch('/pi-native-api/agent/bWFpbg.session-1', { method: 'POST', body: JSON.stringify({ type: 'prompt', message: '不能重送' }) });
+  assert.equal(result.status, 409); assert.equal(f.calls.filter(call => call.path === '/api/messages/send').length, 0); assert.deepEqual(f.errors, []);
+});
+
+test('native components render inside the existing ChatPage and submit exactly one existing Run request', async t => {
+  const f = await mount(t); await send(f, '測試原版輸入框');
+  await until(() => f.w.document.body.textContent.includes('新的串流回答'), 'stream result');
+  const sent = f.calls.filter(call => call.path === '/api/messages/send');
+  assert.equal(sent.length, 1); assert.equal(sent[0].body.message, '測試原版輸入框'); assert.equal(sent[0].body.sessionId, 'session-1'); assert.ok(sent[0].body.runId);
+  assert.equal(sent[0].init.headers.Authorization, 'Bearer test-user-token'); assert.equal(f.w.document.querySelector('iframe'), null); assert.deepEqual(f.errors, []);
+});
+test('delegated sessions retain history and have no composer', async t => {
+  const f = await mount(t, { readOnly: true }); assert.equal(f.w.document.querySelector('.chat-input-textarea'), null); assert.equal(f.w.document.querySelectorAll('[aria-label="委派工作"]').length,1); assert.ok(f.w.document.body.textContent.includes('此處供檢視執行結果')); assert.equal(f.w.document.body.textContent.includes('委派工作僅供檢視，請回到父對話繼續。'),false); assert.deepEqual(f.errors, []);
+});
+
+test('Agent Bot settings keep original sections and apply real workspace preferences', async t => {
+  const f=await mount(t);
+  f.w.document.querySelector('button[aria-label="設定"]').click();
+  await until(()=>f.w.document.querySelector('.ab-settings-dialog'),'settings dialog');
+  const panel=f.w.document.querySelector('.ab-settings-dialog');
+  assert.deepEqual([...panel.querySelectorAll('.ab-settings-nav>button')].map(button=>button.textContent.replace(/\s/g,'')),['一般','模型','技能','代理人','套件','MCP','帳號']);
+  const enter=panel.querySelector('#ab-send-mode');enter.value='ctrlEnter';enter.dispatchEvent(new f.w.Event('change',{bubbles:true}));
+  const files=panel.querySelector('#ab-files-placement');files.value='tab';files.dispatchEvent(new f.w.Event('change',{bubbles:true}));
+  assert.equal(f.w.localStorage.getItem('pi-chat:alice:pi-enter-send-mode'),'ctrlEnter');
+  assert.equal(f.w.localStorage.getItem('pi-chat:alice:pi-web:sidebar-files-placement'),'tab');
+  const settingsButton=text=>[...panel.querySelectorAll('.ab-settings-nav>button')].find(button=>button.textContent.trim()===text);
+  settingsButton('模型').click();await until(()=>panel.textContent.includes('實際模型'),'actual model settings');
+  settingsButton('技能').click();await until(()=>panel.textContent.includes('report')&&panel.textContent.includes('/review'),'actual skills settings');
+  const calls=f.calls.length;settingsButton('MCP').click();await until(()=>panel.textContent.includes('尚未開放'),'placeholder');
+  assert.equal(f.calls.slice(calls).some(call=>/mcp|plugins|packages/.test(call.path)),false);
+  panel.dispatchEvent(new f.w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await until(()=>!f.w.document.querySelector('.ab-settings-dialog'),'closed settings');
+  assert.deepEqual(f.errors,[]);
+});
+
+test('desktop and mobile workspace visual fixtures', {skip:!process.env.AGENT_BOT_VISUAL_ROOT}, async t => {
+  const desktop=await mount(t,{metering:true,canSchedule:true});await until(()=>desktop.w.document.querySelector('[data-session-statistics="desktop"]')?.title.includes('12,000'),'desktop metering');await captureVisual(desktop.w,'chat-desktop');
+  desktop.w.document.querySelector('button[aria-label="設定"]').click();await until(()=>desktop.w.document.querySelector('.ab-settings-dialog'),'desktop settings');await captureVisual(desktop.w,'settings-desktop');
+  const mobile=await mount(t,{mobile:true,metering:true,canSchedule:true});await until(()=>mobile.w.document.querySelector('[data-session-statistics="mobile"]')?.title.includes('12,000'),'mobile metering');await captureVisual(mobile.w,'chat-mobile');
+  mobile.w.document.querySelector('[data-mobile-toolbar-more="true"]').click();await until(()=>mobile.w.document.querySelector('#mobile-toolbar-actions .ab-chat-controls'),'more toolbar');await captureVisual(mobile.w,'chat-mobile-tools');mobile.w.document.querySelector('[data-mobile-toolbar-more="true"]').click();
+  mobile.w.document.querySelector('button[aria-label="設定"]').click();await until(()=>mobile.w.document.querySelector('.ab-settings-dialog'),'mobile settings');await captureVisual(mobile.w,'settings-mobile');
+  const empty=await mount(t,{empty:true});await captureVisual(empty.w,'chat-empty');
+  const delegated=await mount(t,{withChild:true,entry:'/chat?agent=worker&session=child-1',metering:true,canSchedule:true});await until(()=>delegated.w.document.querySelector('[data-session-statistics="desktop"]')?.title.includes('12,000'),'delegated metering');await captureVisual(delegated.w,'chat-delegated');
+});
+
+test('new workspace uses Agent Bot branding and keeps its original composer',async t=>{
+  const f=await mount(t,{empty:true});assert.ok(f.w.document.querySelector('.chat-input-textarea'));assert.equal(f.w.document.querySelector('.new-session-logo').getAttribute('src'),'/agent-bot.svg');assert.equal(f.w.document.body.textContent.includes('Pi Web'),false);assert.match(f.w.document.title,/Agent Bot/);assert.deepEqual(f.errors,[]);
+});
+
+test('account settings reuse the authenticated password endpoint without creating a conversation', async t => {
+  const f=await mount(t,{manual:true});f.w.document.querySelector('button[aria-label="帳號設定"]').click();
+  await until(()=>f.w.document.querySelector('#ab-current-password'),'account password form');
+  for(const [id,value]of [['ab-current-password','old-password'],['ab-new-password','new-password'],['ab-repeat-password','new-password']]){
+    const input=f.w.document.getElementById(id);Object.getOwnPropertyDescriptor(f.w.HTMLInputElement.prototype,'value').set.call(input,value);input.dispatchEvent(new f.w.Event('input',{bubbles:true}));
+  }
+  await sleep(30);f.w.document.querySelector('.ab-password-form').dispatchEvent(new f.w.Event('submit',{bubbles:true,cancelable:true}));
+  await until(()=>f.w.document.body.textContent.includes('密碼已更新'),'password updated');
+  const call=f.calls.find(call=>call.path==='/api/members/auth/me/password');assert.equal(call.init.headers.Authorization,'Bearer test-user-token');assert.deepEqual(call.body,{currentPassword:'old-password',newPassword:'new-password'});
+  assert.equal(f.calls.some(call=>call.path==='/api/messages/send'),false);assert.deepEqual(f.errors,[]);
+});
+test('disabled fork, edit, clone and side commands never reach the Agent', async t => {
+  const f = await mount(t);
+  for (const command of ['/fork', '/edit', '/clone', '/side']) { await send(f, command); await until(() => f.w.document.querySelector('.chat-input-textarea').value === command, 'blocked draft restored'); }
+  assert.equal(f.calls.filter(call => call.path === '/api/messages/send').length, 0); assert.ok(f.w.document.body.textContent.includes('目前停用分支')); assert.deepEqual(f.errors, []);
+});
+test('native Stop controls the same platform Run', async t => {
+  const f = await mount(t, { hold: true }); await send(f, '長時間工作');
+  await until(() => f.calls.some(call => call.path === '/api/messages/send'), 'active run');
+  await until(() => [...f.w.document.querySelectorAll('button')].some(button => button.textContent.trim() === '停止'), 'native Stop');
+  [...f.w.document.querySelectorAll('button')].find(button => button.textContent.trim() === '停止').click();
+  await until(() => f.calls.some(call => call.path === '/api/messages/abort'), 'abort request');
+  assert.equal(f.calls.find(call => call.path === '/api/messages/abort').body.runId, f.calls.find(call => call.path === '/api/messages/send').body.runId); assert.deepEqual(f.errors, []);
+});
+test('generated image file cards still read through the authenticated user file API', async t => {
+  const history = '```file-card\n{"name":"plot.png","relativePath":"plot.png","mimeType":"image/png","sizeBytes":10}\n```';
+  const f = await mount(t, { history }); await until(() => f.w.document.querySelector('img[alt="plot.png"]'), 'inline generated image');
+  assert.equal(f.calls.find(call => call.path === '/api/files/path/plot.png').init.headers.Authorization, 'Bearer test-user-token'); assert.deepEqual(f.errors, []);
+});
+test('native pasted image uploads to user storage before sending its fileRef', async t => {
+  const f = await mount(t); const input = await type(f, '看這張圖片');
+  const file = new f.w.File([new Uint8Array([137, 80, 78, 71])], 'paste.png', { type: 'image/png' });
+  const paste = new f.w.Event('paste', { bubbles: true, cancelable: true }); Object.defineProperty(paste, 'clipboardData', { value: { items: [{ type: 'image/png', getAsFile: () => file }] } }); input.dispatchEvent(paste);
+  await until(() => f.w.document.querySelector('img[src^="blob:"]'), 'pasted image');
+  input.dispatchEvent(new f.w.KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+  await until(() => f.calls.some(call => call.path === '/api/messages/send'), 'image dispatched');
+  const upload = f.calls.findIndex(call => call.path === '/api/files/upload'), sent = f.calls.findIndex(call => call.path === '/api/messages/send'); assert.ok(upload >= 0 && upload < sent);
+  assert.equal(f.calls[sent].body.fileRefs[0].storageDomainId, 'shared-main'); assert.equal(f.calls[sent].body.attachmentIds, undefined); assert.deepEqual(f.errors, []);
+});
+test('failed image uploads restore the native draft without starting a Run', async t => {
+  const f = await mount(t, { failUpload: true }); const input = await type(f, '保留圖片與問題');
+  const file = new f.w.File([new Uint8Array([137, 80, 78, 71])], 'paste.png', { type: 'image/png' });
+  const paste = new f.w.Event('paste', { bubbles: true, cancelable: true }); Object.defineProperty(paste, 'clipboardData', { value: { items: [{ type: 'image/png', getAsFile: () => file }] } }); input.dispatchEvent(paste);
+  await until(() => f.w.document.querySelector('img[src^="blob:"]'), 'pasted image');
+  input.dispatchEvent(new f.w.KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }));
+  await until(() => f.w.document.body.textContent.includes('儲存服務無法寫入'), 'upload rejection');
+  assert.equal(f.calls.filter(call => call.path === '/api/messages/send').length, 0); assert.equal(f.w.document.querySelector('.chat-input-textarea').value, '保留圖片與問題'); assert.ok(f.w.document.querySelector('img[src^="data:image/png"]')); assert.deepEqual(f.errors.filter(error=>!error.startsWith('Failed to send message')), []);
+});
+test('native compact command retains custom instructions on the existing compaction route', async t => {
+  const f = await mount(t); await send(f, '/compact 保留檔案與委派狀態');
+  await until(() => f.calls.some(call => call.path === '/api/messages/compact'), 'compaction dispatch');
+  const call = f.calls.find(call => call.path === '/api/messages/compact');
+  assert.equal(call.body.customInstructions, '保留檔案與委派狀態'); assert.equal(call.body.sessionId, 'session-1'); assert.ok(call.body.runId); assert.equal(f.calls.filter(call => call.path === '/api/messages/send').length, 0); assert.deepEqual(f.errors, []);
+});
+test('A2A delegation progress remains visible through the original ChatPage stream parser', async t => {
+  const f = await mount(t, { hold: true, delegationProgress: true }); await send(f, '委派分析');
+  await until(() => f.w.document.body.textContent.includes('遠端處理進度：正在分析資料'), 'delegation progress');
+  assert.deepEqual(f.errors, []);
+  [...f.w.document.querySelectorAll('button')].find(button => button.textContent.trim() === '停止').click();
+  await until(() => f.calls.some(call => call.path === '/api/messages/abort'), 'stop test run');
+});
+test('the complete original workspace includes its session sidebar and file panel',async t=>{
+  const f=await mount(t);assert.ok(f.w.document.querySelector('#session-sidebar'));assert.ok(f.w.document.querySelector('#file-panel'));assert.ok(f.calls.some(call=>call.path==='/api/files/directory'));assert.equal(f.w.document.querySelector('iframe'),null);assert.deepEqual(f.errors,[]);
+});
+test('website links open in the original right panel with an isolated interactive frame',async t=>{
+  const f=await mount(t,{history:'[互動網站](https://dashboard.example.com/live)'});
+  await until(()=>[...f.w.document.querySelectorAll('a')].some(a=>a.textContent==='互動網站'),'website link');
+  [...f.w.document.querySelectorAll('a')].find(a=>a.textContent==='互動網站').click();
+  await until(()=>f.w.document.querySelector('iframe[src="https://dashboard.example.com/live"]'),'interactive preview');
+  const frame=f.w.document.querySelector('iframe[src="https://dashboard.example.com/live"]');assert.ok(f.w.document.querySelector('#file-panel').contains(frame));assert.ok(!frame.getAttribute('sandbox').includes('allow-same-origin'));assert.equal(frame.getAttribute('referrerpolicy'),'no-referrer');assert.deepEqual(f.errors,[]);
+});
+test('HTML file artifacts open the native sandbox viewer with owner authentication',async t=>{
+  const f=await mount(t,{history:'```file-card\n{"name":"report.html","relativePath":"report.html","mimeType":"text/html","sizeBytes":50}\n```'});
+  await until(()=>[...f.w.document.querySelectorAll('.pi-artifact button')].some(b=>b.textContent.includes('report.html')),'HTML artifact');
+  [...f.w.document.querySelectorAll('.pi-artifact button')].find(b=>b.textContent.includes('report.html')).click();
+  await until(()=>f.w.document.querySelector('#file-panel iframe[srcdoc]'),'HTML panel');
+  assert.ok(!f.w.document.querySelector('#file-panel iframe[srcdoc]').getAttribute('sandbox').includes('allow-same-origin'));assert.ok(f.calls.some(call=>call.path==='/api/files/path/report.html'&&call.init.headers.Authorization==='Bearer test-user-token'));assert.deepEqual(f.errors,[]);
+});
+test('A2A child records link to their parent and remain read-only in the complete workspace',async t=>{
+  const f=await mount(t,{withChild:true});const data=await(await f.w.testPlatformFetch('/pi-native-api/sessions')).json(),parent=data.sessions.find(row=>row.platformAgentId==='main'),child=data.sessions.find(row=>row.platformAgentId==='worker');
+  assert.equal(child.relation.parentSessionId,parent.id);
+  f.w.dispatchEvent(new f.w.CustomEvent('pi-workspace:select',{detail:{id:child.id}}));await until(()=>!f.w.document.querySelector('.chat-input-textarea'),'child read-only');
+  const denied=await f.w.testPlatformFetch('/pi-native-api/agent/'+child.id,{method:'POST',body:JSON.stringify({type:'prompt',message:'不應執行'})});assert.equal(denied.status,403);assert.equal(f.calls.filter(call=>call.path==='/api/messages/send').length,0);assert.deepEqual(f.errors,[]);
+});
+
+test('platform controls share the native toolbar and retain analysis and schedule permissions',async t=>{
+  const f=await mount(t,{canSchedule:true});
+  const controls=f.w.document.querySelector('.ab-chat-controls');assert.ok(controls.previousElementSibling.classList.contains('ab-native-chat-actions'));
+  assert.equal(f.w.document.querySelector('.pi-platform-toolbar'),null);
+  assert.ok(controls.querySelector('[aria-label="選擇代理人"]'));assert.ok(controls.querySelector('[aria-label="任務排程"]'));
+  await until(()=>!controls.querySelector('[aria-label="分析目前對話"]').disabled,'analysis enabled');controls.querySelector('[aria-label="分析目前對話"]').click();
+  await until(()=>f.calls.some(call=>call.path==='/api/sessions/session-1/analyze'),'analysis request');
+  assert.equal(f.calls.some(call=>call.path==='/api/messages/send'),false);assert.deepEqual(f.errors,[]);
+});
+
+test('opening a delegated Session directly can return to its parent in another Agent workspace',async t=>{
+  const f=await mount(t,{withChild:true,entry:'/chat?agent=worker&session=child-1'});
+  assert.equal(f.w.document.querySelector('[aria-label="選擇代理人"]').value,'worker');assert.equal(f.w.document.querySelector('.chat-input-textarea'),null);
+  await until(()=>f.w.document.querySelector('[aria-label="委派工作"] button'),'parent link');f.w.document.querySelector('[aria-label="委派工作"] button').click();
+  await until(()=>f.w.document.body.textContent.includes('歷史問題')&&f.w.document.querySelector('.chat-input-textarea'),'parent opened');
+  assert.equal(new URLSearchParams(f.w.location.search).get('agent'),'main');assert.equal(new URLSearchParams(f.w.location.search).get('session'),'bWFpbg.session-1');
+  assert.equal(f.w.document.querySelector('[aria-label="委派工作"]'),null);
+  assert.equal(f.calls.some(call=>call.path==='/api/messages/send'||call.path==='/api/sessions'&&call.init.method==='POST'),false);assert.deepEqual(f.errors,[]);
+});
+
+async function showPlatformControls(f){await until(()=>f.w.document.querySelector('.ab-chat-controls,[data-mobile-toolbar-more]'),'toolbar ready');if(!f.w.document.querySelector('.ab-chat-controls'))f.w.document.querySelector('[data-mobile-toolbar-more]').click();await until(()=>f.w.document.querySelector('.ab-chat-controls'),'toolbar controls')}
+async function openAnalysis(f){await showPlatformControls(f);const button=f.w.document.querySelector('[aria-label="分析目前對話"]');await until(()=>!button.disabled,'analysis control');button.click();await until(()=>f.w.document.querySelector('.ab-insight-dialog'),'analysis dialog');return f.w.document.querySelector('.ab-insight-dialog')}
+async function openSchedule(f){await showPlatformControls(f);f.w.document.querySelector('[aria-label="任務排程"]').click();await until(()=>f.w.document.querySelector('.ab-schedule-row,.ab-scheduler-message'),'schedule loaded');return f.w.document.querySelector('.ab-scheduler-dialog')}
+const dialogButton=(panel,label)=>[...panel.querySelectorAll('button')].find(button=>button.textContent.trim()===label);
+function inputValue(f,id,value){const input=f.w.document.getElementById(id);assert.ok(input,id);const prototype=input.tagName==='TEXTAREA'?f.w.HTMLTextAreaElement.prototype:input.tagName==='SELECT'?f.w.HTMLSelectElement.prototype:f.w.HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(prototype,'value').set.call(input,value);input.dispatchEvent(new f.w.Event(input.tagName==='SELECT'?'change':'input',{bubbles:true}));}
+
+test('analysis progress stays in a body dialog and reopening an active analysis never sends another request',async t=>{
+  const f=await mount(t,{analysisHold:true});let panel=await openAnalysis(f);await until(()=>panel.textContent.includes('分析測試對話'),'analysis progress');
+  assert.equal(panel.parentElement.parentElement,f.w.document.body);assert.equal(f.w.document.querySelector('.pi-workspace-notice'),null);assert.equal(panel.getAttribute('aria-modal'),'true');assert.ok(panel.querySelector('.ab-pane-source').textContent.includes('既有對話'));
+  await captureVisual(f.w,'analysis-progress');panel.dispatchEvent(new f.w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await until(()=>!f.w.document.querySelector('.ab-insight-dialog'),'closed analysis');
+  panel=await openAnalysis(f);assert.equal(f.calls.filter(call=>call.path.endsWith('/analyze')).length,1);f.w.finishAnalysis();await until(()=>panel.textContent.includes('有效問法'),'analysis result');
+  assert.equal(f.w.document.querySelector('.pi-workspace-notice'),null);await captureVisual(f.w,'analysis-desktop');assert.deepEqual(f.errors,[]);
+});
+
+test('analysis failures and retries remain inside the same workspace dialog',async t=>{
+  const f=await mount(t,{analysisFailure:true});const panel=await openAnalysis(f);await until(()=>panel.querySelector('[role="alert"]')?.textContent.includes('分析服務暫時無法使用'),'analysis failure');
+  assert.equal(f.w.document.querySelector('.pi-workspace-notice'),null);f.w.testAnalysisFailure=false;dialogButton(panel,'重試分析').click();await until(()=>panel.textContent.includes('有效問法'),'retried analysis');
+  assert.equal(f.calls.filter(call=>call.path.endsWith('/analyze')).length,2);assert.equal(f.calls.some(call=>call.path==='/api/messages/send'),false);assert.deepEqual(f.errors,[]);
+});
+
+test('publishing an analysis keeps failures in the dialog and uses the analyzed Session',async t=>{
+  const f=await mount(t,{publishFailure:true,mobile:true});const panel=await openAnalysis(f);await until(()=>panel.textContent.includes('公開到排行榜'),'analysis ready');await captureVisual(f.w,'analysis-mobile');
+  dialogButton(panel,'公開到排行榜').click();await until(()=>panel.querySelector('[role="alert"]')?.textContent.includes('無法更新公開狀態'),'publish failure');assert.equal(f.w.document.querySelector('.pi-workspace-notice'),null);
+  f.w.testPublishFailure=false;dialogButton(panel,'僅自己').click();await until(()=>!f.w.document.querySelector('.ab-insight-dialog'),'published');
+  const requests=f.calls.filter(call=>call.path.endsWith('/analyze/publish'));assert.deepEqual(requests.map(call=>call.body.status),['public','private']);assert.ok(requests.every(call=>call.path==='/api/sessions/session-1/analyze/publish'));assert.deepEqual(f.errors,[]);
+});
+
+test('scheduler shares workspace dialog styling and retains status, trigger, history and confirmed deletion',async t=>{
+  const f=await mount(t,{canSchedule:true});const panel=await openSchedule(f);assert.equal(panel.parentElement.parentElement,f.w.document.body);await captureVisual(f.w,'schedule-desktop');
+  panel.querySelector('[aria-label="暫停"]').click();await until(()=>panel.querySelector('[aria-label="恢復"]'),'paused');assert.deepEqual(f.calls.find(call=>call.path.endsWith('/status')).body,{status:'paused'});
+  panel.querySelector('[aria-label="立即執行"]').click();await until(()=>panel.textContent.includes('已觸發執行'),'triggered');
+  panel.querySelector('[aria-label="執行記錄"]').click();await until(()=>panel.querySelector('.ab-schedule-run'),'run history');panel.querySelector('.ab-schedule-run>button').click();await until(()=>panel.textContent.includes('reports/daily-summary.md'),'run output');await captureVisual(f.w,'schedule-runs');
+  dialogButton(panel,'返回清單').click();await until(()=>panel.querySelector('[aria-label="刪除排程"]'),'back to list');panel.querySelector('[aria-label="刪除排程"]').click();assert.equal(f.calls.some(call=>call.path==='/api/tasks/task-1'&&call.init.method==='DELETE'),false);
+  await until(()=>dialogButton(panel,'確認刪除'),'delete confirmation');dialogButton(panel,'確認刪除').click();await until(()=>!panel.querySelector('.ab-schedule-row'),'deleted');assert.equal(f.calls.filter(call=>call.path==='/api/tasks/task-1'&&call.init.method==='DELETE').length,1);assert.deepEqual(f.errors,[]);
+});
+
+test('scheduler create form keeps Cron, once and manual payloads on the existing task API',async t=>{
+  const f=await mount(t,{canSchedule:true,mobile:true});const panel=await openSchedule(f);await captureVisual(f.w,'schedule-mobile');
+  for(const type of ['cron','once','manual']){
+    dialogButton(panel,'新增排程').click();await until(()=>f.w.document.getElementById('ab-schedule-prompt'),'create form');assert.equal(f.w.document.getElementById('ab-schedule-agent').value,'main');
+    inputValue(f,'ab-schedule-prompt','定期整理工作檔案');inputValue(f,'ab-schedule-type',type);await sleep(30);
+    if(type==='once'){inputValue(f,'ab-schedule-once','2026-12-02T09:30');await sleep(30)}
+    if(type==='cron')await captureVisual(f.w,'schedule-create-mobile');
+    panel.querySelector('form').dispatchEvent(new f.w.Event('submit',{bubbles:true,cancelable:true}));await until(()=>!panel.querySelector('form'),'task created');
+    const body=f.calls.filter(call=>call.path==='/api/tasks'&&call.init.method==='POST').at(-1).body;assert.equal(body.agentId,'main');assert.equal(body.prompt,'定期整理工作檔案');assert.equal(body.scheduleType,type);
+    if(type==='cron')assert.equal(body.scheduleCron,'0 9 * * *');else assert.equal(body.scheduleCron,undefined);
+    if(type==='once')assert.equal(body.runAt,new Date('2026-12-02T09:30').toISOString());else assert.equal(body.runAt,undefined);
+  }
+  assert.equal(f.calls.some(call=>call.path==='/api/messages/send'||call.path==='/api/sessions'&&call.init.method==='POST'),false);assert.deepEqual(f.errors,[]);
+});
+
+test('scheduler load failures stay inside its dialog and can be retried',async t=>{
+  const f=await mount(t,{canSchedule:true,scheduleFailure:true});const panel=await openSchedule(f);await until(()=>panel.querySelector('[role="alert"]')?.textContent.includes('無法讀取排程服務'),'schedule error');assert.equal(f.w.document.querySelector('.pi-workspace-notice'),null);
+  f.w.testScheduleFailure=false;panel.querySelector('[aria-label="重新整理排程"]').click();await until(()=>panel.querySelector('.ab-schedule-row'),'schedule recovered');assert.deepEqual(f.errors,[]);
+});
+
+test('a missing parent reports an error while keeping the delegated Session read-only',async t=>{
+  const f=await mount(t,{withChild:true,entry:'/chat?agent=worker&session=child-1'});f.w.testMissingParent=true;
+  await until(()=>f.w.document.querySelector('[aria-label="委派工作"] button'),'parent link');f.w.document.querySelector('[aria-label="委派工作"] button').click();
+  await until(()=>f.w.document.body.textContent.includes('父對話已不存在或無法存取'),'missing parent feedback');assert.equal(f.w.document.querySelector('.chat-input-textarea'),null);assert.equal(f.calls.some(call=>call.path==='/api/messages/send'),false);assert.deepEqual(f.errors,[]);
+});
+
+test('delegated usage appears in the toolbar before opening the statistics panel and includes cache writes',async t=>{
+  const f=await mount(t,{withChild:true,entry:'/chat?agent=worker&session=child-1',metering:true});
+  await until(()=>f.w.document.querySelector('[data-session-statistics="desktop"]')?.title.includes('12,000'),'toolbar usage');
+  const button=f.w.document.querySelector('[data-session-statistics="desktop"]');assert.ok(button.textContent.includes('49%'));
+  const response=await f.w.testPlatformFetch('/pi-native-api/agent/d29ya2Vy.child-1',{method:'POST',body:JSON.stringify({type:'get_session_stats'})});
+  const result=await response.json();assert.equal(result.data.tokens.total,17700);assert.equal(result.data.tokens.cacheWrite,400);
+  button.click();await until(()=>f.w.document.body.textContent.includes('17,700'),'detailed usage');assert.deepEqual(f.errors,[]);
+});
+
+test('unknown context is not calculated from cumulative token usage',async t=>{
+  const f=await mount(t,{metering:true,noContext:true});
+  await until(()=>f.w.document.querySelector('[data-session-statistics="desktop"]')?.title.includes('12,000'),'stored usage');
+  const response=await f.w.testPlatformFetch('/pi-native-api/agent/bWFpbg.session-1',{method:'POST',body:JSON.stringify({type:'get_state'})});const result=await response.json();assert.equal(result.data.contextUsage,null);
+  assert.equal(f.w.document.querySelector('[data-session-statistics="desktop"]').textContent.includes('%'),false);assert.deepEqual(f.errors,[]);
+});
+
+test('mobile platform controls live in the native more toolbar',async t=>{
+  const f=await mount(t,{mobile:true,canSchedule:true});f.w.document.querySelector('[data-mobile-toolbar-more="true"]').click();
+  await until(()=>f.w.document.querySelector('#mobile-toolbar-actions .ab-chat-controls'),'mobile controls');assert.equal(f.w.document.querySelector('.pi-platform-toolbar'),null);
+  assert.ok(f.w.document.querySelector('#mobile-toolbar-actions [aria-label="選擇代理人"]'));assert.deepEqual(f.errors,[]);
+});
+test('pins, names, archives and workspace root validation use the current platform owner',async t=>{
+  const f=await mount(t),id='bWFpbg.session-1';
+  assert.equal((await f.w.testPlatformFetch('/pi-native-api/sessions/'+id,{method:'PATCH',body:JSON.stringify({name:'重新命名'})})).status,200);
+  const saved=await(await f.w.testPlatformFetch('/pi-native-api/sessions/ui-state',{method:'POST',body:JSON.stringify({action:'set',ids:[id],pinned:true})})).json();assert.ok(saved.state.sessions[id].pinnedAt);
+  const rows=await(await f.w.testPlatformFetch('/pi-native-api/sessions')).json();assert.equal(rows.sessions.find(row=>row.id===id).name,'重新命名');
+  assert.equal((await f.w.testPlatformFetch('/pi-native-api/files/etc/passwd?type=read')).status,403);
+  assert.equal(f.calls.filter(call=>call.path.includes('passwd')).length,0);assert.deepEqual(f.errors,[]);
+});
+
+test('switching away and back preserves the active Run and stops its original identifier',async t=>{
+  const f=await mount(t,{hold:true,withChild:true});await send(f,'keep running');
+  await until(()=>f.calls.some(call=>call.path==='/api/messages/send'),'running');
+  const rows=(await(await f.w.testPlatformFetch('/pi-native-api/sessions')).json()).sessions;
+  const child=rows.find(row=>row.platformAgentId==='worker'),parent=rows.find(row=>row.platformAgentId==='main');
+  f.w.dispatchEvent(new f.w.CustomEvent('pi-workspace:select',{detail:{id:child.id}}));
+  await until(()=>!f.w.document.querySelector('.chat-input-textarea'),'child opened');
+  assert.equal(f.calls.filter(call=>call.path==='/api/messages/abort').length,0);
+  f.w.dispatchEvent(new f.w.CustomEvent('pi-workspace:select',{detail:{id:parent.id}}));
+  await until(()=>[...f.w.document.querySelectorAll('button')].some(b=>b.textContent.trim()==='停止'),'original Run restored').catch(error=>{throw Error(error.message+'\n'+f.errors.join('\n')+'\nDOM: '+f.w.document.body.textContent.slice(0,3000)+'\nCalls: '+f.calls.slice(-12).map(call=>call.path).join(','))});
+  [...f.w.document.querySelectorAll('button')].find(b=>b.textContent.trim()==='停止').click();
+  await until(()=>f.calls.some(call=>call.path==='/api/messages/abort'),'same Run stopped');
+  assert.equal(f.calls.filter(call=>call.path==='/api/messages/send').length,1);
+  assert.equal(f.calls.find(call=>call.path==='/api/messages/abort').body.runId,f.calls.find(call=>call.path==='/api/messages/send').body.runId);
+  assert.deepEqual(f.errors,[]);
+});
+
+test('the original new-session workflow creates a platform session before prompting',async t=>{
+  const f=await mount(t);
+  const button=[...f.w.document.querySelectorAll('button')].find(b=>b.classList.contains('sidebar-new-button'));
+  assert.ok(button,'native new-session button');button.click();await sleep(80);await send(f,'new conversation');
+  await until(()=>f.calls.some(call=>call.path==='/api/messages/send'),'new session prompt');
+  const created=f.calls.findIndex(call=>call.path==='/api/sessions'&&call.init.method==='POST'),sent=f.calls.findIndex(call=>call.path==='/api/messages/send');
+  assert.ok(created>=0&&created<sent);assert.equal(f.calls[sent].body.sessionId,'session-new');assert.deepEqual(f.errors,[]);
+});
+
+test('new-session drafts in memory and stored drafts are isolated by signed-in user',async t=>{
+  const f=await mount(t),key='new:initial:/workspace',{getDraft,setDraft}=f.w.testDrafts;
+  setDraft(key,{value:'Alice private draft',images:[]});setDraft('saved-draft',{value:'Alice stored draft',images:[]});
+  f.w.testScope('bob');assert.equal(getDraft(key),null);assert.equal(getDraft('saved-draft'),null);
+  setDraft(key,{value:'Bob private draft',images:[]});
+  f.w.testScope('alice');assert.equal(getDraft(key).value,'Alice private draft');assert.equal(getDraft('saved-draft').value,'Alice stored draft');
+});
+
+test('policy failures before dispatch do not leave a phantom Run journal',async t=>{
+  const f=await mount(t,{failPolicy:true});
+  const response=await f.w.testPlatformFetch('/pi-native-api/agent/bWFpbg.session-1',{method:'POST',body:JSON.stringify({type:'prompt',message:'test'})});
+  assert.equal(response.status,503);assert.equal(f.calls.filter(call=>call.path==='/api/messages/send').length,0);
+  assert.equal([...Array(f.w.localStorage.length)].map((_,i)=>f.w.localStorage.key(i)).filter(key=>key.startsWith('pi-chat:run:')).length,0);
+});
+
+test('own file mentions and session references use existing fileRefs and owned history',async t=>{
+  const f=await mount(t);await send(f,'read @/workspace/plot.png and [previous](#session:bWFpbg.session-1)');
+  await until(()=>f.calls.some(call=>call.path==='/api/messages/send'),'references dispatched');
+  const body=f.calls.find(call=>call.path==='/api/messages/send').body;
+  assert.equal(body.fileRefs[0].relativePath,'plot.png');assert.match(body.message,/<session-reference /);assert.match(body.message,/歷史問題/);assert.deepEqual(f.errors,[]);
+});
+
+async function openSessionMenu(f){
+  await until(()=>f.w.document.querySelector('.session-tree-more-action'),'session actions');
+  f.w.document.querySelector('.session-tree-more-action').click();
+  await until(()=>f.w.document.querySelector('.sidebar-menu,.sidebar-sheet'),'session menu');
+  return f.w.document.querySelector('.sidebar-menu,.sidebar-sheet');
+}
+async function requestSessionDelete(f){
+  const menu=await openSessionMenu(f);
+  const item=[...menu.querySelectorAll('[role="menuitem"]')].find(button=>button.textContent.includes('刪除'));
+  assert.ok(item,'delete menu item');item.click();
+  await until(()=>[...f.w.document.querySelectorAll('[data-row-key] button')].some(button=>button.textContent==='刪除'),'delete confirmation');
+}
+function confirmSessionDelete(f){
+  [...f.w.document.querySelectorAll('[data-row-key] button')].find(button=>button.textContent==='刪除').click();
+}
+
+test('session overflow menus keep their scoped positioning when portaled outside the workspace',async t=>{
+  const f=await mount(t),menu=await openSessionMenu(f);
+  assert.ok(menu.closest('.pi-chat'));
+  assert.equal(f.w.document.querySelector('.pi-workspace-root').contains(menu),false);
+  assert.equal(f.w.getComputedStyle(menu).position,'fixed');
+  assert.equal(f.w.getComputedStyle(menu.querySelector('[role="menuitem"]')).display,'flex');
+  assert.ok(Number.parseFloat(menu.style.left)>=8);assert.ok(Number.parseFloat(menu.style.top)>=8);
+  assert.equal(f.calls.filter(call=>call.init.method==='DELETE').length,0);
+  f.w.document.dispatchEvent(new f.w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+  await until(()=>!f.w.document.querySelector('.sidebar-menu'),'menu dismissed');assert.deepEqual(f.errors,[]);
+});
+
+test('session deletion from the overflow menu requires confirmation and calls the owned platform route',async t=>{
+  const f=await mount(t,{withChild:true});await requestSessionDelete(f);
+  assert.equal(f.calls.filter(call=>call.init.method==='DELETE').length,0);confirmSessionDelete(f);
+  await until(()=>f.calls.some(call=>call.path==='/api/sessions/session-1'&&call.init.method==='DELETE'),'platform deletion');
+  await until(()=>!f.w.document.querySelector('.session-tree-more-action'),'deleted row removed');
+  const request=f.calls.find(call=>call.init.method==='DELETE');assert.equal(request.init.headers.Authorization,'Bearer test-user-token');
+  assert.equal(f.calls.filter(call=>call.path.includes('/files')&&call.init.method==='DELETE').length,0);
+  assert.deepEqual(f.errors,[]);
+});
+
+test('failed session deletion keeps the conversation and its draft and shows the server error',async t=>{
+  const f=await mount(t,{deleteFailure:true});await type(f,'unsent draft');await requestSessionDelete(f);confirmSessionDelete(f);
+  await until(()=>f.w.document.body.textContent.includes('Unable to persist Session deletion state'),'deletion error');
+  assert.ok(f.w.document.body.textContent.includes('歷史問題'));assert.ok(f.w.document.querySelector('.session-tree-more-action'));
+  assert.equal(f.w.document.querySelector('.chat-input-textarea').value,'unsent draft');assert.deepEqual(f.errors,[]);
+});
+
+test('accepted session deletion reports pending remote cleanup without deleting user files',async t=>{
+  const f=await mount(t,{deletePending:true});await requestSessionDelete(f);confirmSessionDelete(f);
+  await until(()=>f.w.document.body.textContent.includes('部分資料仍待清理確認'),'pending cleanup notice');
+  await until(()=>!f.w.document.querySelector('.session-tree-more-action'),'accepted row removed');
+  assert.equal(f.calls.filter(call=>call.path.includes('/files')&&call.init.method==='DELETE').length,0);assert.deepEqual(f.errors,[]);
+});
+
+test('mobile session action sheets retain scoped fixed positioning and can cancel deletion',async t=>{
+  const f=await mount(t,{mobile:true});await requestSessionDelete(f);
+  assert.equal(f.calls.filter(call=>call.init.method==='DELETE').length,0);
+  const cancel=[...f.w.document.querySelectorAll('[data-row-key] button')].find(button=>button.textContent==='取消');assert.ok(cancel);cancel.click();
+  const menu=await openSessionMenu(f);assert.ok(menu.classList.contains('sidebar-sheet'));assert.ok(menu.closest('.pi-chat'));
+  assert.equal(f.w.getComputedStyle(menu.closest('.sidebar-sheet-layer')).position,'fixed');assert.deepEqual(f.errors,[]);
+});
+
+test('accepted deletion clears parent and delegated drafts, cached views and Run journals',async t=>{
+ const f=await mount(t,{withChild:true}),parent='bWFpbg.session-1',child='d29ya2Vy.child-1';
+ for(const id of[parent,child]){f.w.testDrafts.setDraft(id,{value:'private draft',images:[]});f.w.testViews.setSessionViewSnapshot({sessionId:id,revision:'fixture',messages:[],entryIds:[],loadedEntryIds:[]});f.w.localStorage.setItem('pi-chat:run:alice:'+id,JSON.stringify({runId:'old-run'}))}
+ await requestSessionDelete(f);confirmSessionDelete(f);
+ await until(()=>f.calls.some(call=>call.init.method==='DELETE'),'delete accepted');
+ await until(()=>f.w.testDrafts.getDraft(child)===null,'child draft cleared');
+ for(const id of[parent,child]){assert.equal(f.w.testDrafts.getDraft(id),null);assert.equal(f.w.testViews.getSessionViewSnapshot(id),null);assert.equal(f.w.localStorage.getItem('pi-chat:run:alice:'+id),null)}assert.deepEqual(f.errors,[]);
+});
+test('catalog refresh removes old deleted drafts without touching another Agent or new-session drafts',async t=>{
+ const f=await mount(t,{withChild:true}),stale='bWFpbg.deleted-elsewhere',fresh='new:initial:/workspace',other='d29ya2Vy.child-1';
+ f.w.testDrafts.setDraft(other,{value:'other Agent draft',images:[]});
+ f.w.testDrafts.setDraft(stale,{value:'deleted private draft',images:[]});f.w.testDrafts.setDraft(fresh,{value:'new draft',images:[]});
+ await f.w.testPlatformFetch('/pi-native-api/sessions');assert.equal(f.w.testDrafts.getDraft(stale),null);assert.equal(f.w.testDrafts.getDraft(fresh).value,'new draft');assert.equal(f.w.testDrafts.getDraft(other).value,'other Agent draft');assert.deepEqual(f.errors,[]);
+});

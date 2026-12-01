@@ -123,6 +123,7 @@ export function sessionBindingFromCard(
   return {
     ...(mode ? { mode } : {}),
     profile: 'agent-bot-session-v1',
+    ...(params.observationVersion === 1 ? { observationVersion: 1 as const } : {}),
     cardUrl,
     interfaceUrl,
     managementUrl: a2aAddress(params.baseUrl, origin),

@@ -17,7 +17,8 @@ test('deleting a Runner Session removes its persisted A2A Tasks', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'runner-session-task-delete-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
 
-  const taskStore = new PersistentTaskStore(root);
+  const taskRoot = path.join(root, 'a2a', 'tasks');
+  const taskStore = new PersistentTaskStore(taskRoot);
   await taskStore.ready;
   const task = contextId => ({
     id: `task-${contextId}`,
@@ -59,4 +60,9 @@ test('deleting a Runner Session removes its persisted A2A Tasks', async t => {
   });
   assert.equal(replay.status, 409);
   assert.equal((await replay.json()).code, 'SESSION_DELETED');
+  const last = await fetch(`http://127.0.0.1:${server.address().port}/sessions/keep-session`, {
+    method: 'DELETE', headers: { 'X-A2A-Secret': TEST_A2A_SECRET },
+  });
+  assert.equal(last.status, 200);
+  await assert.rejects(fs.stat(taskRoot), { code: 'ENOENT' });
 });

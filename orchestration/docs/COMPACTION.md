@@ -107,7 +107,9 @@ tokensAfter = pi 訊息估算 + 系統提示與工具 schema 開銷
 
 Runner 從有效 assistant usage 反推 `toolsAndSysOverhead`；建立或恢復 Session、正常回合與壓縮完成時更新用量。此值用於監控與訊息預算，不作為實際計費結果。
 
-`done.contextInputTokens` 在有摘要而尚無更新回應時使用估算，有更新回應時使用該回應 usage。前台重新整理後由入口 Session stats 取得用量，包含 `contextBudget`、`activeContextActivity` 與 `lastPromptActivity`。
+`done.contextInputTokens` 在有摘要而尚無更新回應時使用估算，有更新回應時使用該回應 usage。前台由入口 Session stats 取得已回報資料，包含 `contextBudget`、`activeContextActivity` 與 `lastPromptActivity`。本機即時 Context 只讀已載入且支援唯讀查詢的 Runner；遠端 direct 使用已保存的回報。未取得時不推算佔用百分比，也不為了顯示統計而還原 Session。
+
+工作區的累計用量另計輸入、輸出、快取讀取與快取寫入 Token，不能拿來代替目前 Context 大小。委派子對話的用量依其 Run 紀錄彙整，父對話不自動加總整棵委派樹。資料來源見[架構的用量與 Context 顯示](ARCHITECTURE.md#用量與-context-顯示)。
 
 ## SSE 事件
 

@@ -9,6 +9,7 @@
  */
 
 import express from 'express';
+import { observeUserControl } from '../services/session-observation.service.js';
 import { cleanupSessionResources } from '@earendil-works/pi-ai';
 import type { AgentSessionEvent } from '@earendil-works/pi-coding-agent';
 import { calculateContextTokens, estimateTokens } from '@earendil-works/pi-coding-agent';
@@ -21,6 +22,7 @@ import type { AgentConfig } from '../agent-config.js';
 import {
   beginPromptRun,
   endPromptRun,
+  getSession,
   getOrRestoreSession,
   setSessionDelegationCapability,
   setSessionAttachments,
@@ -614,7 +616,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
 
   // GET /sessions/:id/stats — 回傳 context 使用量及可由 Pi session 客觀還原的活動統計
   router.get('/sessions/:sessionId/stats', async (req, res) => {
-    const entry = await getOrRestoreSession(req.params.sessionId);
+    const entry = getSession(req.params.sessionId);
     if (!entry) return res.status(404).json({ error: 'Session not found' });
     try {
       const session = entry.session as any;
@@ -709,6 +711,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
       return res.status(409).json({ error: 'Target prompt is not active', code: 'RUN_NOT_ACTIVE' });
     }
     try {
+      observeUserControl(execution, action, message);
       const queued = action === 'steer' ? entry.session.steer(message) : entry.session.followUp(message);
       const confirmed = await waitForStop(queued, Math.max(1, Math.min(execution.record.policy.connectTimeoutMs, execution.record.deadlineAt - Date.now())));
       if (!confirmed) {

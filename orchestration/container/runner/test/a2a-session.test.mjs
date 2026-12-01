@@ -99,7 +99,7 @@ test('managed A2A contexts persist lifecycle, isolate owners and replay idempote
   app.use('/a2a', (req, res, next) => router(req, res, next));
   const card = buildRunnerA2ACardJson(baseUrl, agentId);
   assert.deepEqual(card.capabilities.extensions.find(item => item.uri === SESSION_EXTENSION).params, {
-    profile: 'agent-bot-session-v1', delegatedDeletion: true, baseUrl: `${baseUrl}/a2a/session/v1`, agentId,
+    profile: 'agent-bot-session-v1', delegatedDeletion: true, observationVersion: 1, baseUrl: `${baseUrl}/a2a/session/v1`, agentId,
   });
   const client = await new ClientFactory({
     transports: [new RestTransportFactory()], preferredTransports: ['HTTP+JSON'],

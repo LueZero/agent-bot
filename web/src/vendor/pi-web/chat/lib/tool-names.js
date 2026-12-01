@@ -1,0 +1,31 @@
+/**
+ * Tool-name predicates shared by the chat views.
+ *
+ * Pi's built-in names are plain `write` / `edit`, but MCP servers expose the
+ * same operations under prefixed or namespaced names, so each predicate also
+ * accepts the common decorated forms.
+ */
+export function isWriteToolName(toolName) {
+    const name = toolName.toLowerCase();
+    return name === "write" ||
+        name.startsWith("write_") ||
+        name.endsWith(".write") ||
+        name.endsWith("_write");
+}
+export function isEditToolName(toolName) {
+    const name = toolName.toLowerCase();
+    return name === "edit" ||
+        name.startsWith("edit_") ||
+        name.endsWith(".edit") ||
+        name.endsWith("_edit") ||
+        name.includes("str_replace") ||
+        name.includes("replace_editor");
+}
+/** Codex-style patch tools (e.g. the pi-apply-patch extension). */
+export function isApplyPatchToolName(toolName) {
+    const name = toolName.toLowerCase();
+    return name === "apply_patch" ||
+        name.startsWith("apply_patch_") ||
+        name.endsWith(".apply_patch") ||
+        name.endsWith("_apply_patch");
+}

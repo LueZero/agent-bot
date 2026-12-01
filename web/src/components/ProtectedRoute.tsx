@@ -55,7 +55,7 @@ export function ProtectedRoute({ children, adminOnly, menuKey }: Props) {
         </div>
       )
     }
-    return <Navigate to="/login" state={{ from: location.pathname }} replace />
+    return <Navigate to="/login" state={{ from: location.pathname + location.search + location.hash }} replace />
   }
 
   if (adminOnly && !member.is_admin) {

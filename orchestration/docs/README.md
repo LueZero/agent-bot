@@ -5,6 +5,7 @@
 | 想了解的內容 | 文件 |
 |---|---|
 | 本機／跨主機對話、委派、對話管理、檔案管理、日誌管理 | [ARCHITECTURE.md](ARCHITECTURE.md) |
+| Agent Bot 聊天工作區、串流、工具列、父子對話導覽與用量呈現 | [13-web-interface.md](pi-agent-design/13-web-interface.md) |
 | Catalog、Agent Card、A2A Task、委派與遠端 Session 契約 | [A2A.md](A2A.md) |
 | 教材十八章對照、Pi SDK 使用、Agent 內部與待補設計 | [pi-agent-design/README.md](pi-agent-design/README.md) |
 | 新增代理人、模型、AGENTS.md、Skills、自訂工具與路由 | [AGENT.md](AGENT.md) |

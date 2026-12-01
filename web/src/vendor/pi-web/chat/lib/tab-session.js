@@ -1,0 +1,104 @@
+import { scopedLocalStorage as localStorage, scopedSessionStorage as sessionStorage } from "../../../../components/bot/pi-chat/storage";
+/**
+ * Per-tab "open session" memory.
+ *
+ * A browser tab remembers the session it showed last, so a reload restores
+ * *this* tab's session instead of `pi-web:last-open-by-workspace` — the
+ * workspace-wide memory that every tab of the browser profile shares and that
+ * any other tab overwrites when it switches sessions.
+ *
+ * New session is a selection too: the tab stores the composer cwd so a reload
+ * returns to the new-session UI instead of the previous chat. Deleting the
+ * current session forgets that id so it cannot come back on refresh.
+ *
+ * sessionStorage is the only per-tab store the browser offers: it survives
+ * reloads and in-app navigations and is never shared with other tabs. A tab
+ * that was just opened starts empty and falls back to the workspace memory;
+ * there is no stable cross-tab window identity to key a localStorage entry on.
+ *
+ * Stored in sessionStorage; best-effort (silently ignored when unavailable).
+ * Legacy values are a bare session id; current values are a small JSON object.
+ */
+const STORAGE_KEY = "pi-web:tab-open-session";
+function getBrowserStorage() {
+    if (typeof window === "undefined")
+        return null;
+    try {
+        return sessionStorage;
+    }
+    catch {
+        return null;
+    }
+}
+function parseTabOpen(raw) {
+    if (typeof raw !== "string" || raw.length === 0)
+        return null;
+    if (raw.startsWith("{")) {
+        try {
+            const parsed = JSON.parse(raw);
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+                return null;
+            const record = parsed;
+            if (record.kind === "session" && typeof record.sessionId === "string" && record.sessionId) {
+                return { kind: "session", sessionId: record.sessionId };
+            }
+            if (record.kind === "new" && typeof record.cwd === "string" && record.cwd.trim()) {
+                return { kind: "new", cwd: record.cwd };
+            }
+            return null;
+        }
+        catch {
+            return null;
+        }
+    }
+    return { kind: "session", sessionId: raw };
+}
+function writeTabOpen(value, storage) {
+    storage.setItem(STORAGE_KEY, JSON.stringify(value));
+}
+/** What this tab showed last, or null when none is remembered. */
+export function getTabOpen(storage = getBrowserStorage()) {
+    if (!storage)
+        return null;
+    try {
+        return parseTabOpen(storage.getItem(STORAGE_KEY));
+    }
+    catch {
+        return null;
+    }
+}
+export function setTabOpenSession(sessionId, storage = getBrowserStorage()) {
+    if (!storage || !sessionId)
+        return;
+    try {
+        writeTabOpen({ kind: "session", sessionId }, storage);
+    }
+    catch {
+        // storage unavailable — memory is best-effort
+    }
+}
+export function setTabOpenNewSession(cwd, storage = getBrowserStorage()) {
+    const trimmed = cwd.trim();
+    if (!storage || !trimmed)
+        return;
+    try {
+        writeTabOpen({ kind: "new", cwd: trimmed }, storage);
+    }
+    catch {
+        // storage unavailable — memory is best-effort
+    }
+}
+/** Forget this tab's session when it matches `sessionId`. */
+export function clearTabOpenSession(sessionId, storage = getBrowserStorage()) {
+    if (!storage || !sessionId)
+        return;
+    try {
+        const current = parseTabOpen(storage.getItem(STORAGE_KEY));
+        if (current?.kind !== "session" || current.sessionId !== sessionId)
+            return;
+        storage.removeItem(STORAGE_KEY);
+    }
+    catch {
+        // storage unavailable — memory is best-effort
+    }
+}

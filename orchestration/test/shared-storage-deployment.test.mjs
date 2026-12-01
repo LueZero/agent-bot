@@ -51,6 +51,9 @@ test('SMB configuration is documented in env example and requires connection cre
   }
   const references = [...JSON.stringify(volume.driver_opts).matchAll(/\$\{([A-Z_]+)/g)].map(match => match[1]);
   for (const variable of new Set([...references, 'STORAGE_DOMAIN_ID'])) {
-    assert.ok(exampleEnv.split(/\r?\n/).some(line => line.startsWith(variable + '=')), variable);
+    // Remote CIFS settings are optional for the default host-directory mount.
+    // Their commented assignments still document how to enable the overlay;
+    // required credentials remain enforced by Compose's :? checks above.
+    assert.ok(exampleEnv.split(/\r?\n/).some(line => line.replace(/^#\s*/, '').startsWith(variable + '=')), variable);
   }
 });

@@ -229,7 +229,7 @@ function card(
         uri: SESSION_EXTENSION,
         description: 'Durable Agent Bot context lifecycle, scoped grants, and idempotent operations.',
         required: false,
-        params: { profile: 'agent-bot-session-v1', delegatedDeletion: true, baseUrl: `${baseUrl.replace(/\/+$/, '')}/a2a/session/v1`, agentId },
+        params: { profile: 'agent-bot-session-v1', delegatedDeletion: true, observationVersion: 1, baseUrl: `${baseUrl.replace(/\/+$/, '')}/a2a/session/v1`, agentId },
       }, {
         uri: DELEGATION_EVENTS_EXTENSION,
         description: 'Carries Agent Bot progress events in Task status metadata.',
@@ -921,6 +921,15 @@ export function buildRunnerA2ARouter(
   router.get(managementPath, management(async (_req, res, grant) => {
     const managed = await journal.transaction(grant.contextId, async existing => journal.owned(existing, grant));
     res.json({ contextId: managed.contextId, status: managed.status });
+  }));
+  router.get(`${managementPath}/runtime`, management(async (_req, res, grant) => {
+    const managed = await journal.transaction(grant.contextId, async existing => journal.owned(existing, grant));
+    if (managed.status !== 'active') throw new SessionError(409, 'SESSION_CONTEXT_NOT_ACTIVE');
+    const response = await fetch(`${baseUrl}/sessions/${encodeURIComponent(managed.sessionId)}/runtime`, {
+      headers: localHeaders(managed), signal: AbortSignal.timeout(5000), redirect: 'error',
+    });
+    res.set('Cache-Control', 'no-store');
+    res.status(response.status).json(await response.json());
   }));
   const stopOperations = async (managed: ManagedContext, runId?: string): Promise<boolean> => {
     if (runId !== undefined && !Object.prototype.hasOwnProperty.call(managed.operations, runId)) {

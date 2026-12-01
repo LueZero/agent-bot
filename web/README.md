@@ -1,6 +1,10 @@
-# web
+# Agent Bot
 
-前端介面（React 19 + Vite + Tailwind CSS）。
+代理人對話與協作平台入口（React 19 + Vite + Tailwind CSS），整合登入、工作區、應用導覽及會員設定。
+
+聊天室使用原版 pi-web 的完整聊天工作區，直接整合既有代理人、對話與 SMB 檔案 API。來源、能力範圍與維護方式見 [聊天工作區整合](src/components/bot/pi-chat/README.md)。
+
+代理人選擇、對話分析與排程整合在聊天工具列；平台其他功能由左側選單開啟，顯示及帳號偏好由左下角設定管理。Session、委派與檔案的執行責任見協調者的 [ARCHITECTURE.md](../orchestration/docs/ARCHITECTURE.md)。
 
 ---
 
@@ -13,8 +17,8 @@
 | 項目 | 預設值 | 說明 |
 |------|--------|------|
 | 前端網址 | `http://localhost:5174` | Vite 開發伺服器 |
-| `/api` | `http://localhost:8000` | 轉發至 Orchestrator（會員 / 權限 / 認證） |
-| `/api/orchestration` | `http://localhost:9000` | 轉發至 API（sessions / agents / ws） |
+| `/api` | `http://localhost:8000` | 轉發至會員及應用 API（登入 / 權限 / 帳號） |
+| `/api/orchestration` | `http://localhost:9000` | 轉發至 Orchestrator（sessions / agents / files / ws） |
 
 > 如需調整 port 或 proxy 目標，請修改 `vite.config.ts`。
 

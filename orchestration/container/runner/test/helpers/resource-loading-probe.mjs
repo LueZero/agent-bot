@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createSession, initSessionManager, deleteSession } from '../../dist/session-manager.js';
 import { makeLinkFileTool } from '../../dist/tools/link-file.js';
+import { observeSession } from '../../dist/services/session-observation.service.js';
 const root = process.env.PROBE_ROOT, source = path.join(root, 'source');
 await fs.mkdir(path.join(source, 'skills', 'source-skill'), { recursive: true });
 await fs.writeFile(path.join(source, 'agent.json'), JSON.stringify({ provider: 'openai', model: 'gpt-4o', apiKey: 'none', tools: ['read', 'write', 'link_file'] }));
@@ -35,6 +36,11 @@ try {
   const toolNames = entry.session.getAllTools().map(t => t.name);
   assert.ok(toolNames.includes('link_file'));
   assert.ok(!toolNames.includes('read_shared_file'));
+  const runtime = observeSession(entry, undefined, false);
+  assert.equal(runtime.state, 'idle'); assert.equal(runtime.capabilities.resolved, true);
+  assert.deepEqual(runtime.capabilities.tools.map(tool => tool.name).sort(), entry.session.getActiveToolNames().sort());
+  assert.equal(runtime.capabilities.tools.find(tool => tool.name === 'link_file').parameters.type, 'object');
+  assert.equal(runtime.model.id, entry.session.model.id);
 } finally { entry.session.dispose(); deleteSession('resource-probe'); }
 
 // pi-subagents owns background watchers even when no model turn is run. This isolated

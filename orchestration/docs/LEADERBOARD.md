@@ -71,4 +71,4 @@ SSE 事件為 progress、result 或 error；前台使用 fetch 帶入 Authorizat
 - [insight-analyzer.ts](../src/services/insight-analyzer.ts)：逐字稿、臨時 Session 與模型分析。
 - [insight-store.ts](../src/services/insight-store.ts)：資料庫、公開狀態、分數與投票。
 
-前台在 web 的聊天頁顯示分析進度與預覽，排行榜頁讀取公開資料。
+Agent Bot 聊天工具列的「分析對話」開啟工作區對話框，在同一視窗顯示進度、結果與錯誤。關閉後可重開正在執行的分析，結果與公開操作固定使用原分析 Session ID；重新分析由視窗內觸發。排行榜頁讀取公開資料。
