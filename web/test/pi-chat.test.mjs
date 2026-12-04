@@ -19,6 +19,8 @@ const script = (await build({
   bundle: true, write: false, outdir: '.test-output', platform: 'browser', format: 'iife', jsx: 'automatic', target: 'es2022',
   loader: { '.css': 'empty', '.woff2': 'empty', '.woff': 'empty' }, define: { 'process.env.NODE_ENV': '"production"' }, logLevel: 'silent',
   plugins: [{ name: 'platform-contexts', setup(build) {
+    build.onResolve({ filter: /^@ozymandiasthegreat\/vad$/ }, () => ({ path: 'vad', namespace: 'test-vad' }));
+    build.onLoad({ filter: /.*/, namespace: 'test-vad' }, () => ({ contents: 'export const VADMode={AGGRESSIVE:2}; export const VADEvent={ERROR:-1,SILENCE:0,VOICE:1}; export default async function(){return class {processFrame(frame){return frame[0]>500?1:0} destroy(){}}}', loader: 'js' }));
     build.onResolve({ filter: /context\/(AuthContext|AppContext)$/ }, args => ({ path: args.path, namespace: 'test-context' }));
     build.onLoad({ filter: /.*/, namespace: 'test-context' }, args => ({ contents: args.path.endsWith('AuthContext') ? 'export function useAuth() { return { member: window.testMember, token: "test-user-token", logout: async()=>{window.testLoggedOut=true} }; }' : 'export function useApp() { return { apiConnected: true }; }', loader: 'js' }));
   } }],
@@ -65,6 +67,7 @@ async function mount(t, options = {}) {
     if(path==='/api/sessions/runtime')return json({sessions:JSON.parse(init.body).sessions.map(row=>runtime(row.sessionId,row.agentId))});
     if(path.endsWith('/runtime'))return json(runtime(path.split('/')[3],url.searchParams.get('agentId')));
     if(path==='/api/messages/steer'||path==='/api/messages/follow-up'){queue[path.endsWith('steer')?'steering':'followUp'].push(JSON.parse(init.body).message);return json({ok:true})}
+    if(path==='/api/voice/tickets')return json({ticket:'voice-test-ticket',expiresAt:Date.now()+30000});
     if (path === '/api/agents') return json([{ id: 'main', name: '主要代理人', contextWindow: 32000 },...(options.withChild?[{id:'worker',name:'工作代理人',contextWindow:4096}]:[])]);
     if (path === '/api/sessions'&&init.method!=='POST'&&options.empty) return json(sessions.filter(row=>!deleted.has(row.id)));
     if (path.endsWith('/prompts')) return json([{ source: 'prompt', name: 'review', description: '檢查' }]);
@@ -75,11 +78,11 @@ async function mount(t, options = {}) {
       deleted.add('session-1');deleted.add('child-1');
       return options.deletePending?json({ok:false,status:'deleting',code:'SESSION_DELETE_PENDING'},202):json({ok:true});
     }
-    if (path === '/api/sessions') return json([{ id: 'session-1', agentId: 'main', mode:options.readOnly?'delegated':'direct', firstPrompt: '既有對話', createdAt: '2026-11-30T00:00:00Z', readOnly: options.readOnly ?? false },...sessions,...(options.withChild?[{id:'child-1',agentId:'worker',mode:'delegated',parentSessionId:'session-1',parentAgentId:'main',readOnly:true,createdAt:'2026-11-30T00:00:01Z',tokenUsage:{inputTokens:0,outputTokens:0,cacheReadTokens:0,cacheWriteTokens:0,totalCostUsd:0}}]:[])].filter(row=>!deleted.has(row.id)&&!(w.testMissingParent&&row.id==='session-1')));
+    if (path === '/api/sessions') return json([{ id: 'session-1', agentId: 'main', mode:options.readOnly?'delegated':'direct', firstPrompt: '既有對話', createdAt: '2026-11-30T00:00:00Z', readOnly: options.readOnly ?? false },...sessions,...(options.withChild?[{id:'child-1',agentId:'worker',mode:'delegated',parentSessionId:options.voiceChild?'voice-root':'session-1',parentAgentId:options.voiceChild?'pi-voice':'main',...(options.voiceChild?{displayParentSessionId:'session-1',displayParentAgentId:'main'}:{}),readOnly:true,createdAt:'2026-11-30T00:00:01Z',tokenUsage:{inputTokens:0,outputTokens:0,cacheReadTokens:0,cacheWriteTokens:0,totalCostUsd:0}}]:[])].filter(row=>!deleted.has(row.id)&&!(w.testMissingParent&&row.id==='session-1')));
     if(path==='/api/workspace/ui'){if(init.method==='POST'){const body=JSON.parse(init.body);if(body.preview)previews[body.preview.id]=body.preview.value;else if(body.name)names[body.name.id]=body.name.value;else if(body.ids)for(const id of body.ids){flags.sessions[id]??={};if(body.pinned!==undefined)flags.sessions[id].pinnedAt=body.pinned?Date.now():undefined;if(body.archived!==undefined)flags.sessions[id].archivedAt=body.archived?Date.now():undefined}flags.revision++}return json({state:flags,names,previews})}
     if(path==='/api/agents/worker')return json({id:'worker',provider:'test',model:'worker-model'});
     if(path==='/api/members/auth/me/password')return json({ok:true});
-    if (path.endsWith('/messages')) return json(path.includes('/child-1/')?[{id:'child-request',role:'user',content:'委派請求',timestamp:'2026-11-30T00:00:00Z'},{id:'child-result',role:'assistant',content:'委派結果',timestamp:'2026-11-30T00:00:01Z'}]:history);
+    if (path.endsWith('/messages')) return json(path.includes('/child-1/')?[{id:'child-request',role:'user',content:'委派請求',timestamp:'2026-11-30T00:00:00Z'},{id:'child-result',role:'assistant',content:'委派結果',timestamp:'2026-11-30T00:00:01Z'}]:w.testVoiceHistory?[...history,{id:'voice-request',role:'user',content:'語音任務',timestamp:'2026-11-30T00:00:02Z'},{id:'voice-result',role:'assistant',content:'代理人實際結果',timestamp:'2026-11-30T00:00:03Z'}]:history);
     if (path.endsWith('/stats')) return json({ sessionId: path.split('/')[3], tokenUsage: options.metering?{inputTokens:12000,outputTokens:2300,cacheReadTokens:3000,cacheWriteTokens:400,totalCostUsd:0.034}:undefined, contextUsage: options.metering&&!options.noContext?{tokens:2000,contextWindow:4096,percent:2000/4096*100}:null, contextBudget: null, activeContextActivity: null, lastPromptActivity: null });
     if(path.endsWith('/analyze')&&init.method==='POST'){
       if(w.testAnalysisFailure)return json({error:'分析服務暫時無法使用'},503);
@@ -172,6 +175,308 @@ test('native components render inside the existing ChatPage and submit exactly o
 });
 test('delegated sessions retain history and have no composer', async t => {
   const f = await mount(t, { readOnly: true }); assert.equal(f.w.document.querySelector('.chat-input-textarea'), null); assert.equal(f.w.document.querySelectorAll('[aria-label="委派工作"]').length,1); assert.ok(f.w.document.body.textContent.includes('此處供檢視執行結果')); assert.equal(f.w.document.body.textContent.includes('委派工作僅供檢視，請回到父對話繼續。'),false); assert.deepEqual(f.errors, []);
+});
+
+test('voice mode is explicit, limited to direct Sessions and does not start a Main Run', async t => {
+  const f = await mount(t);
+  const button = [...f.w.document.querySelectorAll('button[aria-label="即時語音"]')].find(item => !item.disabled);
+  assert.ok(button);
+  button.click();
+  await until(() => f.w.document.querySelector('.ab-voice-inline [role="alert"]'), 'voice capability error');
+  assert.equal(f.w.document.querySelector('.ab-voice-dialog'), null);
+  assert.equal(f.calls.filter(call => call.path === '/api/voice/tickets').length, 0);
+  assert.equal(f.calls.filter(call => call.path === '/api/messages/send').length, 0);
+  assert.deepEqual(f.errors, []);
+});
+
+test('voice mode is disabled for delegated Sessions', async t => {
+  const f = await mount(t, { readOnly: true });
+  assert.equal(f.w.document.querySelector('button[aria-label="即時語音"]'), null);
+});
+
+for (const mobile of [false, true]) {
+  test(`voice control sits beside the attachment button (${mobile ? 'mobile' : 'desktop'})`, async t => {
+    const f = await mount(t, { mobile });
+    const voice = f.w.document.querySelector('button[aria-label="即時語音"]');
+    assert.ok(voice);
+    assert.equal(f.w.document.querySelectorAll('button[aria-label="即時語音"]').length, 1);
+    assert.ok(voice.closest('.chat-input-controls'));
+    const attachment = voice.previousElementSibling;
+    assert.equal(attachment?.tagName, 'BUTTON');
+    assert.ok(['附加檔案', '附加文件', 'Attach files'].includes(attachment.title));
+    const input = f.w.document.querySelector('.chat-input-shell input[type="file"]');
+    let opened = false;
+    input.click = () => { opened = true; };
+    attachment.click();
+    assert.equal(opened, true);
+    assert.equal(voice.disabled, false);
+    assert.deepEqual(f.errors, []);
+  });
+}
+
+test('voice control stays disabled before a direct Session exists', async t => {
+  const f = await mount(t, { empty: true });
+  const voice = f.w.document.querySelector('button[aria-label="即時語音"]');
+  assert.ok(voice);
+  assert.equal(voice.disabled, true);
+});
+
+test('voice mode automatically streams speech and retains an interruption', async t => {
+  const f = await mount(t), sent = [], nodes = [], sources = [];
+  let stopped = false, connection;
+  Object.defineProperty(f.w.navigator, 'mediaDevices', { value: {
+    getUserMedia: async () => {
+      const track = { stop: () => { stopped = true; }, addEventListener() {} };
+      return { getTracks: () => [track], getAudioTracks: () => [track] };
+    },
+  } });
+  f.w.AudioContext = class {
+    sampleRate = 48000; currentTime = 0; destination = {};
+    audioWorklet = { addModule: async () => {} };
+    async resume() {} async close() {}
+    createMediaStreamSource() { return { connect() {} }; }
+    createBuffer(_channels, length) { return { duration: length / 24000, getChannelData: () => new Float32Array(length) }; }
+    createBufferSource() {
+      const source = { connect() {}, start() { sources.push(source); }, stop() { source.onended?.(); } };
+      return source;
+    }
+  };
+  f.w.AudioWorkletNode = class {
+    port = { onmessage: null, postMessage() {} };
+    constructor() { nodes.push(this); }
+    connect() {} disconnect() {}
+  };
+  f.w.WebSocket = class {
+    static OPEN = 1;
+    readyState = 0; bufferedAmount = 0;
+    constructor(url) {
+      connection = this; this.url = url;
+      queueMicrotask(() => { this.readyState = 1; this.onopen?.(); });
+    }
+    send(value) {
+      const event = JSON.parse(value); sent.push(event);
+      if (event.type === 'authenticate') queueMicrotask(() => this.emit({ type: 'ready', displayName: 'Test', dataLocation: 'external', toolsAvailable: false }));
+      if (event.type === 'end') queueMicrotask(() => {
+        this.emit({ type: 'waiting', outputId: 'output' });
+        this.emit({ type: 'audio', outputId: 'output', audio: 'AAE=' });
+      });
+    }
+    emit(value) { this.onmessage?.({ data: JSON.stringify(value) }); }
+    close() { this.readyState = 3; }
+  };
+  const button = [...f.w.document.querySelectorAll('button[aria-label="即時語音"]')].find(item => !item.disabled);
+  button.click();
+  await until(() => f.w.document.querySelector('.ab-voice-inline')?.textContent.includes('聆聽中'), 'voice ready');
+  assert.equal(f.w.document.querySelector('.ab-voice-dialog'), null);
+  assert.ok(f.w.document.querySelector('.ab-voice-inline').textContent.includes('代理人主機以外'));
+  await captureVisual(f.w, 'voice-active-desktop');
+  const feed = (speech, count) => {
+    for (let i = 0; i < count; i++) {
+      const bytes = new ArrayBuffer(640), view = new DataView(bytes);
+      for (let j = 0; j < 320; j++) view.setInt16(j * 2, speech ? 12000 : 0, true);
+      nodes[0].port.onmessage({ data: { type: 'audio', bytes, reference: new ArrayBuffer(640) } });
+    }
+  };
+  feed(true, 3);
+  feed(false, 50);
+  await until(() => sources.length === 1, 'voice audio playback');
+  assert.equal(sent[0].type, 'authenticate');
+  assert.equal(sent[1].type, 'start');
+  assert.equal(sent.at(-1).type, 'end');
+  assert.deepEqual(f.calls.find(call => call.path === '/api/voice/tickets').body, { sessionId: 'session-1', agentId: 'main' });
+  feed(true, 5);
+  feed(false, 10);
+  assert.equal(sent.filter(event => event.type === 'interrupt').length, 0);
+  connection.emit({ type: 'audio', outputId: 'output', audio: 'AAE=' });
+  assert.equal(sources.length, 2, 'brief noise must not suppress the model response');
+  feed(true, 8);
+  feed(false, 50);
+  assert.equal(sent.at(-1).type, 'interrupt');
+  await until(() => f.w.document.querySelector('.ab-voice-inline')?.textContent.includes('等待前一輪'), 'interrupt buffering state');
+  connection.emit({ type: 'audio', outputId: 'output', audio: 'AAE=' });
+  assert.equal(sources.length, 2, 'late audio is not played');
+  assert.equal(sent.filter(event => event.type === 'start').length, 1);
+  connection.emit({ type: 'ready', displayName: 'Test', dataLocation: 'external', toolsAvailable: false });
+  await until(() => sent.filter(event => event.type === 'start').length === 2, 'buffered interruption sent');
+  assert.equal(sent.filter(event => event.type === 'end').length, 2);
+  button.click();
+  await until(() => stopped, 'microphone released');
+  assert.deepEqual(f.errors, []);
+});
+
+test('voice can be cancelled while microphone permission is pending', async t => {
+  const f = await mount(t);
+  let resolveMicrophone, stopped = false;
+  Object.defineProperty(f.w.navigator, 'mediaDevices', { value: {
+    getUserMedia: () => new Promise(resolve => { resolveMicrophone = resolve; }),
+  } });
+  f.w.AudioContext = class {
+    sampleRate = 48000;
+    async resume() {} async close() {}
+  };
+  const button = f.w.document.querySelector('button[aria-label="即時語音"]');
+  button.click();
+  await until(() => button.getAttribute('aria-pressed') === 'true', 'voice connecting');
+  button.click();
+  await until(() => button.getAttribute('aria-pressed') === 'false', 'voice cancelled');
+  resolveMicrophone({ getTracks: () => [{ stop: () => { stopped = true; } }] });
+  await until(() => stopped, 'late microphone released');
+  assert.equal(f.calls.some(call => call.path === '/api/voice/tickets'), false);
+  assert.deepEqual(f.errors, []);
+});
+
+async function activateTestVoice(f, onStop, voiceOptions = {}) {
+  let connection;
+  const track = { stop: onStop, addEventListener() {} };
+  Object.defineProperty(f.w.navigator, 'mediaDevices', { value: {
+    getUserMedia: async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }),
+  } });
+  f.w.AudioContext = class {
+    sampleRate = 48000; destination = {};
+    audioWorklet = { addModule: async () => {} };
+    async resume() {} async close() {}
+    createMediaStreamSource() { return { connect() {} }; }
+  };
+  f.w.AudioWorkletNode = class {
+    port = { onmessage: null, postMessage() {} };
+    constructor() { f.w.testVoiceNode = this; }
+    connect() {} disconnect() {}
+  };
+  f.w.WebSocket = class {
+    static OPEN = 1;
+    readyState = 0; bufferedAmount = 0;
+    constructor() { connection = this; queueMicrotask(() => { this.readyState = 1; this.onopen?.(); }); }
+    send(value) {
+      if (JSON.parse(value).type === 'authenticate') queueMicrotask(() => this.onmessage?.({
+        data: JSON.stringify({ type: 'ready', displayName: 'Test', dataLocation: 'external', toolsAvailable: false, ...voiceOptions }),
+      }));
+    }
+    close() { this.readyState = 3; }
+  };
+  f.w.document.querySelector('button[aria-label="即時語音"]').click();
+  await until(() => f.w.document.querySelector('.ab-voice-inline')?.textContent.includes('聆聽中'), 'voice ready');
+  return connection;
+}
+
+test('voice rejects an unsupported legacy service mode', async t => {
+  const f = await mount(t);
+  const connection = await activateTestVoice(f, () => {});
+  connection.onmessage({ data: JSON.stringify({
+    type: 'ready', displayName: 'Test', dataLocation: 'local', toolsAvailable: true, toolMode: 'delegation',
+  }) });
+  await until(() => f.w.document.querySelector('.ab-voice-inline')?.textContent.includes('語音服務模式不相容'), 'incompatible mode');
+  assert.deepEqual(f.errors, []);
+});
+
+test('voice errors do not claim a pending delegation is still processing', async t => {
+  const f = await mount(t);
+  const connection = await activateTestVoice(f, () => {});
+  connection.onmessage({ data: JSON.stringify({ type: 'tool_status', status: 'running' }) });
+  connection.onmessage({ data: JSON.stringify({ type: 'error', message: '語音服務連線錯誤' }) });
+  await until(() => f.w.document.querySelector('.ab-voice-inline')?.textContent.includes('代理人任務狀態待確認'), 'uncertain delegation');
+  assert.equal(f.w.document.querySelector('.ab-voice-inline').textContent.includes('代理人處理中'), false);
+  assert.deepEqual(f.errors, []);
+});
+
+test('completed voice task refreshes the current chat history', async t => {
+  const f = await mount(t);
+  const connection = await activateTestVoice(f, () => {});
+  f.w.testVoiceHistory = true;
+  connection.onmessage({ data: JSON.stringify({ type: 'tool_status', status: 'done' }) });
+  await until(() => f.w.document.body.textContent.includes('代理人實際結果'), 'voice task history');
+  assert.ok(f.w.document.body.textContent.includes('語音任務'));
+  assert.deepEqual(f.errors, []);
+});
+
+test('failed voice task displays the error and refreshes the current chat', async t => {
+  const f = await mount(t);
+  const connection = await activateTestVoice(f, () => {});
+  f.w.testVoiceHistory = true;
+  connection.onmessage({ data: JSON.stringify({ type: 'tool_status', status: 'error', message: '目前代理人的模型服務發生錯誤，請檢查模型服務設定' }) });
+  await until(() => f.w.document.querySelector('.ab-voice-inline')?.textContent.includes('模型服務發生錯誤'), 'voice task failure');
+  await until(() => f.w.document.body.textContent.includes('語音任務'), 'failed voice task history');
+  assert.deepEqual(f.errors, []);
+});
+
+test('voice status distinguishes an unanswered turn from the selected agent result', async t => {
+  const f = await mount(t);
+  const connection = await activateTestVoice(f, () => {}, { toolsAvailable: true, turnMode: 'client-live' });
+  const feed = (speech, count) => {
+    for (let i = 0; i < count; i++) {
+      const bytes = new ArrayBuffer(640), view = new DataView(bytes);
+      for (let j = 0; j < 320; j++) view.setInt16(j * 2, speech ? 12000 : 0, true);
+      f.w.testVoiceNode.port.onmessage({ data: { type: 'audio', bytes, reference: new ArrayBuffer(640) } });
+    }
+  };
+  feed(true, 3);
+  await until(() => f.w.document.querySelector('.ab-voice-inline')?.textContent.includes('尚未呼叫所選代理人'), 'agent not yet called');
+  connection.onmessage({ data: JSON.stringify({ type: 'tool_status', status: 'running' }) });
+  await until(() => f.w.document.querySelector('.ab-voice-inline')?.textContent.includes('代理人處理中'), 'agent running');
+  feed(false, 30);
+  feed(true, 8);
+  assert.ok(f.w.document.querySelector('.ab-voice-inline').textContent.includes('代理人處理中'));
+  connection.onmessage({ data: JSON.stringify({ type: 'tool_status', status: 'done' }) });
+  await until(() => f.w.document.querySelector('.ab-voice-inline')?.textContent.includes('代理人已完成'), 'agent completed');
+  feed(false, 30);
+  feed(true, 8);
+  await until(() => f.w.document.querySelector('.ab-voice-inline')?.textContent.includes('尚未呼叫所選代理人'), 'new turn resets agent status');
+  assert.deepEqual(f.errors, []);
+});
+
+test('paused selected agent is shown and chat history is refreshed', async t => {
+  const f = await mount(t);
+  const connection = await activateTestVoice(f, () => {});
+  f.w.testVoiceHistory = true;
+  connection.onmessage({ data: JSON.stringify({ type: 'tool_status', status: 'needs_confirmation', message: '代理人已暫停，請確認是否繼續' }) });
+  await until(() => f.w.document.querySelector('.ab-voice-inline')?.textContent.includes('代理人已暫停'), 'paused voice task');
+  await until(() => f.w.document.body.textContent.includes('語音任務'), 'paused voice task history');
+  assert.deepEqual(f.errors, []);
+});
+
+test('switching Sessions releases an active microphone', async t => {
+  const f = await mount(t, { withChild: true });
+  let stopped = false;
+  await activateTestVoice(f, () => { stopped = true; });
+  const sessions = await (await f.w.testPlatformFetch('/pi-native-api/sessions')).json();
+  const child = sessions.sessions.find(row => row.platformAgentId === 'worker');
+  f.w.dispatchEvent(new f.w.CustomEvent('pi-workspace:select', { detail: { id: child.id } }));
+  await until(() => stopped, 'microphone released after Session switch');
+  assert.equal(f.w.document.querySelector('button[aria-label="即時語音"]'), null);
+  assert.deepEqual(f.errors, []);
+});
+
+test('active voice status stays within the mobile composer', async t => {
+  const f = await mount(t, { mobile: true });
+  let stopped = false;
+  await activateTestVoice(f, () => { stopped = true; });
+  const status = f.w.document.querySelector('.ab-voice-inline');
+  assert.ok(status.closest('.chat-input-controls'));
+  assert.equal(f.w.document.querySelector('[role="dialog"]'), null);
+  await captureVisual(f.w, 'voice-active-mobile');
+  f.w.document.querySelector('button[aria-label="即時語音"]').click();
+  await until(() => stopped, 'mobile microphone released');
+  assert.deepEqual(f.errors, []);
+});
+
+test('disabling the chat composer stops active voice capture', async t => {
+  const f = await mount(t);
+  let stopped = false;
+  await activateTestVoice(f, () => { stopped = true; });
+  f.w.document.querySelector('.chat-input-shell').disabled = true;
+  await until(() => stopped, 'microphone released after composer was disabled');
+  assert.ok(f.w.document.querySelector('.ab-voice-inline [role="alert"]').textContent.includes('語音已停止'));
+  assert.deepEqual(f.errors, []);
+});
+
+test('voice session expiry releases the microphone and explains reconnection', async t => {
+  const f = await mount(t);
+  let stopped = false;
+  const connection = await activateTestVoice(f, () => { stopped = true; });
+  connection.onclose({ code: 1000, reason: 'Voice session expired' });
+  await until(() => stopped, 'microphone released after voice expiry');
+  await until(() => f.w.document.querySelector('.ab-voice-inline [role="alert"]'), 'voice expiry message');
+  assert.ok(f.w.document.querySelector('.ab-voice-inline [role="alert"]').textContent.includes('請重新開啟'));
+  assert.deepEqual(f.errors, []);
 });
 
 test('Agent Bot settings keep original sections and apply real workspace preferences', async t => {
@@ -290,6 +595,15 @@ test('A2A child records link to their parent and remain read-only in the complet
   assert.equal(child.relation.parentSessionId,parent.id);
   f.w.dispatchEvent(new f.w.CustomEvent('pi-workspace:select',{detail:{id:child.id}}));await until(()=>!f.w.document.querySelector('.chat-input-textarea'),'child read-only');
   const denied=await f.w.testPlatformFetch('/pi-native-api/agent/'+child.id,{method:'POST',body:JSON.stringify({type:'prompt',message:'不應執行'})});assert.equal(denied.status,403);assert.equal(f.calls.filter(call=>call.path==='/api/messages/send').length,0);assert.deepEqual(f.errors,[]);
+});
+
+test('voice A2A child links back to the chat where voice was opened', async t => {
+  const f = await mount(t, { withChild: true, voiceChild: true, entry: '/chat?agent=worker&session=child-1' });
+  await until(() => f.w.document.querySelector('[aria-label="委派工作"] button'), 'voice child parent link');
+  f.w.document.querySelector('[aria-label="委派工作"] button').click();
+  await until(() => f.w.document.body.textContent.includes('歷史問題') && f.w.document.querySelector('.chat-input-textarea'), 'chat opened');
+  assert.equal(f.w.document.querySelector('[aria-label="選擇代理人"]').value, 'main');
+  assert.deepEqual(f.errors, []);
 });
 
 test('platform controls share the native toolbar and retain analysis and schedule permissions',async t=>{

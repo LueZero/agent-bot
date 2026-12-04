@@ -1,11 +1,13 @@
 import { createContext, useContext, type ReactNode } from 'react';
 import { CalendarClock, Loader2, Sparkles } from 'lucide-react';
 import type { AgentInfo } from '../../../lib/api';
+import VoiceControl from '../VoiceControl';
 
 interface Controls {
   agents: AgentInfo[]; agentId: string; onAgentChange(id: string): void;
   canAnalyze: boolean; analyzing: boolean; onAnalyze(): void;
   canSchedule: boolean; onSchedule(): void;
+  voice?: { userId: string; sessionId: string; agentId: string };
 }
 const Context = createContext<Controls | null>(null);
 export function WorkspaceControlsProvider({ value, children }: { value: Controls; children: ReactNode }) {
@@ -20,4 +22,11 @@ export function WorkspaceControls({ mobile = false }: { mobile?: boolean }) {
     <button type="button" className="ab-chat-action" title={controls.analyzing ? '查看分析進度' : '分析目前對話'} aria-label="分析目前對話" disabled={!controls.canAnalyze && !controls.analyzing} onClick={controls.onAnalyze}>{controls.analyzing ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}{!mobile && <span>分析</span>}</button>
     {controls.canSchedule && <button type="button" className="ab-chat-action" title="任務排程" aria-label="任務排程" onClick={controls.onSchedule}><CalendarClock size={14} />{!mobile && <span>排程</span>}</button>}
   </div>;
+}
+
+export function WorkspaceVoiceButton({ size }: { size: number }) {
+  const controls = useContext(Context);
+  if (!controls) return null;
+  const voice = controls.voice;
+  return <VoiceControl key={voice ? `${voice.userId}:${voice.agentId}:${voice.sessionId}` : 'disabled'} size={size} sessionId={voice?.sessionId} agentId={voice?.agentId} />;
 }

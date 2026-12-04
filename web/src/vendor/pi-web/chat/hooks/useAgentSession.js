@@ -698,6 +698,15 @@ export function useAgentSession(opts) {
         });
         return await flight;
     }, [applyLiveUsage, setToolPresetState, syncLiveModel]);
+    useEffect(() => {
+        const onVoiceSessionUpdated = (event) => {
+            const sid = event.detail?.id;
+            if (sid && sessionIdRef.current === sid && !agentRunningRef.current)
+                void loadSession(sid, false, false, { force: true });
+        };
+        window.addEventListener("pi-voice:session-updated", onVoiceSessionUpdated);
+        return () => window.removeEventListener("pi-voice:session-updated", onVoiceSessionUpdated);
+    }, [loadSession]);
     const loadContext = useCallback(async (sid, leafId, before, options) => {
         try {
             const params = new URLSearchParams({ deferThinking: "1", deferMedia: "1" });

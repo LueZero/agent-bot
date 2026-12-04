@@ -79,7 +79,6 @@ export class AgentRegistry {
         );
         def.id = entry;
       }
-
       const invalid = catalogError(def as unknown as Record<string, unknown>);
       if (invalid) {
         this.agents.delete(def.id);

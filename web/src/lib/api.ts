@@ -168,6 +168,8 @@ export interface SessionListItem {
   mode?: 'direct' | 'delegated' | 'legacy'
   parentSessionId?: string
   parentAgentId?: string
+  displayParentSessionId?: string
+  displayParentAgentId?: string
   turnCount?: number
   tokenUsage?: {
     inputTokens: number
@@ -362,6 +364,8 @@ function normalizeSession(raw: Record<string, unknown>): SessionListItem {
     mode: raw.mode as SessionListItem['mode'],
     parentSessionId: raw.parentSessionId as string | undefined,
     parentAgentId: raw.parentAgentId as string | undefined,
+    displayParentSessionId: raw.displayParentSessionId as string | undefined,
+    displayParentAgentId: raw.displayParentAgentId as string | undefined,
     turnCount: raw.turnCount as number | undefined,
     tokenUsage: raw.tokenUsage as SessionListItem['tokenUsage'] | undefined,
   }

@@ -120,6 +120,7 @@ async function removeSessionTreeOnce(
     failures.push('Workspace presentation cleanup failed: ' + String(error));
   }
   for (const r of allRecords) {
+    if (r.voiceContext) continue;
     if (!r.agentEndpoint && !r.a2a && !r.a2aCleanup) {
       try {
         if (!r.a2aCardUrl) throw new Error('No remote deletion endpoint was recorded');
@@ -458,7 +459,11 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     const records = sessionStore.listByUser(userId)
       .filter(r => !isSessionClosed(r))
       .filter(r => !agentIdFilter || r.agentId === agentIdFilter);
-    res.json(records.map(r => ({
+    res.json(records.map(r => {
+      const parent = r.parentSessionId && r.parentAgentId
+        ? sessionStore.getByAgent(r.parentSessionId, r.parentAgentId) : undefined;
+      const voiceParent = parent?.voiceContext && parent.userId === userId ? parent : undefined;
+      return {
       id: r.sessionId,
       sessionId: r.sessionId,
       userId: r.userId,
@@ -466,6 +471,9 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
       mode: r.mode,
       parentSessionId: r.parentSessionId,
       parentAgentId: r.parentAgentId,
+      ...(voiceParent ? {
+        displayParentSessionId: voiceParent.parentSessionId, displayParentAgentId: voiceParent.parentAgentId,
+      } : {}),
       readOnly: r.mode !== 'direct' || r.legacySharedSession === true,
       legacySharedSession: r.legacySharedSession,
       createdAt: new Date(r.createdAt).toISOString(),
@@ -474,7 +482,8 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
       status: r.status,
       turnCount: r.turnCount,
       tokenUsage: r.tokenUsage,
-    })));
+      };
+    }));
   });
 
   // 取得 session 詳細

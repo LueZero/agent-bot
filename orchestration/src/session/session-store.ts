@@ -252,6 +252,7 @@ export class SessionStore {
     a2a?: SessionRecord['a2a'];
     status?: SessionRecord['status'];
     executionContext?: boolean;
+    voiceContext?: boolean;
     originOrchestrator?: string;
     mode?: SessionRecord['mode'];
     parentSessionId?: string;
@@ -279,6 +280,7 @@ export class SessionStore {
       a2aCardUrl: params.a2aCardUrl,
       a2a: params.a2a,
       executionContext: params.executionContext,
+      voiceContext: params.voiceContext,
       ...(params.originOrchestrator ? { originOrchestrator: params.originOrchestrator } : {}),
     };
     this.sessions.set(this._key(sessionId, params.agentId), record);

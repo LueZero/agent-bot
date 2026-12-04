@@ -127,7 +127,7 @@ export default function ChatPage() {
         {notice && <aside className="pi-workspace-notice" role="status"><span>{notice}</span><button aria-label="關閉通知" onClick={() => setNotice('')}>×</button></aside>}
         {member && <RuntimeStatus key={member.id + ':' + agentId} userId={member.id} />}
         {selected?.platformReadOnly && <aside className="ab-delegated-notice" role="note" aria-label="委派工作"><span className="ab-delegated-icon"><GitPullRequest size={15} /></span><div><strong>委派工作</strong><p>此處供檢視執行結果，後續指示請在父對話提出。</p></div>{selected.platformParentId && <button onClick={() => dispatchEvent(new CustomEvent('pi-workspace:select', { detail: { id: selected.platformParentId } }))}><ArrowUpLeft size={13} />回父對話</button>}</aside>}
-        {ready && agent && member ? <WorkspaceControlsProvider value={{ agents, agentId, onAgentChange: changeAgent, canAnalyze: !!selected?.platformSessionId, analyzing, onAnalyze: () => void analyze(), canSchedule, onSchedule: () => setScheduler(true) }}>
+        {ready && agent && member ? <WorkspaceControlsProvider value={{ agents, agentId, onAgentChange: changeAgent, canAnalyze: !!selected?.platformSessionId, analyzing, onAnalyze: () => void analyze(), canSchedule, onSchedule: () => setScheduler(true), voice: selected?.platformSessionId && !selected?.platformReadOnly ? { userId: member.id, sessionId: selected.platformSessionId, agentId: selected.platformAgentId } : undefined }}>
             <PiChatProvider key={member.id + ':' + agentId + ':' + revision} userId={member.id} renderFileCard={card => <NativeArtifact card={card} />}>
                 <div className="pi-workspace-root"><AppShell /></div>
             </PiChatProvider>

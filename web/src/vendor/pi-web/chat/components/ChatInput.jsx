@@ -1,6 +1,7 @@
 import { platformFetch as fetch } from "../../../../components/bot/pi-chat/transport";
 import { NativeImg } from "../../../../components/bot/pi-chat/Media";
 import { workspaceContext } from "../../../../components/bot/pi-chat/context";
+import { WorkspaceVoiceButton } from "../../../../components/bot/pi-chat/WorkspaceControls";
 "use client";
 import React, { memo, useRef, useState, useCallback, useEffect, useLayoutEffect, useImperativeHandle, forwardRef } from "react";
 import { clearDraft, getDraft, holdStoredDraft, mergeRestoredSubmissionDraft, mergeRestoredSubmissionText, rekeyDraft as rekeyStoredDraft, setDraft, } from "../lib/draft-store";
@@ -2749,6 +2750,7 @@ export const ChatInput = memo(forwardRef(function ChatInput({ onSend, onAbort, o
                 <polyline points="21 15 16 10 5 21"/>
               </svg>
             </button>
+            <WorkspaceVoiceButton size={controlSize}/>
             {/* Model selector - visible always, busy while a switch is pending; a switch during a run applies from its next request */}
             {(modelOptions.length > 0 || model || modelError) && onModelChange && (<ModelSelector options={modelOptions} value={model} onChange={onModelChange} onReselect={onModelChange} busy={modelSwitching} isAutoSelection={isAutoModelSelection} defaultValue={defaultModel} onSetDefault={onSetDefaultModel} allOptions={allModelList?.map((m) => ({ provider: m.provider, providerName: m.providerName, modelId: m.id, name: m.name }))} onShowAll={onLoadAllModels}/>)}
           </div>

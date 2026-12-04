@@ -65,6 +65,30 @@ type CallData = z.infer<typeof DelegationSchema>;
 type DelegationIdentity = Pick<RequestWithDelegation,
   'delegationCapability' | 'trustedOrchestrator' | 'forwardedUserId'>;
 
+export function validateDelegationCaller(
+  data: Pick<CallData, 'fromSessionId' | 'fromAgentId' | 'toAgentId' | 'parentRunId'>,
+  grant: DelegationCapability | undefined, registry: AgentRegistry, sessionStore?: SessionStore,
+): void {
+  if (!isValidSessionId(data.fromSessionId)) {
+    throw new StreamFailure('INVALID_SESSION', 'Invalid source session ID');
+  }
+  const session = grant && sessionStore?.getByAgent(grant.sessionId, grant.agentId);
+  if (
+    !grant || grant.sessionId !== data.fromSessionId || grant.agentId !== data.fromAgentId
+    || !session || session.mode !== 'direct' || session.userId !== grant.userId || isSessionClosed(session)
+    || (grant.runId && grant.runId !== data.parentRunId)
+  ) {
+    throw new StreamFailure('CAPABILITY_INVALID', 'Delegation capability does not match an active direct session');
+  }
+  const caller = registry.get(data.fromAgentId);
+  if (!caller?.delegation?.enabled) {
+    throw new StreamFailure('DELEGATION_DISABLED', `Agent "${data.fromAgentId}" is not enabled to delegate`);
+  }
+  if (caller.delegation.allowedTargets && !caller.delegation.allowedTargets.includes(data.toAgentId)) {
+    throw new StreamFailure('TARGET_NOT_ALLOWED', `Agent "${data.fromAgentId}" may not delegate to "${data.toAgentId}"`);
+  }
+}
+
 interface CallJob {
   requestKey: string;
   userId: string;
@@ -111,30 +135,7 @@ export function buildA2ARouter(
   }
 
   function validateCaller(data: CallData, identity: DelegationIdentity): void {
-    if (!isValidSessionId(data.fromSessionId)) {
-      throw new StreamFailure('INVALID_SESSION', 'Invalid source session ID');
-    }
-    const grant = identity.delegationCapability;
-    const session = grant && sessionStore?.getByAgent(grant.sessionId, grant.agentId);
-    if (
-      !grant
-      || grant.sessionId !== data.fromSessionId
-      || grant.agentId !== data.fromAgentId
-      || !session
-      || session.mode !== 'direct'
-      || session.userId !== grant.userId
-      || isSessionClosed(session)
-      || (grant.runId && grant.runId !== data.parentRunId)
-    ) {
-      throw new StreamFailure('CAPABILITY_INVALID', 'Delegation capability does not match an active direct session');
-    }
-    const caller = registry.get(data.fromAgentId);
-    if (!caller?.delegation?.enabled) {
-      throw new StreamFailure('DELEGATION_DISABLED', `Agent "${data.fromAgentId}" is not enabled to delegate`);
-    }
-    if (caller.delegation.allowedTargets && !caller.delegation.allowedTargets.includes(data.toAgentId)) {
-      throw new StreamFailure('TARGET_NOT_ALLOWED', `Agent "${data.fromAgentId}" may not delegate to "${data.toAgentId}"`);
-    }
+    validateDelegationCaller(data, identity.delegationCapability, registry, sessionStore);
   }
 
   async function resolveCallAttachments(

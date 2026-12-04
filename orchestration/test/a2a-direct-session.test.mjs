@@ -102,7 +102,8 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
     const finish = () => {
       heldPrompts.delete(`${req.params.id}:${req.body.runId}`);
       if (!res.destroyed) {
-        res.write(`data: ${JSON.stringify({ type: 'done', usage: { inputTokens: 7, outputTokens: 4 } })}\n\n`);
+        res.write(`data: ${JSON.stringify({ type: 'done', usage: { inputTokens: 7, outputTokens: 4 },
+          ...(req.body.message === 'voice-pause' ? { paused: true } : {}) })}\n\n`);
         res.end();
       }
     };
@@ -208,6 +209,23 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
   assert.doesNotMatch(resumedText, /reply:hello/);
   assert.match(resumedText, /"type":"done"/);
   assert.equal((await request('/api/messages/send', payload, { 'Last-Event-ID': '9007199254740992' })).status, 400);
+
+  const { runVoiceAgent } = await import('../src/voice/voice-agent-run.ts');
+  const voiceBinding = { userId: 'alice', sessionId: session.sessionId, agentId: 'remote-alias' };
+  const voiceResult = await runVoiceAgent(store, voiceBinding, 'voice-task');
+  assert.equal(voiceResult.text, 'reply:voice-task');
+  assert.equal(promptCounts.get('voice-task'), 1);
+  assert.equal((await store.readRun(session.sessionId, voiceResult.runId)).status, 'done');
+  await assert.rejects(runVoiceAgent(store, { ...voiceBinding, userId: 'bob' }, 'voice-denied'), /對話不存在/);
+  assert.equal(promptCounts.has('voice-denied'), false);
+  const pausedVoice = await runVoiceAgent(store, voiceBinding, 'voice-pause');
+  assert.equal(pausedVoice.paused, true);
+  assert.equal(pausedVoice.text, 'reply:voice-pause');
+  const continuedVoice = await runVoiceAgent(store, voiceBinding, 'voice-continue');
+  assert.equal(continuedVoice.text, 'reply:voice-continue');
+  assert.notEqual(continuedVoice.runId, pausedVoice.runId);
+  assert.equal(promptCounts.get('voice-continue'), 1);
+  assert.equal(store.get(session.sessionId).a2a.contextId, session.a2a.contextId);
 
   // Browser transport disconnect is not a user cancellation.
   const controller = new AbortController();

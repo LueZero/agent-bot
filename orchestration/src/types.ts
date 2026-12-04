@@ -136,6 +136,8 @@ export interface SessionRecord {
   a2aCleanup?: SessionA2ABinding;
   /** Target-side admission index for a managed remote context, not a second user-facing Session. */
   executionContext?: boolean;
+  /** Locally managed voice source; it has no separate Runner to delete. */
+  voiceContext?: boolean;
   /**
    * 跨主機委派子 Session：發起委派的來源 Orchestrator。
    * 閒置清理前向它確認父 Session 是否仍存在。

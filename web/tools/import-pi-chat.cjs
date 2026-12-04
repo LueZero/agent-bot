@@ -65,6 +65,11 @@ function importOne(file) {
   }
   if (rel === 'components/ChatInput.tsx') {
     text = `import { workspaceContext } from "${relative(out, path.join(bridge, 'context'))}";\n` + text;
+    const voiceMarker = '{/* Model selector - visible always, busy while a switch is pending; a switch during a run applies from its next request */}';
+    const voicePosition = text.indexOf(voiceMarker);
+    if (voicePosition < 0 || text.indexOf(voiceMarker, voicePosition + voiceMarker.length) >= 0) throw Error('Review upstream attachment controls');
+    text = text.slice(0, voicePosition) + '<WorkspaceVoiceButton size={controlSize}/>\n            ' + text.slice(voicePosition);
+    text = `import { WorkspaceVoiceButton } from "${relative(out, path.join(bridge, 'WorkspaceControls'))}";\n` + text;
     text = text.replaceAll('const msg = value.trim();', 'const msg = value.trim(); if (/^\\/(fork|clone|edit|side)(?:\\s|$)/i.test(msg)) { workspaceContext().notify("目前停用分支、編輯重送、複製對話及側邊對話。"); return; }');
     // The platform owns execution and permissions. Expose only the existing compact command.
     text = text.replace(/const BUILTIN_SLASH_COMMANDS: BuiltinSlashCommand\[\] = \[[\s\S]*?\n\];/, 'const BUILTIN_SLASH_COMMANDS: BuiltinSlashCommand[] = [{ name: "compact", description: "chat.commandCompact", source: "builtin" }];');
@@ -141,6 +146,20 @@ export function pruneWorkspaceSessionViews(ids: Set<string>) {
   if (rel === 'components/MessageView.tsx') text = text.replace('from "@earendil-works/pi-ai/utils/json-parse"', `from "${relative(out, path.join(bridge, 'json-parse.js'))}"`);
   if (file.endsWith('.tsx')) text = gateJsx(text, file, out);
   let compiled = ts.transpileModule(text, { fileName: file, compilerOptions: { jsx: ts.JsxEmit.Preserve, module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
+  if (rel === 'hooks/useAgentSession.ts') {
+    const marker = '    const loadContext = useCallback(async (sid, leafId, before, options) => {';
+    if (!compiled.includes(marker)) throw Error('Review voice session refresh integration');
+    compiled = compiled.replace(marker, `    useEffect(() => {
+        const onVoiceSessionUpdated = (event) => {
+            const sid = event.detail?.id;
+            if (sid && sessionIdRef.current === sid && !agentRunningRef.current)
+                void loadSession(sid, false, false, { force: true });
+        };
+        window.addEventListener("pi-voice:session-updated", onVoiceSessionUpdated);
+        return () => window.removeEventListener("pi-voice:session-updated", onVoiceSessionUpdated);
+    }, [loadSession]);
+` + marker);
+  }
   if (rel === 'hooks/useChatAppearance.ts' || rel === 'hooks/useStoredChoice.ts') {
     compiled = `import { getChatStorageScope } from "${relative(out, path.join(bridge, 'storage'))}";\n` + compiled;
     if (rel === 'hooks/useChatAppearance.ts') {

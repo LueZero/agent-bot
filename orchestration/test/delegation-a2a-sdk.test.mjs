@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { once } from 'node:events';
+import { randomUUID } from 'node:crypto';
 
 function makeSessionStore(initial = []) {
   const records = new Map(initial.map(record => [`${record.sessionId}\0${record.agentId}`, { ...record }]));
@@ -20,10 +21,14 @@ function makeSessionStore(initial = []) {
       return [...records.values()].filter(record => record.sessionId === sessionId);
     },
     async create(record) {
+      record.sessionId ??= randomUUID();
       if (deleted.has(record.sessionId)) throw new Error('Session ID was already deleted');
-      records.set(`${record.sessionId}\0${record.agentId}`, { ...record, status: 'active' });
+      const saved = { ...record, status: 'active' };
+      records.set(`${record.sessionId}\0${record.agentId}`, saved);
+      return saved;
     },
     async recordRun() {},
+    async finishRun() {},
     async touch() {},
   };
 }

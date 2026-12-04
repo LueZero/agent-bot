@@ -47,6 +47,8 @@ import { buildInsightsRouter } from './routes/insights.js';
 import { InsightStore } from './services/insight-store.js';
 import { InsightAnalyzer } from './services/insight-analyzer.js';
 import { readNodePolicy, serveExecutionPolicy } from './orchestrator/execution-policy.js';
+import { VoiceGateway } from './voice/voice-gateway.js';
+import { DelegationLimiter } from './orchestrator/delegation-limiter.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Delegations run inside this process: a running delegation record older than this was orphaned by a restart.
@@ -112,6 +114,8 @@ async function bootstrap() {
     }
   }, 5 * 60 * 1000).unref();
   const a2aClient = new A2AClient(agentRegistry, sessionStore, fileService);
+  const delegationLimiter = new DelegationLimiter();
+  const voiceGateway = new VoiceGateway(sessionStore);
 
   // ── 任務排程子系統（需 PG_URL）──────────────────────────────────────────
   let taskStore: PgTaskStore | null = null;
@@ -210,10 +214,11 @@ async function bootstrap() {
   app.use('/api/agents', authMiddleware, buildAgentsRouter(agentRegistry));
   app.use('/api/sessions', authMiddleware, buildSessionsRouter(sessionStore, fileService));
   app.use('/api/messages', authMiddleware, buildMessagesRouter(sessionStore, fileService));
+  app.use('/api/voice', authMiddleware, voiceGateway.router());
   app.use('/api/files', authMiddleware, buildFilesRouter(fileService));
   app.use('/api/workspace/ui', authMiddleware, buildWorkspaceUiRouter(sessionStore));
   // A2A 路由（不使用 JWT，使用 X-A2A-Secret）
-  app.use('/a2a', buildA2ARouter(a2aClient, agentRegistry, sessionStore, fileService));
+  app.use('/a2a', buildA2ARouter(a2aClient, agentRegistry, sessionStore, fileService, delegationLimiter));
   (app as any)._a2aClient = a2aClient;
   // Compose 控制 API（管理員限定）
   app.use('/api/compose', authMiddleware, adminOnlyMiddleware, buildComposeRouter());
@@ -249,7 +254,19 @@ async function bootstrap() {
   // ── WebSocket 伺服器（/api/ws）────────────────────────────────────────────
   // 前端用於維持連線狀態（wsConnected）及未來即時推播；
   // 透過應用層 ping/pong 防止代理或防火牆因閒置中斷連線
-  const wss = new WebSocketServer({ server: httpServer, path: '/api/ws' });
+  const wss = new WebSocketServer({ noServer: true });
+  httpServer.on('upgrade', (req, socket, head) => {
+    let path: string;
+    try { path = new URL(req.url ?? '', 'http://localhost').pathname; }
+    catch { socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'); return; }
+    if (path === '/api/ws') {
+      wss.handleUpgrade(req, socket, head, client => wss.emit('connection', client, req));
+    } else if (path === '/api/voice/ws') {
+      voiceGateway.upgrade(req, socket, head);
+    } else {
+      socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+    }
+  });
 
   // 連線追蹤：優先使用 JWT user ID（各自獨立），fallback 到 IP（共用環境保護）
   // key = `user:<uid>` 或 `ip:<address>`
@@ -370,6 +387,7 @@ async function bootstrap() {
     console.log('[ORCHESTRATION] Shutting down...');
     taskScheduler?.stop();
     agentRegistry.stopWatch();
+    voiceGateway.close();
     taskStore?.close().catch(() => {});
     httpServer.close();
     process.exit(0);

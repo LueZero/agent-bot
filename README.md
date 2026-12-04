@@ -13,13 +13,14 @@
 
 ## 功能
 
-- **聊天工作區** — 整合 pi-web 對話清單、工具過程、檔案樹與文件／互動網站預覽；圖片保留在聊天內
+- **聊天工作區** — `web` 提供對話清單、工具過程、檔案樹與文件／互動網站預覽；圖片保留在聊天內
 - **多使用者管理** — JWT 鑑權，對話與檔案 API 按登入者檢查歸屬；Agent shell 的共用掛載邊界見安全文件
 - **多代理人** — 多個 Docker 容器代理人並行，各自獨立，可動態新增
 - **Agent-to-Agent（A2A）協作** — 代理人可將子任務委派給本機或跨主機的其他代理人
 - **子代理人（Subagent）** — 同容器內 spawn 角色進程（規劃師、偵察員）分工執行
 - **跨主機部署** — 透過統一 Orchestrator 代理，使用者感受不到代理人部署位置的差異
 - **即時串流（SSE）** — 思考過程與工具呼叫即時顯示，不需等全部完成
+- **即時語音** — 可選的獨立語音服務，連結目前聊天室代理人並支援插話
 - **檔案管理** — 同一 SMB 使用者目錄，上傳與產出共用，本機／跨主機 A2A 傳遞檔案參照
 - **對話壓縮** — 自動 / 手動壓縮長對話 context，兼容各模型視窗限制
 - **對話分析與排程** — 工作區內查看分析進度、結果與公開設定，並建立排程及檢視執行記錄
@@ -95,6 +96,8 @@ cd web && npm run dev             # Web :5174
 
 開啟瀏覽器 `http://localhost:5174`。
 
+即時語音為選用服務，需另外啟動並配置語音模型、服務密鑰及允許的來源；代理人工具需在兩個服務啟用。設定與限制見 [voice 文件](voice/README.md)。
+
 ### Docker Compose
 
 ```bash
@@ -159,6 +162,7 @@ docker compose down
 |------|------|
 | [web/src/components/bot/pi-chat/README.md](web/src/components/bot/pi-chat/README.md) | 聊天工作區、分析／排程視窗、檔案預覽與維護方式 |
 | [orchestration/docs/ARCHITECTURE.md](orchestration/docs/ARCHITECTURE.md) | 對話流程、檔案與對話管理、日誌 |
+| [voice/README.md](voice/README.md) | 即時語音服務、模型介面與設定 |
 | [orchestration/docs/DEPLOYMENT.md](orchestration/docs/DEPLOYMENT.md) | 本機／遠端 SMB 配置與部署 |
 | [orchestration/docs/A2A.md](orchestration/docs/A2A.md) | Card、Task、遠端對話及委派 |
 | [orchestration/docs/pi-agent-design/README.md](orchestration/docs/pi-agent-design/README.md) | SDK 使用、教材對照與後續設計 |
