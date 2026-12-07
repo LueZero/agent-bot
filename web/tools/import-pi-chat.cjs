@@ -87,10 +87,13 @@ function importOne(file) {
   if(rel==='lib/markdown.ts'){text=`import { remarkInteractive } from "${relative(out,path.join(bridge,'markdown'))}";\n`+text;text=text.replace('export const markdownRemarkPlugins: ReactMarkdownOptions["remarkPlugins"] = [','export const markdownRemarkPlugins: ReactMarkdownOptions["remarkPlugins"] = [remarkInteractive,');}
   if(rel==='components/ChatWindow.tsx'){
     text=`import { NativeArtifacts } from "${relative(out,path.join(bridge,'NativeArtifact'))}";\n`+text;
-    text=`import { ToolResultCards } from "${relative(out,path.join(bridge,'ToolResultCards'))}";\n`+text;
+    text=`import { ToolResultCards, ToolResultReviewContext } from "${relative(out,path.join(bridge,'ToolResultCards'))}";\n`+text;
     const tail='for (let renderIdx = finalAssistantIdx + 1; renderIdx < endIdx; renderIdx++) {';
     if(!text.includes(tail))throw Error('Review tool result cards in completed turns');
     text=text.replace(tail,'if(finalAnswerMessage) rendered.push(<NativeArtifacts key={`artifacts-${messageKeys[groupStartIdx]}`} content={messages.slice(groupStartIdx, finalAssistantIdx+1).flatMap(m=>m.role==="toolResult"?m.content:[])}/>);\n                    const presentationBlocks = messages.slice(groupStartIdx, finalAssistantIdx + 1).flatMap(m => m.role === "toolResult" ? (m.content ?? []).filter(block => block.type === "toolPresentation") : []);\n                    if (presentationBlocks.length) rendered.push(<ToolResultCards key={`cards-${messageKeys[groupStartIdx]}`} content={presentationBlocks}/>);\n                    '+tail);
+    const transcript=/<div\s+ref=\{attachTranscriptRows\}\s+className="transcript-rows">\s*\{rendered\.slice\(startIndex\)\}\s*<\/div>/;
+    if(!transcript.test(text))throw Error('Review tool result verification in transcript');
+    text=text.replace(transcript, rows=>'<ToolResultReviewContext.Provider value={session?.platformReadOnly ? null : { disabled: sessionBusy || isStreaming || isCompacting, send: handleSend }}>'+rows+'</ToolResultReviewContext.Provider>');
   }
   if (rel === 'components/FileViewer.tsx') {
     text = `import { InteractiveFrame, isInteractivePath } from "${relative(out, path.join(bridge, 'InteractiveFrame'))}";\n` + text.replace('export function FileViewer(', 'function OriginalFileViewer(');

@@ -221,28 +221,45 @@ test('unknown runtime blocks new work and displays its unconfirmed state', async
 
 test('ordinary tool result cards render once during streaming, after the answer, and from history', async t => {
   const f = await mount(t, { presentations: [
-    { title: 'Report ready', lines: ['  Original <preview>  '], link: { label: 'Open report', url: 'https://runtime.invalid/view' } },
-    { title: 'Unsafe link', lines: ['The card still renders'], link: { label: 'Open', url: 'javascript:alert(1)' } },
+    { title: 'Report ready', lines: ['  Original <preview>  '], link: { label: 'Open report', url: 'https://runtime.invalid/view' },
+      review: { fields: [{ label: 'Report period', value: '  2026-11 <original>  ' }], prompt: 'unrecognized metadata' } },
+    { title: 'Unsafe link', lines: ['The card still renders'], link: { label: 'Open', url: 'javascript:alert(1)' },
+      review: { fields: [{ label: 'Invalid value', value: 'x'.repeat(501) }] } },
   ] });
   function verify(w) {
     const cards = w.document.querySelectorAll('[aria-label="Report ready"]');
     assert.equal(cards.length, 1);
     assert.equal(cards[0].querySelector('li').textContent, '  Original <preview>  ');
-    assert.equal(cards[0].querySelector('preview, button, form'), null);
+    assert.equal(cards[0].querySelector('preview, original, form'), null);
     assert.equal(cards[0].querySelector('a').href, 'https://runtime.invalid/view');
-    assert.equal(w.document.querySelector('[aria-label="Unsafe link"]').querySelector('a'), null);
+    assert.equal(cards[0].querySelector('dd').textContent, '  2026-11 <original>  ');
+    assert.equal(w.document.querySelector('[aria-label="Unsafe link"]').querySelector('a, button'), null);
+    return cards[0].querySelector('button');
   }
   await send(f, 'Generate a report');
   await until(() => f.w.document.querySelector('[aria-label="Report ready"]'), 'streaming card');
-  verify(f.w);
+  assert.equal(verify(f.w).disabled, true);
   f.finishPresentation();
   await until(() => f.w.document.body.textContent.includes('新的串流回答'), 'final answer');
-  verify(f.w);
-  const reloaded = await mount(t, { savedHistory: f.history });
+  await until(() => !verify(f.w).disabled, 'completed review button enabled');
+  const reloaded = await mount(t, { savedHistory: [...f.history] });
   await until(() => reloaded.w.document.querySelector('[aria-label="Report ready"]'), 'history card');
-  verify(reloaded.w);
+  const button = verify(reloaded.w);
+  assert.equal(button.textContent, '送交 AI 驗證');
+  assert.equal(reloaded.calls.filter(call => call.path === '/api/messages/send').length, 0);
+  button.click();
+  await until(() => reloaded.calls.some(call => call.path === '/api/messages/send'), 'review sent to the existing chat endpoint');
+  const [submission] = reloaded.calls.filter(call => call.path === '/api/messages/send');
+  assert.equal(submission.body.sessionId, 'session-1');
+  assert.match(submission.body.message, /唯讀工具/);
+  assert.deepEqual(JSON.parse(submission.body.message.split('\n\n').at(-1)), {
+    title: 'Report ready', fields: [{ label: 'Report period', value: '  2026-11 <original>  ' }],
+  });
+  const child = await mount(t, { readOnly: true, savedHistory: [...f.history] });
+  await until(() => child.w.document.querySelector('[aria-label="Report ready"]'), 'read-only history card');
+  assert.equal(verify(child.w), null);
   assert.equal([...f.calls, ...reloaded.calls].some(call => call.path.startsWith('/api/action-cards')), false);
-  assert.deepEqual([...f.errors, ...reloaded.errors], []);
+  assert.deepEqual([...f.errors, ...reloaded.errors, ...child.errors], []);
 });
 
 test('native components render inside the existing ChatPage and submit exactly one existing Run request', async t => {

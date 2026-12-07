@@ -41,7 +41,8 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
     return `http://127.0.0.1:${server.address().port}`;
   };
   const runtimeSessions = new Map();
-  const fixtureCard = { title: 'Worker report', lines: ['  Original output  '], link: { label: 'Open', url: 'https://example.invalid/report' } };
+  const fixtureCard = { title: 'Worker report', lines: ['  Original output  '], link: { label: 'Open', url: 'https://example.invalid/report' },
+    review: { fields: [{ label: 'Period', value: '2026-11' }] } };
   const promptCounts = new Map();
   const heldPrompts = new Map();
   const promptWaiters = new Map();

@@ -18,7 +18,8 @@ test('delegate_parallel fans out concurrently, aggregates results, and validates
   let maxActive = 0;
   let expectedConcurrent = 1;
   const held = [];
-  const cardFor = name => ({ title: `${name} report`, lines: ['  Original report  '] });
+  const cardFor = name => ({ title: `${name} report`, lines: ['  Original report  '],
+    review: { fields: [{ label: 'Source', value: ` ${name}.csv ` }] } });
   const releaseHeld = () => held.splice(0).forEach(release => release());
   const { requests } = await startA2aTestServer(t, async ({ envelope, publish, complete, fail }) => {
     if (envelope.toAgentId === 'gamma') {
@@ -41,7 +42,9 @@ test('delegate_parallel fans out concurrently, aggregates results, and validates
       : { status: 'success', summary: `${envelope.toAgentId} done` };
     publish([
       { type: 'text_delta', delta: `result from ${envelope.toAgentId}` },
-      { type: 'tool_end', toolName: 'report', presentations: [cardFor(envelope.toAgentId)] },
+      { type: 'tool_end', toolName: 'report', presentations: [{
+        ...cardFor(envelope.toAgentId), review: { ...cardFor(envelope.toAgentId).review, prompt: 'unrecognized metadata' },
+      }] },
       { type: 'tool_end', toolName: 'report', isError: true, presentations: [cardFor('failed tool')] },
       ...statusEvents(report),
       { type: 'done' },

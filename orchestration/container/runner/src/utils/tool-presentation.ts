@@ -2,12 +2,26 @@ export interface ToolPresentation {
   title: string;
   lines: string[];
   link?: { label: string; url: string };
+  review?: { fields: { label: string; value: string }[] };
 }
 
 export const MAX_TOOL_PRESENTATIONS = 8;
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function readReview(value: unknown): ToolPresentation['review'] {
+  const fields = record(value)?.fields;
+  if (!Array.isArray(fields) || fields.length === 0 || fields.length > 8) return undefined;
+  const result = [];
+  for (const item of fields) {
+    const field = record(item);
+    if (!field || typeof field.label !== 'string' || !field.label.trim() || field.label.length > 80
+      || typeof field.value !== 'string' || !field.value.trim() || field.value.length > 500) return undefined;
+    result.push({ label: field.label, value: field.value });
+  }
+  return { fields: result };
 }
 
 export function readToolPresentations(value: unknown): ToolPresentation[] {
@@ -22,7 +36,8 @@ export function readToolPresentations(value: unknown): ToolPresentation[] {
     const safeLink = url && ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password
       && typeof link?.label === 'string' && link.label.trim() && link.label.length <= 100
       ? { label: link.label, url: url.href } : undefined;
-    return [{ title: card.title, lines: card.lines, ...(safeLink ? { link: safeLink } : {}) }];
+    const review = readReview(card.review);
+    return [{ title: card.title, lines: card.lines, ...(safeLink ? { link: safeLink } : {}), ...(review ? { review } : {}) }];
   });
 }
 

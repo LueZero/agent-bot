@@ -1,7 +1,7 @@
 import { platformFetch as fetch } from "../../../../components/bot/pi-chat/transport";
 import { NativeA } from "../../../../components/bot/pi-chat/Media";
 import { NativeArtifacts } from "../../../../components/bot/pi-chat/NativeArtifact";
-import { ToolResultCards } from "../../../../components/bot/pi-chat/ToolResultCards";
+import { ToolResultCards, ToolResultReviewContext } from "../../../../components/bot/pi-chat/ToolResultCards";
 "use client";
 import { registerAbortHandler } from "../hooks/useKeyboardShortcuts";
 import { isHiddenRelation, SIDE_BOUNDARY_MESSAGE_TYPE } from "../lib/session-family";
@@ -1046,7 +1046,9 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                   {hasMore && (<div ref={setSentinel} className="py-3 text-center text-xs text-text-muted">
                        {t("chat.loadEarlier")}
                     </div>)}
-                  <div ref={attachTranscriptRows} className="transcript-rows">{rendered.slice(startIndex)}</div>
+                  <ToolResultReviewContext.Provider value={session?.platformReadOnly ? null : { disabled: sessionBusy || isStreaming || isCompacting, send: handleSend }}>
+                    <div ref={attachTranscriptRows} className="transcript-rows">{rendered.slice(startIndex)}</div>
+                  </ToolResultReviewContext.Provider>
                 </>);
             })()}
             {isStreaming && hasStreamingContent && (<StreamingReply store={streamingStore} onCommit={updatePromptAnchor} toolResults={toolResultsMap} modelNames={modelNames} cwd={messageCwd} onOpenFile={onOpenFile} onOpenSubagent={onOpenSubagent}/>)}
