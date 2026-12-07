@@ -13,7 +13,7 @@ import { sessionUsage } from '../session/session-usage.js';
 import { z } from 'zod';
 import { singleFileUpload } from '../utils/upload.js';
 import fetch from 'node-fetch';
-import { getUserId } from '../middleware/auth.js';
+import { getUserAccount, getUserId } from '../middleware/auth.js';
 import { MAX_FILE_SIZE_BYTES, SESSION_MAX_AGE_DAYS } from '../config.js';
 import { eventLog } from '../logger.js';
 import { isSessionClosed, type SessionStore } from '../session/session-store.js';
@@ -635,7 +635,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
         let terminal: Record<string, unknown> | undefined;
         await directA2AClient(sessionStore).send(session, content, runId, deadlineAt, policy, event => {
           if (event.type === 'done' || event.type === 'error') terminal = event;
-        });
+        }, -1, { userAccount: getUserAccount(req) });
         if (terminal?.type !== 'done') return res.status(502).json({ error: terminal?.message ?? 'A2A Run result is unconfirmed', code: terminal?.code ?? 'STATE_UNAVAILABLE', runId });
         return res.json({ success: true, runId });
       } catch (error) {
@@ -648,7 +648,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     const lifetime = requestLifecycle(res, deadlineAt);
     const headers = runnerAuthHeaders({
       'Content-Type': 'application/json',
-      'X-Delegation-Capability': issueDelegationCapability({ sessionId: session.sessionId, agentId: session.agentId, userId, runId, deadlineAt }),
+      'X-Delegation-Capability': issueDelegationCapability({ sessionId: session.sessionId, agentId: session.agentId, userId, userAccount: getUserAccount(req), runId, deadlineAt }),
     });
     let dispatched = false;
     let targetFailure = false;
@@ -660,7 +660,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
         headers,
         body: JSON.stringify({
           message: content, sessionId: session.sessionId, agentId: session.agentId,
-          runId, traceId: runId, deadlineAt, executionPolicy: policy,
+          runId, traceId: runId, deadlineAt, executionPolicy: policy, verifiedAccount: getUserAccount(req),
         }),
       }, lifetime.signal, policy.connectTimeoutMs);
       if (!r.ok) {

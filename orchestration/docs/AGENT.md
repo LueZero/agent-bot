@@ -162,6 +162,8 @@ export default {
 };
 ```
 
+需要每個 Session 的執行期身分時，default export 也可以是工廠函式，接收 `{ Type, getUserAccount, agentDir }` 並回傳工具定義或陣列。`Type` 來自 Runner，`agentDir` 是可信配置來源；`getUserAccount()` 只在執行期間提供經驗證的會員登入名稱，沒有可信帳號時回傳 `undefined`。工具必須在每次呼叫時取得並檢查它，不可讓模型指定帳號，也不可沿用前一輪身分。未傳遞會員身分的排程、語音或遠端工作會得到 `undefined`。
+
 載入失敗會記錄警告並略過該檔。Node 模組快取仍適用；同一路徑程式內容變更後若未重載，重啟 Runner。
 
 ### 內建工具名稱（agent.json → tools 陣列）

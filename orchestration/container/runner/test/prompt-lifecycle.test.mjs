@@ -2,8 +2,36 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import './helpers/test-env.mjs';
+
+test('custom tool factories read the current run account without caching it at load time', async t => {
+  const { loadCustomTools } = await import('../dist/tools/loader.js');
+  const agentDir = await fs.mkdtemp(path.join(os.tmpdir(), 'custom-tool-account-'));
+  t.after(() => fs.rm(agentDir, { recursive: true, force: true }));
+  const toolsDir = path.join(agentDir, 'tools');
+  await fs.mkdir(toolsDir);
+  await fs.writeFile(path.join(toolsDir, 'account.mjs'), `
+    export default ({ Type, getUserAccount }) => ({
+      name: 'current_account',
+      parameters: Type.Object({}),
+      execute: async () => ({ details: { account: getUserAccount() } }),
+    });
+  `);
+  await fs.writeFile(path.join(toolsDir, 'existing.mjs'), `
+    export default { name: 'existing_tool', execute: async () => ({ details: { ok: true } }) };
+  `);
+  let account;
+  const tools = await loadCustomTools(agentDir, () => account);
+  const current = tools.find(tool => tool.name === 'current_account');
+  const existing = tools.find(tool => tool.name === 'existing_tool');
+  assert.equal((await existing.execute()).details.ok, true);
+  account = 'member-account';
+  assert.equal((await current.execute()).details.account, 'member-account');
+  account = undefined;
+  assert.equal((await current.execute()).details.account, undefined);
+});
 
 test('prompt cancellation is run-scoped, persisted, and releases only the completed run', async () => {
   const express = (await import('express')).default;

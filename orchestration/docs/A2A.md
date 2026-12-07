@@ -90,6 +90,8 @@ Card skills 與內部 pi Skills 不自動互相匯出。skills 描述能力，�
 
 平台目標的 `needs_confirmation` 可透過委派事件交接，父 Agent 向使用者確認後可重新委派並沿用 child；這是新 Run／Task，不是自動續接同一 Task。平台目標也可能在 A2A 狀態使用 `input-required`；若沒有先收到平台的委派結束事件，現行 Client 會將 `input-required` 或 `auth-required` 回報為錯誤。標準 A2A 外部目標的互動能力須另外驗證。
 
+遠端直聊的已驗證會員帳號由限時 Session send grant 傳遞；委派由已驗證的父工作授權取得帳號。沒有已驗證帳號時，工具不能從對話推測身分。A2A 服務金鑰與授權資料須經可信網路或加密通道傳遞。
+
 | 識別 | 對應 |
 |---|---|
 | child Session ID | 由父 Session＋目標 alias 決定；同目標再次委派沿用 |

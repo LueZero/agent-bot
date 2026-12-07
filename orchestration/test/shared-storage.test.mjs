@@ -28,6 +28,23 @@ test('storage is explicitly provisioned and a missing share is never recreated',
   await assert.rejects(fs.stat(path.join(root, 'u1')), { code: 'ENOENT' });
 });
 
+test('user roots accept equivalent storage paths with different trailing separators', async t => {
+  const { root } = await fixture(t);
+  const user = await storageUserRoot(root, 'shared-main', 'u1');
+  const realpath = fs.realpath;
+  const realRoot = await realpath(root);
+  const realUser = await realpath(user);
+  const resolve = t.mock.method(fs, 'realpath', async input => {
+    if (input === root) return realRoot + path.sep;
+    return realpath(input);
+  });
+  assert.equal(await storageUserRoot(root, 'shared-main', 'u1'), realUser);
+  resolve.mock.mockImplementation(async input => input === user
+    ? path.join(path.dirname(realRoot), 'different-share', 'u1')
+    : realpath(input));
+  await assert.rejects(storageUserRoot(root, 'shared-main', 'u1'), { code: 'ACCESS_DENIED' });
+});
+
 test('workspace directory listing and moves include empty folders and remain inside the owner root',async t=>{
   const {root,files}=await fixture(t);
   await files.createDirectory('empty','u1');

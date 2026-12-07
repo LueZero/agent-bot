@@ -72,6 +72,7 @@ const piSubagentsDir = (() => {
 export interface SessionEntry {
   session: AgentSession;
   userId: string;
+  verifiedAccount?: string;
   storageUserId?: string;
   mode: 'direct' | 'delegated' | 'legacy' | 'a2a';
   parentSessionId?: string;
@@ -463,7 +464,8 @@ export async function createSession(
   // Load the allowlist before composing operational hints. A model must never be
   // instructed to call a tool that this agent does not actually expose.
   const agentConfig = await loadAgentConfig(agentDir);
-  const freshTools = await loadCustomTools(agentDir);
+  let entryRef: SessionEntry | undefined;
+  const freshTools = await loadCustomTools(agentDir, () => entryRef?.verifiedAccount);
   const delegation = {
     enabled: agentConfig.delegation?.enabled === true,
     maxParallel: normalizeMaxParallel(agentConfig.delegation?.maxParallel),
@@ -491,7 +493,6 @@ export async function createSession(
   if (mode === 'delegated' && agentConfig.tools?.includes('subagent') && agentConfig.allowSubagentWhenDelegated !== false) {
     allowedTools.add('subagent');
   }
-  let entryRef: SessionEntry | undefined;
   const loopGuardExtension = makePromptLoopGuardExtension(
     sessionId,
     () => entryRef?.promptRun,

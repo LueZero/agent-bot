@@ -65,19 +65,19 @@ Orchestrator 檔案日誌目前在容器 `/app/logs`，三份 Compose 未掛載�
 
 ## 共用 SMB 掛載
 
-採用一台主要主機 A 提供 SMB，遠端 B 連到 A。**唯一的檔案位置是 A 的本專案 `data/agent-data`；A、B 的容器都將它使用為 `/agent-data`。**
+所有需要共用檔案的服務必須讀寫同一份資料。SMB Server 可以和協調者在同一台，也可以是獨立主機；它不需要執行協調者。以下 A 是提供分享的主機，B 是透過 Docker 掛載分享的主機。
 
-| 項目 | 主機 A：主要平台 | 遠端 B |
+| 項目 | 主機 A：提供 SMB | 主機 B：Docker 掛載 SMB |
 |---|---|---|
 | 資料來源 | 本機 `./data/agent-data` | A 分享的同一份資料 |
 | 入口設定 | `SMB_HOST_PATH` | `SMB_SHARE=//A的IP/agent-data` 與 SMB 帳密 |
-| 啟動檔案 | 一般 Compose | 一般 Compose ＋ `docker-compose.smb.yml` |
+| 啟動檔案 | 有部署平台時用一般 Compose | 一般 Compose ＋ `docker-compose.smb.yml` |
 | 儲存初始化 | 新分享做一次 | 不需要 |
 
 ### 主機 A：分享資料夾，初始化一次
 
 1. 用 A 的作業系統將本專案 `data/agent-data` 分享為 **`agent-data`**，設定供 B 使用的 SMB 帳號及讀寫權限，允許 B 連入 TCP 445。Windows 使用系統 SMB 分享，Linux 可使用 Samba；專案不會自動建立分享。
-2. A 的 `.env` 保留以下本機配置；`SMB_SHARE`、`SMB_USERNAME`、`SMB_PASSWORD` 留空：
+2. 如果 A 也跑平台，使用以下本機預設值，不用填 `SMB_SHARE`、`SMB_USERNAME`、`SMB_PASSWORD`。若 A 只提供 SMB，不需要平台的 `.env`。
 
 ```dotenv
 SMB_HOST_PATH=./data/agent-data
@@ -85,11 +85,10 @@ FILE_ROOT=./data/agent-data
 STORAGE_DOMAIN_ID=shared-main
 ```
 
-3. 在專案根目錄對新分享初始化一次，再啟動服務：
+3. 如果資料是全新的，在有該目錄寫入權限的專案根目錄執行初始化。有既有資料時，遷移須連同 `.agent-storage.json` 一起搬移，不要重新初始化。
 
 ```powershell
 npm run storage:init -- --root ./data/agent-data --domain shared-main
-docker compose up -d
 ```
 
 初始化只建立儲存識別 `.agent-storage.json`，不建立 SMB 服務或帳號。已初始化的分享在重啟、更新或 B 加入時都不必重做。
@@ -118,6 +117,12 @@ docker compose -f docker-compose.yml -f docker-compose.smb.yml up -d
 B 不執行 `storage:init`。入口與帳密在 B 的節點配置一次，各 Agent 沿用掛載；Runtime 再指定 `/agent-data/<userId>`，Agent 模型不需要各自知道 SMB IP 或密碼。
 
 Windows Docker Desktop 使用 Linux containers；Linux Docker Engine 須支援 CIFS。qas／prod 將命令中的第一個檔案換成對應 Compose，後續 CLI 啟停與重建沿用同一組 `-f`。
+
+### Windows 主機直接跑協調者（不透過 Docker）
+
+若資料在另一台 SMB Server，協調者的 `.env` 填 `FILE_ROOT='\\192.0.2.10\agent-data'`，並讓 `STORAGE_DOMAIN_ID` 與分享上的標記一致。npm 程序用 Windows 的 SMB 登入身分讀寫，不使用 Docker 的 `SMB_USERNAME`／`SMB_PASSWORD`。若搭配容器 Runner，再設 `CONTAINER_FILE_ROOT=/agent-data`，且 Runner 也要將同一份資料掛到 `/agent-data`。
+
+遠端 Runner 的 `ORCHESTRATOR_URL` 是它可連到的**協調者網址**，不是 `SMB_SHARE` 的檔案伺服器位址。
 
 ### 儲存參數重點
 

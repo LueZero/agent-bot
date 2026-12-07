@@ -7,6 +7,7 @@ import { JWT_SECRET, MEMBER_JWT_SECRET, A2A_SHARED_SECRET, API_KEY } from '../co
 
 export interface AuthPayload {
   userId: string;
+  username?: string;
   /** api JWT 使用 sub 而非 userId */
   sub?: string;
   roles: string[];
@@ -94,6 +95,7 @@ export function authMiddleware(
         : ['user'];
     (req as any).auth = {
       userId: memberPayload.userId,
+      username: verifiedUsername(memberPayload.username),
       sub: memberPayload.sub,
       roles: memberRoles,
       isAdmin: (memberPayload as any).isAdmin ?? false,
@@ -111,6 +113,7 @@ export function authMiddleware(
       : ['user'];
   (req as any).auth = {
     userId: payload.userId,
+    username: verifiedUsername(payload.username),
     sub: payload.sub,
     roles,
     isAdmin: (payload as any).isAdmin ?? false,
@@ -122,6 +125,17 @@ export function authMiddleware(
 /** 從 request 取得已驗證的 userId（需在 authMiddleware 之後使用） */
 export function getUserId(req: Request): string {
   return ((req as any).auth as AuthPayload).userId;
+}
+
+function verifiedUsername(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length <= 200
+    && value.trim() === value && value.length > 0 && !/[\x00-\x1f\x7f]/.test(value)
+    ? value : undefined;
+}
+
+/** Username from a verified JWT, never from request data or a service credential. */
+export function getUserAccount(req: Request): string | undefined {
+  return ((req as any).auth as AuthPayload).username;
 }
 
 /** 判斷當前請求是否具備 admin 角色 */

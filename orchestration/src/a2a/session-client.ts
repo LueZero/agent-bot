@@ -23,6 +23,7 @@ export interface SessionGrant {
   storageBinding?: StorageBinding;
   issuer: string;
   subject: string;
+  userAccount?: string;
   audience: string;
   contextId: string;
   scope: string;
@@ -42,6 +43,9 @@ export function verifySessionGrant(token: string, audience: string, contextId?: 
   if (!grant || typeof grant !== 'object'
     || typeof grant.issuer !== 'string' || !grant.issuer
     || typeof grant.subject !== 'string' || !grant.subject
+    || (grant.userAccount !== undefined && (grant.scope !== 'send' || typeof grant.userAccount !== 'string'
+      || !grant.userAccount || grant.userAccount.length > 200 || grant.userAccount.trim() !== grant.userAccount
+      || /[\x00-\x1f\x7f]/.test(grant.userAccount)))
     || (grant.mode !== undefined && grant.mode !== 'delegated')
     || grant.audience !== audience
     || typeof grant.contextId !== 'string' || (contextId !== undefined && grant.contextId !== contextId)
@@ -64,6 +68,7 @@ interface DirectRun extends Event {
   operationId: string;
   agentId: string;
   userId: string;
+  userAccount?: string;
   message: string;
   kind: 'prompt' | 'compaction';
   customInstructions?: string;
@@ -81,11 +86,12 @@ interface DirectRun extends Event {
   remoteTerminal?: Event;
 }
 
-export function sessionGrant(binding: SessionA2ABinding, userId: string, scope: string, storageUserId = userId): string {
+export function sessionGrant(binding: SessionA2ABinding, userId: string, scope: string, storageUserId = userId, userAccount?: string): string {
   const payload = Buffer.from(JSON.stringify({
     ...(binding.mode ? { mode: binding.mode } : {}),
     issuer: ORCHESTRATOR_BASE_URL,
     subject: userId,
+    ...(scope === 'send' && userAccount ? { userAccount } : {}),
     audience: binding.agentId,
     contextId: binding.contextId,
     scope,
@@ -180,22 +186,26 @@ export class DirectA2AClient {
     policy: ExecutionPolicy,
     send: Send,
     after = -1,
-    options: { kind?: 'prompt' | 'compaction'; customInstructions?: string; subscriberSignal?: AbortSignal; fileRefs?: FileReference[] } = {},
+    options: { kind?: 'prompt' | 'compaction'; customInstructions?: string; subscriberSignal?: AbortSignal; fileRefs?: FileReference[]; userAccount?: string } = {},
   ): Promise<void> {
     if (!RUN_ID_PATTERN.test(runId)) throw new StreamFailure('INVALID_RUN', 'Invalid run ID');
     const key = `${session.sessionId}:${runId}`;
-    const requestKey = createHash('sha256').update(JSON.stringify({ message, kind: options.kind ?? 'prompt', customInstructions: options.customInstructions, ...(options.fileRefs?.length ? { fileRefs: options.fileRefs } : {}) })).digest('hex');
+    const request = { message, kind: options.kind ?? 'prompt', customInstructions: options.customInstructions, ...(options.fileRefs?.length ? { fileRefs: options.fileRefs } : {}) };
+    const legacyRequestKey = createHash('sha256').update(JSON.stringify(request)).digest('hex');
+    const requestKey = options.userAccount
+      ? createHash('sha256').update(JSON.stringify({ ...request, userAccount: options.userAccount })).digest('hex')
+      : legacyRequestKey;
     let job = this.jobs.get(key);
     if (!job) {
       const listeners = new Set<Send>();
       job = { requestKey, listeners, done: Promise.resolve() };
       this.jobs.set(key, job);
-      job.done = this.execute(session, message, runId, requestKey, deadlineAt, policy, options, (event, sequence) => {
+      job.done = this.execute(session, message, runId, requestKey, legacyRequestKey, deadlineAt, policy, options, (event, sequence) => {
         for (const listener of listeners) listener(event, sequence);
       }, run => { job!.run = run; })
         .finally(() => { this.jobs.delete(key); });
       void job.done.catch(error => eventLog.error('a2a:direct-run', `${key}: ${String(error)}`));
-    } else if (job.requestKey !== requestKey) {
+    } else if (job.requestKey !== requestKey && job.requestKey !== legacyRequestKey) {
       throw new StreamFailure('RUN_CONFLICT', 'Run ID was already used for a different message');
     }
     let sequence = after;
@@ -228,16 +238,18 @@ export class DirectA2AClient {
     message: string,
     runId: string,
     requestKey: string,
+    legacyRequestKey: string,
     deadlineAt: number,
     policy: ExecutionPolicy,
-    options: { kind?: 'prompt' | 'compaction'; customInstructions?: string; fileRefs?: FileReference[] },
+    options: { kind?: 'prompt' | 'compaction'; customInstructions?: string; fileRefs?: FileReference[]; userAccount?: string },
     send: Send,
     admitted: (run: DirectRun) => void,
   ): Promise<void> {
     let run: DirectRun;
     try {
       run = await this.store.readRun(session.sessionId, runId) as DirectRun;
-      if (run.transport !== 'a2a' || run.userId !== session.userId || run.agentId !== session.agentId || run.requestKey !== requestKey) {
+      if (run.transport !== 'a2a' || run.userId !== session.userId || run.agentId !== session.agentId
+          || (run.requestKey !== requestKey && !(run.userAccount === undefined && run.requestKey === legacyRequestKey))) {
         throw new StreamFailure('RUN_CONFLICT', 'Run ID was already used for another request');
       }
     } catch (error) {
@@ -246,6 +258,7 @@ export class DirectA2AClient {
         transport: 'a2a', runId, operationId: runId, agentId: session.agentId, userId: session.userId,
         message, requestKey, deadlineAt, policy, status: 'running', startedAt: Date.now(), events: [], lastRemoteSequence: -1,
         kind: options.kind ?? 'prompt', customInstructions: options.customInstructions,
+        ...(options.userAccount ? { userAccount: options.userAccount } : {}),
         ...(options.fileRefs?.length ? { fileRefs: options.fileRefs } : {}),
       };
       await this.store.recordRun(session.sessionId, runId, run);
@@ -282,7 +295,7 @@ export class DirectA2AClient {
       const signal = AbortSignal.timeout(Math.max(remaining, policy.connectTimeoutMs));
       const headers = {
         'X-A2A-Secret': A2A_SHARED_SECRET,
-        'X-Agent-Bot-Grant': sessionGrant(binding, session.userId, 'send'),
+        'X-Agent-Bot-Grant': sessionGrant(binding, session.userId, 'send', session.storageUserId ?? session.userId, run.userAccount),
         'X-Forwarded-User': session.userId,
         'A2A-Extensions': SESSION_EXTENSION,
       };

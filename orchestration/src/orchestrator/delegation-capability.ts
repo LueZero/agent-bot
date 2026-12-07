@@ -5,6 +5,7 @@ export interface DelegationCapability {
   sessionId: string;
   agentId: string;
   userId: string;
+  userAccount?: string;
   expiresAt: number;
   runId?: string;
   deadlineAt?: number;
@@ -45,6 +46,7 @@ export function verifyDelegationCapability(token: string): DelegationCapability 
       typeof parsed.sessionId !== 'string'
       || typeof parsed.agentId !== 'string'
       || typeof parsed.userId !== 'string'
+      || (parsed.userAccount !== undefined && (typeof parsed.userAccount !== 'string' || !parsed.userAccount))
       || typeof parsed.expiresAt !== 'number'
       || parsed.expiresAt <= Date.now()
     ) return undefined;

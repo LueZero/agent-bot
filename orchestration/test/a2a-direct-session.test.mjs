@@ -81,9 +81,11 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
   runnerApp.post('/sessions/:id/prompt/stream', async (req, res) => {
     if (req.body.message === 'hello') {
       assert.equal(runtimeSessions.get(req.params.id).storageBinding.storageUserId, 'alice');
+      assert.equal(req.body.verifiedAccount, 'alice-login');
       assert.deepEqual(req.body.attachments[0].fileRef, selected.fileRef);
       assert.equal(await fs.readFile(req.body.attachments[0].containerPath, 'utf8'), 'shared direct input');
     }
+    if (req.body.message === 'no-account') assert.equal(req.body.verifiedAccount, undefined);
     promptCounts.set(req.body.message, (promptCounts.get(req.body.message) ?? 0) + 1);
     res.setHeader('Content-Type', 'text/event-stream');
     res.write(`data: ${JSON.stringify({ type: 'session_start', runId: req.body.runId, policy: readNodePolicy() })}\n\n`);
@@ -149,7 +151,7 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
   await store.init();
   const ownerApp = express();
   ownerApp.use(express.json());
-  ownerApp.use((req, _res, next) => { req.auth = { userId: req.get('x-test-user') ?? 'alice', roles: ['user'] }; next(); });
+  ownerApp.use((req, _res, next) => { const userId = req.get('x-test-user') ?? 'alice'; req.auth = { userId, username: req.get('x-no-account') ? undefined : `${userId}-login`, roles: ['user'] }; next(); });
   ownerApp._agentRegistry = ownerRegistry;
   ownerApp.use('/api/sessions', (req, res, next) => buildSessionsRouter(store)(req, res, next));
   ownerApp.use('/api/messages', (req, res, next) => buildMessagesRouter(store, files)(req, res, next));
@@ -204,6 +206,12 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
   assert.equal(promptCounts.get('hello'), 1);
   const history = await (await fetch(`${ownerUrl}/api/sessions/${session.sessionId}/messages`)).json();
   assert.deepEqual(history.map(entry => entry.content), ['hello', 'reply:hello']);
+  await directA2AClient(store).send(store.get(session.sessionId), 'legacy', 'legacy-run', Date.now() + 5000, readNodePolicy(), () => {});
+  const legacyReplay = await request('/api/messages/send', { sessionId: session.sessionId, message: 'legacy', runId: 'legacy-run' });
+  assert.match(await legacyReplay.text(), /reply:legacy/);
+  assert.equal(promptCounts.get('legacy'), 1);
+  const noAccount = await request('/api/messages/send', { sessionId: session.sessionId, message: 'no-account', runId: 'no-account-run' }, { 'x-no-account': '1' });
+  assert.match(await noAccount.text(), /reply:no-account/);
   const resume = await request('/api/messages/send', payload, { 'Last-Event-ID': String(recorded.events.length - 2) });
   const resumedText = await resume.text();
   assert.doesNotMatch(resumedText, /reply:hello/);
@@ -239,7 +247,7 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
   await slowResponse.body?.cancel().catch(() => {});
   releaseSlow();
   const slowEvents = [];
-  await directA2AClient(store).send(store.get(session.sessionId), 'slow', 'slow-run', Date.now() + 5000, readNodePolicy(), event => slowEvents.push(event), -1, { fileRefs: payload.fileRefs });
+  await directA2AClient(store).send(store.get(session.sessionId), 'slow', 'slow-run', Date.now() + 5000, readNodePolicy(), event => slowEvents.push(event), -1, { fileRefs: payload.fileRefs, userAccount: 'alice-login' });
   assert.equal(promptCounts.get('slow'), 1);
   assert.ok(slowEvents.some(event => event.type === 'done'));
 

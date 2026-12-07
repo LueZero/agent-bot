@@ -90,7 +90,8 @@ export async function storageUserRoot(root: string, domain: string, userId: stri
   const created = await fs.mkdir(directory, { mode: 0o777 }).then(() => true).catch(error => { if (error.code !== 'EEXIST') throw error; return false; });
   if (created) await fs.chmod(directory, 0o777);
   const stat = await fs.lstat(directory);
-  if (stat.isSymbolicLink() || !stat.isDirectory() || path.dirname(await fs.realpath(directory)) !== realRoot) {
+  if (stat.isSymbolicLink() || !stat.isDirectory()
+      || path.resolve(path.dirname(await fs.realpath(directory))) !== path.resolve(realRoot)) {
     throw new StorageError('ACCESS_DENIED', 'Storage user root must be a directory inside the share', 403);
   }
   return directory;

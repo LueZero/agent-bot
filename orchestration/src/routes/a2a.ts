@@ -206,6 +206,7 @@ export function buildA2ARouter(
         childSessionId,
         parentAgentId: data.parentAgentId ?? data.fromAgentId,
         forwardedUserId: userId,
+        forwardedUserAccount: capability.userAccount,
         executionPolicy: restrictPolicy(readNodePolicy(), data.executionPolicy),
         originOrchestrator: ORCHESTRATOR_BASE_URL,
         waitForResult: true,
@@ -529,7 +530,7 @@ export function buildA2ARouter(
             );
             managedCapability = issueDelegationCapability({
               sessionId: grant.contextId, agentId: agent.id, userId: owner,
-              runId: operation.operationId, deadlineAt,
+              userAccount: grant.userAccount, runId: operation.operationId, deadlineAt,
             });
           }
         }

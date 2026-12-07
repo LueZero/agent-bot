@@ -13,6 +13,7 @@ export interface SessionGrant {
   storageBinding?: StorageBinding;
   issuer: string;
   subject: string;
+  userAccount?: string;
   audience: string;
   contextId: string;
   scope: Scope;
@@ -49,6 +50,9 @@ export function verifyGrant(token: string | undefined, agentId: string, scope: S
   catch { throw new SessionError(403, 'SESSION_GRANT_INVALID'); }
   if (!grant || typeof grant.issuer !== 'string' || !grant.issuer
     || typeof grant.subject !== 'string' || !grant.subject
+    || (grant.userAccount !== undefined && (grant.scope !== 'send' || typeof grant.userAccount !== 'string'
+      || !grant.userAccount || grant.userAccount.length > 200 || grant.userAccount.trim() !== grant.userAccount
+      || /[\x00-\x1f\x7f]/.test(grant.userAccount)))
     || grant.issuer.includes('\0') || grant.subject.includes('\0')
     || typeof grant.contextId !== 'string' || !grant.contextId
     || (grant.mode !== undefined && (grant.mode !== 'delegated' || !['delete', 'read', 'cancel'].includes(grant.scope)))

@@ -11,7 +11,7 @@
 import { Router, type RequestHandler } from 'express';
 import { z } from 'zod';
 import fetch from 'node-fetch';
-import { getUserId } from '../middleware/auth.js';
+import { getUserAccount, getUserId } from '../middleware/auth.js';
 import { eventLog } from '../logger.js';
 import type { SessionStore } from '../session/session-store.js';
 import { sharedContainerPath, type FileService } from '../files/file-service.js';
@@ -214,6 +214,7 @@ export function buildMessagesRouter(
           kind: kind === 'compaction' ? 'compaction' : 'prompt',
           subscriberSignal: subscriber.signal,
           fileRefs: attachments.map(file => file.fileRef),
+          userAccount: getUserAccount(req),
           ...(parsed.data.customInstructions ? { customInstructions: parsed.data.customInstructions } : {}),
         });
       } catch (error) {
@@ -240,7 +241,7 @@ export function buildMessagesRouter(
     const base = effectiveEndpoint;
     const headers = runnerAuthHeaders({
       'Content-Type': 'application/json',
-      'X-Delegation-Capability': issueDelegationCapability({ sessionId, agentId: effectiveAgentId, userId, runId, deadlineAt }),
+      'X-Delegation-Capability': issueDelegationCapability({ sessionId, agentId: effectiveAgentId, userId, userAccount: getUserAccount(req), runId, deadlineAt }),
     });
     const heartbeat = setInterval(() => {
       if (!res.destroyed && !res.writableEnded) res.write(': heartbeat\n\n');
@@ -254,7 +255,7 @@ export function buildMessagesRouter(
         : { message, attachmentIds, modelOverride, attachments };
       const body = JSON.stringify({
         ...payload, sessionId, agentId: effectiveAgentId,
-        runId, traceId: runId, deadlineAt, executionPolicy: policy,
+        runId, traceId: runId, deadlineAt, executionPolicy: policy, verifiedAccount: getUserAccount(req),
       });
       const url = `${base}/sessions/${sessionId}/${kind === 'prompt' ? 'prompt' : 'compact'}/stream`;
       const dispatch = () => {

@@ -520,6 +520,15 @@ test('cancelling an Orchestrator delegation cancels the Runner A2A Task and Prom
 test('Runner delegation API validates capabilities and replays its SSE result on reconnect', async t => {
   const modules = await loadModules();
   const runner = await makeRunner(t, modules);
+  let receivedAccount;
+  runner.setPromptResponder((req, res) => {
+    receivedAccount = req.body.verifiedAccount;
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.write(`data: ${JSON.stringify({ type: 'text_delta', delta: 'from target Runner' })}\n\n`);
+    res.write(`data: ${JSON.stringify({ type: 'tool_end', toolName: 'delegate_status', isError: false, details: { delegateStatus: { status: 'success' } } })}\n\n`);
+    res.write(`data: ${JSON.stringify({ type: 'done' })}\n\n`);
+    res.end();
+  });
   const { issueDelegationCapability } = await import('../src/orchestrator/delegation-capability.ts');
   const target = { id: 'default', endpoint: runner.baseUrl };
   const registry = {
@@ -544,6 +553,7 @@ test('Runner delegation API validates capabilities and replays its SSE result on
     sessionId: 'parent',
     agentId: 'main',
     userId: 'user-1',
+    userAccount: 'verified-user',
     runId: 'parent-run',
   }, 60_000);
   const body = {
@@ -555,6 +565,7 @@ test('Runner delegation API validates capabilities and replays its SSE result on
     parentRunId: 'parent-run',
     timeoutMs: 5000,
     depth: 0,
+    forwardedUserAccount: 'impersonated-user',
   };
   const send = () => fetch(`${baseUrl}/a2a/delegations/stream`, {
     method: 'POST',
@@ -572,6 +583,7 @@ test('Runner delegation API validates capabilities and replays its SSE result on
   assert.equal(second.status, 200);
   assert.equal(await second.text(), firstText);
   assert.equal(runner.sessions.length, 1);
+  assert.equal(receivedAccount, 'verified-user');
 
   const unauthorized = await fetch(`${baseUrl}/a2a/delegations/stream`, {
     method: 'POST',

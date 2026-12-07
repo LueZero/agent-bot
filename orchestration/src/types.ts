@@ -359,6 +359,8 @@ export interface A2ARequest {
    * 不接受模型或一般 API 呼叫方直接決定此值。
    */
   forwardedUserId?: string;
+  /** Verified login name carried by the originating delegation capability. */
+  forwardedUserAccount?: string;
   /**
    * 委派時要同步給目標代理人的附件 fileId 陣列（Pi 端的 localFileId）。
    * 本機目標由 A2AClient 解析成容器路徑後帶入；跨主機目標帶附件會回 ATTACHMENT_UNSUPPORTED。

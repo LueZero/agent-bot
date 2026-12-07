@@ -6,10 +6,12 @@
  */
 import fs from 'fs/promises';
 import path from 'path';
+import { pathToFileURL } from 'node:url';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
+import { Type } from '@earendil-works/pi-ai';
 import { AGENT_DIR } from '../config.js';
 
-export async function loadCustomTools(agentDir = AGENT_DIR): Promise<ToolDefinition[]> {
+export async function loadCustomTools(agentDir = AGENT_DIR, getUserAccount: () => string | undefined = () => undefined): Promise<ToolDefinition[]> {
   const toolsDir = path.join(agentDir, 'tools');
   const tools: ToolDefinition[] = [];
 
@@ -17,8 +19,9 @@ export async function loadCustomTools(agentDir = AGENT_DIR): Promise<ToolDefinit
     const files = await fs.readdir(toolsDir);
     for (const file of files.filter(f => f.endsWith('.js') || f.endsWith('.mjs'))) {
       try {
-        const mod = await import(path.join(toolsDir, file));
-        const defs: ToolDefinition[] = Array.isArray(mod.default) ? mod.default : mod.default ? [mod.default] : [];
+        const mod = await import(pathToFileURL(path.join(toolsDir, file)).href);
+        const exported = typeof mod.default === 'function' ? await mod.default({ Type, getUserAccount, agentDir }) : mod.default;
+        const defs: ToolDefinition[] = Array.isArray(exported) ? exported : exported ? [exported] : [];
         tools.push(...defs);
         console.log(`[runner:tools] loaded ${file}: ${defs.map((d: any) => d.name).join(', ')}`);
       } catch (e: any) {

@@ -123,6 +123,9 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
       if (res.destroyed) close();
       execution = await startPromptExecution(sessionId, { ...req.body, kind }, preparation.signal);
       preparation.signal.throwIfAborted();
+      entry.verifiedAccount = typeof req.body.verifiedAccount === 'string' && req.body.verifiedAccount.length <= 200
+        && req.body.verifiedAccount.trim() === req.body.verifiedAccount && req.body.verifiedAccount.length > 0
+        && !/[\x00-\x1f\x7f]/.test(req.body.verifiedAccount) ? req.body.verifiedAccount : undefined;
       const policy = execution.record.policy;
       entry.sm?.applyOverrides({
         httpIdleTimeoutMs: policy.modelRequestTimeoutMs,

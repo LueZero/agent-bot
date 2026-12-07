@@ -49,6 +49,7 @@ interface DelegationEnvelope {
   traceId?: string;
   parentAgentId?: string;
   forwardedUserId?: string;
+  forwardedUserAccount?: string;
   executionPolicy?: unknown;
   depth: number;
 }
@@ -460,6 +461,7 @@ class RunnerDelegationExecutor implements AgentExecutor {
           parentRunId: envelope.parentRunId,
           deadlineAt: envelope.deadlineAt,
           executionPolicy: envelope.executionPolicy,
+          verifiedAccount: envelope.forwardedUserAccount,
         }),
         signal: controller.signal,
       });
@@ -582,7 +584,7 @@ class RunnerDelegationExecutor implements AgentExecutor {
             ? { customInstructions: envelope.customInstructions }
             : { message: standardPrompt(userMessage), attachments }),
           runId: envelope.operationId, traceId: envelope.operationId,
-          deadlineAt: envelope.deadlineAt, executionPolicy: envelope.executionPolicy,
+          deadlineAt: envelope.deadlineAt, executionPolicy: envelope.executionPolicy, verifiedAccount: grant.userAccount,
         }),
         signal: controller.signal,
       });
