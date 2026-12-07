@@ -1,4 +1,6 @@
 import { createContext, useContext } from 'react';
+import { ListChecks, PanelRightOpen } from 'lucide-react';
+import { NativeA } from './Media';
 import type { NativeBlock } from './wire';
 
 export const ToolResultReviewContext = createContext<{
@@ -44,16 +46,19 @@ export function ToolResultCards({ content }: { content: NativeBlock[] }) {
             try { url = new URL(link.url); } catch { /* Ignore malformed display-only links. */ }
         }
         const label = typeof link?.label === 'string' && link.label.trim() && link.label.length <= 100 ? link.label : undefined;
+        const href = url && label && ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password ? url.href : undefined;
         const fields = reviewFields(card.review);
         const title = card.title;
         return <section key={index} aria-label={card.title} className="pi-tool-result-card">
             <strong>{card.title}</strong>
             {card.lines.length > 0 && <ul>{card.lines.map((line, i) => <li key={i}>{line}</li>)}</ul>}
-            {url && label && ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password
-                && <a href={url.href} target="_blank" rel="noopener noreferrer">{label}</a>}
-            {fields && <div className="pi-tool-review">
-                <dl>{fields.map((field, i) => <div key={i}><dt>{field.label}</dt><dd>{field.value}</dd></div>)}</dl>
-                {review && <button type="button" disabled={review.disabled} onClick={() => void review.send(reviewPrompt(title, fields))}>送交 AI 驗證</button>}
+            {fields && <dl className="pi-tool-review">{fields.map((field, i) => <div key={i}><dt>{field.label}</dt><dd>{field.value}</dd></div>)}</dl>}
+            {(href || (fields && review)) && <div className="pi-tool-result-actions">
+                {fields && review && <button type="button" className="pi-tool-result-action pi-tool-result-action-primary" disabled={review.disabled}
+                    onClick={() => void review.send(reviewPrompt(title, fields))}><ListChecks size={15} aria-hidden="true"/>送交 AI 驗證</button>}
+                {href && <NativeA className="pi-tool-result-action" href={href} target="_blank" rel="noopener noreferrer">
+                    <PanelRightOpen size={15} aria-hidden="true"/>{label}
+                </NativeA>}
             </div>}
         </section>;
     });

@@ -246,6 +246,11 @@ test('ordinary tool result cards render once during streaming, after the answer,
   await until(() => reloaded.w.document.querySelector('[aria-label="Report ready"]'), 'history card');
   const button = verify(reloaded.w);
   assert.equal(button.textContent, '送交 AI 驗證');
+  await captureVisual(reloaded.w, 'tool-result-card');
+  const link = reloaded.w.document.querySelector('[aria-label="Report ready"] a');
+  link.click();
+  await until(() => reloaded.w.document.querySelector('#file-panel iframe[src="https://runtime.invalid/view"]'), 'card link uses the native preview');
+  assert.equal(reloaded.w.document.querySelector('#file-panel iframe').getAttribute('sandbox').includes('allow-same-origin'), false);
   assert.equal(reloaded.calls.filter(call => call.path === '/api/messages/send').length, 0);
   button.click();
   await until(() => reloaded.calls.some(call => call.path === '/api/messages/send'), 'review sent to the existing chat endpoint');
@@ -678,6 +683,18 @@ test('website links open in the original right panel with an isolated interactiv
   [...f.w.document.querySelectorAll('a')].find(a=>a.textContent==='互動網站').click();
   await until(()=>f.w.document.querySelector('iframe[src="https://dashboard.example.com/live"]'),'interactive preview');
   const frame=f.w.document.querySelector('iframe[src="https://dashboard.example.com/live"]');assert.ok(f.w.document.querySelector('#file-panel').contains(frame));assert.ok(!frame.getAttribute('sandbox').includes('allow-same-origin'));assert.equal(frame.getAttribute('referrerpolicy'),'no-referrer');assert.deepEqual(f.errors,[]);
+});
+test('standalone iframe markup in an AI reply opens the same isolated preview only after a click', async t => {
+  const f = await mount(t, { history: '<iframe src="https://dashboard.example.com/live" allow="camera" sandbox="allow-same-origin"></iframe>' });
+  const link = () => [...f.w.document.querySelectorAll('a')].find(a => a.textContent.includes('開啟互動網站'));
+  await until(link, 'iframe reply link');
+  assert.equal(f.w.document.querySelector('iframe'), null);
+  link().click();
+  await until(() => f.w.document.querySelector('#file-panel iframe[src="https://dashboard.example.com/live"]'), 'isolated preview');
+  const frame = f.w.document.querySelector('#file-panel iframe');
+  assert.equal(frame.getAttribute('sandbox').includes('allow-same-origin'), false);
+  assert.match(frame.getAttribute('allow'), /camera 'none'/);
+  assert.deepEqual(f.errors, []);
 });
 test('HTML file artifacts open the native sandbox viewer with owner authentication',async t=>{
   const f=await mount(t,{history:'```file-card\n{"name":"report.html","relativePath":"report.html","mimeType":"text/html","sizeBytes":50}\n```'});

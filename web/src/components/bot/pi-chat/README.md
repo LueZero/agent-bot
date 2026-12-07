@@ -34,7 +34,7 @@
 
 `transport.ts` 將原版元件的內部請求轉成既有平台 API。它只作用在匯入的元件，不覆寫全站 `fetch`。`/pi-native-api` 是前端轉接名稱，不是另一個服務。
 
-自訂工具結果卡使用 `toolPresentation` 區塊：串流 `tool_end` 及歷史訊息轉成同一格式。卡片以純文字顯示，選用連結只開啟 HTTP(S) 網頁。帶 `review.fields` 的卡片可透過現有聊天入口把欄位送回同一對話請 AI 查證，不呼叫核准 API；唯讀對話不提供送出按鈕。
+自訂工具結果卡使用 `toolPresentation` 區塊：串流 `tool_end` 及歷史訊息轉成同一格式。卡片以純文字顯示，HTTP(S) 連結跟 AI 回覆的網站連結一樣，點擊後在右側安全隔離的互動視窗開啟；若網站限制嵌入或需要登入，可另開分頁。帶 `review.fields` 的卡片可透過現有聊天入口把欄位送回同一對話請 AI 查證，不呼叫核准 API；唯讀對話不提供送出按鈕。
 
 `runtime.ts` 使用原有 `src/lib/message-stream.ts` 送出 Prompt、壓縮與控制請求，保留實際 Session ID、Run ID、JWT 和 A2A 續接方式。切換對話只更換顯示訂閱，串流繼續由原 Run 執行；停止仍指向同一 Run。本機 Prompt 串流斷線沿用取消語義；停止尚未確認時維持執行鎖，查詢實際 Run 結果，避免重複送出。重新載入頁面向後端核對既有 Run，不會重新發送 Prompt，也不重播本機已遺失的串流增量。
 
