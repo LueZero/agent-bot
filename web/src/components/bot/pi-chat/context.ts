@@ -15,7 +15,7 @@ export function workspaceContext() { if (!current)
     throw Error('Workspace not configured'); return current; }
 export function nativeId(agentId: string, sessionId: string) { return btoa(String.fromCharCode(...new TextEncoder().encode(agentId))).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '') + '.' + sessionId; }
 export class ApiError extends Error {
-    constructor(message: string, public status = 400, public code?: string) { super(message); }
+    constructor(message: string, public status = 400, public code?: string, public retryAfter?: string) { super(message); }
 }
 export async function core(path: string, init: RequestInit = {}, token?: string) {
     const authorization = token ?? (getStorage(STORAGE_KEYS.memberToken) || getStorage(STORAGE_KEYS.apiKey, 'dev-key'));

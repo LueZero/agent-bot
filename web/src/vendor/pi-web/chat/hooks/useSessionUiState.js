@@ -81,7 +81,7 @@ export function useSessionUiState() {
         }
     }, [publish]);
     const refresh = useCallback(() => load(false), [load]);
-    const noteRevision = useCallback((revision) => {
+    const noteRevision = useCallback((revision, snapshot) => {
         if (typeof revision !== "number" || !Number.isFinite(revision))
             return;
         if (pendingRef.current.length > 0)
@@ -91,8 +91,17 @@ export function useSessionUiState() {
         // A current GET is already on its way; a stale one does not count.
         if (refreshInFlightRef.current !== null && refreshInFlightRef.current === loadIdRef.current)
             return;
+        const next = normalizeSessionUiState(snapshot);
+        if (next?.revision === revision && revision > serverStateRef.current.revision) {
+            serverStateRef.current = next;
+            publish();
+            setError(null);
+            setLoaded(true);
+            setSynced(true);
+            return;
+        }
         void refresh();
-    }, [refresh]);
+    }, [publish, refresh]);
     const apply = useCallback((request) => {
         const pending = { request, now: Date.now() };
         pendingRef.current = [...pendingRef.current, pending];

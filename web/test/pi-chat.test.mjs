@@ -48,6 +48,14 @@ async function mount(t, options = {}) {
   w.testAnalysisFailure=!!options.analysisFailure;w.testPublishFailure=!!options.publishFailure;w.testScheduleFailure=!!options.scheduleFailure;
   const styles=w.document.createElement('style');styles.textContent=menuRules.join('\n');w.document.head.appendChild(styles);
   Object.assign(w, { Response, Headers, TextEncoder, TextDecoder, AbortController, AbortSignal, ReadableStream, structuredClone });
+  if (options.trackTimeouts) {
+    const setTimeout = w.setTimeout.bind(w);
+    w.testTimeouts = [];
+    w.setTimeout = (callback, delay, ...args) => {
+      w.testTimeouts.push({ delay, run: () => callback(...args) });
+      return setTimeout(callback, delay, ...args);
+    };
+  }
   Object.defineProperty(w, 'crypto', { value: webcrypto });
   w.testMember = { id: options.userId ?? 'alice', username: 'Alice', display_name:'Alice', auth_source:options.manual?'manual':'ad', is_admin: false, permissions: options.canSchedule?[{canSchedule:true,groupFolder:'main'}]:[] };
   w.localStorage.setItem('token', 'test-user-token'); w.localStorage.setItem('chat_agent_id', 'main'); w.localStorage.setItem('chat_session_id', 'session-1');
@@ -59,12 +67,16 @@ async function mount(t, options = {}) {
   w.HTMLElement.prototype.getBoundingClientRect = () => ({ top: 0, left: 0, right: 1000, bottom: 700, width: 1000, height: 700 });
   w.HTMLCanvasElement.prototype.getContext = () => ({ measureText: value => ({ width: String(value).length * 8 }) });
   w.CSS = { escape: value => String(value) };
+  w.testAddSession = row => sessions.push(row);
   Object.defineProperty(w.document, 'fonts', { value: { ready: Promise.resolve(), addEventListener() {}, removeEventListener() {} } });
   w.URL.createObjectURL = value => {blobs.push(value);return 'blob:http://localhost/generated-image'}; w.URL.revokeObjectURL = () => {};
   w.fetch = async (input, init = {}) => {
     const url = new URL(String(input), w.location.href), path = url.pathname.replace('/api/orchestration', '');
     calls.push({ path, init, body: typeof init.body === 'string' ? JSON.parse(init.body) : init.body });
-    if(path==='/api/sessions/runtime')return json({sessions:JSON.parse(init.body).sessions.map(row=>runtime(row.sessionId,row.agentId))});
+    if(path==='/api/sessions/runtime'){
+      if(w.testRuntimeLimited)return new Response('Too many requests', {status:429,headers:{'Retry-After':'47'}});
+      return json({sessions:JSON.parse(init.body).sessions.map(row=>runtime(row.sessionId,row.agentId))});
+    }
     if(path.endsWith('/runtime'))return json(runtime(path.split('/')[3],url.searchParams.get('agentId')));
     if(path==='/api/messages/steer'||path==='/api/messages/follow-up'){queue[path.endsWith('steer')?'steering':'followUp'].push(JSON.parse(init.body).message);return json({ok:true})}
     if(path==='/api/voice/tickets')return json({ticket:'voice-test-ticket',expiresAt:Date.now()+30000});
@@ -138,6 +150,35 @@ async function type(f, text) {
   return input;
 }
 async function send(f, text) { const input = await type(f, text); input.dispatchEvent(new f.w.KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true })); }
+
+test('a changed sidebar poll uses its returned list without repeating catalog and runtime requests', async t => {
+  const f = await mount(t, { trackTimeouts: true });
+  await until(() => f.w.testTimeouts.some(timer => timer.delay === 10000), 'initial sidebar poll scheduled');
+  f.w.testAddSession({ id: 'remote-session', agentId: 'main', mode: 'direct', firstPrompt: '另一分頁的新對話',
+    createdAt: new Date().toISOString() });
+  const from = f.calls.length;
+  f.w.testTimeouts.findLast(timer => timer.delay === 10000).run();
+  await until(() => f.w.document.body.textContent.includes('另一分頁的新對話'), 'remote conversation appears in sidebar');
+  const calls = f.calls.slice(from);
+  for (const [path, method] of [['/api/sessions', 'GET'], ['/api/workspace/ui', 'GET'], ['/api/sessions/runtime', 'POST']]) {
+    assert.equal(calls.filter(call => call.path === path && (call.init.method ?? 'GET') === method).length, 1,
+      `${method} ${path}; recorded ${calls.map(call => `${call.init.method ?? 'GET'} ${call.path}`).join(', ')}`);
+  }
+  assert.deepEqual(f.errors, []);
+});
+
+test('sidebar waits for Retry-After on a rate-limited runtime poll even when the tab regains focus', async t => {
+  const f = await mount(t, { trackTimeouts: true });
+  await until(() => f.w.testTimeouts.some(timer => timer.delay === 10000), 'initial sidebar poll scheduled');
+  f.w.testRuntimeLimited = true;
+  f.w.testTimeouts.findLast(timer => timer.delay === 10000).run();
+  await until(() => f.w.testTimeouts.some(({ delay }) => delay >= 46500 && delay <= 47000), 'Retry-After applied');
+  const count = f.calls.filter(call => call.path === '/api/sessions/runtime').length;
+  f.w.document.dispatchEvent(new f.w.Event('visibilitychange'));
+  await sleep(50);
+  assert.equal(f.calls.filter(call => call.path === '/api/sessions/runtime').length, count);
+  assert.deepEqual(f.errors, []);
+});
 
 test('server-discovered Run can be observed and stopped without replaying a prompt', async t => {
   const f = await mount(t, { serverRunning: true });

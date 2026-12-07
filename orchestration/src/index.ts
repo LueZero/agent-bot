@@ -164,6 +164,17 @@ async function bootstrap() {
     return ipKeyGenerator(req.ip ?? '');
   }
 
+  // Register before the limiters so rejected requests are also counted in the HTTP log.
+  app.use((req, res, next) => {
+    const start = Date.now();
+    const originalUrl = req.originalUrl;
+    const requestPath = req.path;
+    res.on('finish', () => {
+      httpLog.request(req.method, res.statusCode === 429 ? requestPath : originalUrl, res.statusCode, Date.now() - start);
+    });
+    next();
+  });
+
   // 全域：每位使用者 1000 req / 15min；A2A 與健康檢查豁免
   app.use(rateLimit({
     windowMs: 15 * 60 * 1000,
@@ -182,17 +193,6 @@ async function bootstrap() {
     legacyHeaders: false,
     message: { error: 'Too many authentication attempts', code: 'AUTH_RATE_LIMITED' },
   }));
-
-  // HTTP 請求日誌（寫入 logs/http.log，4xx/5xx 同時輸出 stdout）
-  // 注意：req.url 會被 Express sub-router 修改為相對路徑，須用 req.originalUrl 記錄完整路徑
-  app.use((req, res, next) => {
-    const start = Date.now();
-    const originalUrl = req.originalUrl;
-    res.on('finish', () => {
-      httpLog.request(req.method, originalUrl, res.statusCode, Date.now() - start);
-    });
-    next();
-  });
 
   // 健康檢查（不需鑑權）
   const storageHealthy = storageProbe([SESSION_ROOT, FILE_ROOT], 5000, [FILE_ROOT]);

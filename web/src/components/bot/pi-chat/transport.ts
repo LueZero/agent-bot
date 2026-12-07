@@ -7,7 +7,14 @@ import { deleteSessionViewSnapshot, pruneWorkspaceSessionViews } from '../../../
 // Capture credentials for each workspace operation. Old async work cannot use a new login.
 function assertOwner(context: WorkspaceContext) { if (context.userId !== workspaceContext().userId) throw new DOMException('Workspace changed', 'AbortError'); }
 async function request(context: WorkspaceContext,path:string,init:RequestInit={}) { assertOwner(context); const response=await core(path,init,context.token); assertOwner(context); return response; }
-async function requestJson(context: WorkspaceContext,path:string,init?:RequestInit) { const response=await request(context,path,init),data=await response.json();assertOwner(context);if(!response.ok)throw new ApiError(data.error??response.statusText,response.status,data.code);return data; }
+async function requestJson(context: WorkspaceContext, path: string, init?: RequestInit) {
+    const response = await request(context, path, init);
+    const data = response.status === 429 ? await response.json().catch(() => ({})) : await response.json();
+    assertOwner(context);
+    if (!response.ok) throw new ApiError(data?.error ?? (response.status === 429 ? 'Too many requests, please try again later' : response.statusText),
+        response.status, data?.code, response.headers.get('Retry-After') ?? undefined);
+    return data;
+}
 const metadata = new Map<string, Row>();
 function forgetSession(context: WorkspaceContext, id: string) {
     assertOwner(context);
@@ -153,7 +160,7 @@ async function dispatchNative(input: RequestInfo | URL, init: RequestInit = {}):
         }
         if (path === '/api/sessions' || path === '/api/agent/running') {
             const rows = await catalog(context), saved = metadata.get(context.userId + ':' + context.agentId);
-            return json({ sessions: rows, sessionListVersion: JSON.stringify(rows.map((row: Row) => [row.id, row.modified, row.name, row.firstMessage])), runningSessionIds: await runningSessions(context, rows), sessionUiStateRevision: saved?.state.revision ?? 0, serverNow: Date.now(), completionNotificationSuppressedSessionIds: [] });
+            return json({ sessions: rows, sessionListVersion: JSON.stringify(rows.map((row: Row) => [row.id, row.modified, row.name, row.firstMessage])), runningSessionIds: await runningSessions(context, rows), sessionUiStateRevision: saved?.state.revision ?? 0, ...(path === '/api/agent/running' ? { sessionUiState: saved?.state } : {}), serverNow: Date.now(), completionNotificationSuppressedSessionIds: [] });
         }
         if (path === '/api/sessions/search') {
             const query = (url.searchParams.get('q') ?? '').toLocaleLowerCase(), rows = await catalog(context), results = [];
@@ -376,7 +383,9 @@ async function dispatchNative(input: RequestInfo | URL, init: RequestInit = {}):
     }
     catch (error) {
         const value = error instanceof ApiError ? error : new ApiError(error instanceof Error ? error.message : String(error), 500), uncertain = value.status >= 500 && parts[1] === 'agent' && !!activeRun(context.userId, decodeURIComponent(parts[2] ?? ''));
-        return json({ error: value.message, code: uncertain ? 'RUN_OUTCOME_UNKNOWN' : value.code ?? 'prompt_rejected', ...(uncertain ? {} : { accepted: false }), reason: 'request-denied' }, value.status);
+        const response = json({ error: value.message, code: uncertain ? 'RUN_OUTCOME_UNKNOWN' : value.code ?? 'prompt_rejected', ...(uncertain ? {} : { accepted: false }), reason: 'request-denied' }, value.status);
+        if (value.status === 429 && value.retryAfter) response.headers.set('Retry-After', value.retryAfter);
+        return response;
     }
 }
 export async function uploadNativeFiles(target: string, items: Row[], strategy: string, onProgress?: (value: number) => void) { const context = { ...workspaceContext() };

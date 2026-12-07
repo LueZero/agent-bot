@@ -530,7 +530,7 @@ Skill／程式以輸出參數指定 Runtime 使用者目錄內的交付路徑。
 
 | 日誌 | 產生方式 | 檔案與位置 |
 |---|---|---|
-| Orchestrator HTTP | 請求經過日誌 middleware，回應 finish 時記錄 method、完整 URL、狀態碼與耗時 | `LOGS_DIR/http-YYYY-MM-DD.log` |
+| Orchestrator HTTP | 回應 finish 時記錄 method、URL、狀態碼與耗時；429 只記路徑，不含查詢參數 | `LOGS_DIR/http-YYYY-MM-DD.log` |
 | Orchestrator 事件 | Session、委派、排程完成及錯誤處理呼叫 `eventLog` | `LOGS_DIR/events-YYYY-MM-DD.log` |
 | Runner 事件 | `agentLog` 記錄 Session、模型、工具、壓縮、政策與取消等事件，包含 Agent ID、標籤及訊息 | `RUNNER_LOGS_DIR/<agentId>-YYYY-MM-DD.log` |
 | 模型請求除錯 | `RUNNER_LOG_FULL_PROVIDER_REQUESTS=true` 時，`before_provider_request` 記錄模型實際請求 payload、Session ID 與回合 | `RUNNER_LOGS_DIR/<agentId>-provider-requests-YYYY-MM-DD.jsonl`，預設關閉 |
@@ -541,7 +541,7 @@ Skill／程式以輸出參數指定 Runtime 使用者目錄內的交付路徑。
 
 Runner 的 Compose 設定為 `RUNNER_LOGS_DIR=/logs/agents/<agentId>`，以 `./logs/agents:/logs/agents` 持久掛載；例如 `main` 的事件檔在主機 `logs/agents/main/main-YYYY-MM-DD.log`。未指定此變數時，Runner 使用 `SESSIONS_DIR/logs`。
 
-Orchestrator 的檔案日誌只將 WARN／ERROR 同步到 stdout；Runner 的 `agentLog` 每個等級都同步到 stdout。其他 `console.log`／`console.warn`／`console.error` 由容器輸出收集，不保證另寫入上述檔案。HTTP middleware 前已被限流器拒絕的請求不會寫入 HTTP 檔案日誌。
+Orchestrator 的檔案日誌只將 WARN／ERROR 同步到 stdout；Runner 的 `agentLog` 每個等級都同步到 stdout。其他 `console.log`／`console.warn`／`console.error` 由容器輸出收集，不保證另寫入上述檔案。HTTP 日誌 middleware 在限流器之前註冊，因此限流回應也會寫入 HTTP 檔案日誌。
 
 ### 查閱與追蹤
 
