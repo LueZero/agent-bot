@@ -13,6 +13,7 @@ import { agentLog } from '../logger.js';
 import { getSessionAttachments, setSessionAttachments } from '../session-manager.js';
 import { getPromptExecution } from '../services/prompt-execution.service.js';
 import { normalizeDelegateStatusReport, type DelegateStatusReport } from './delegate-status.js';
+import { MAX_TOOL_PRESENTATIONS, readToolPresentations, type ToolPresentation } from '../utils/tool-presentation.js';
 
 // 需要使用者決定時，本回合不得再委派；下一則使用者訊息進入時重置。
 const _delegationTurnGates = new Map<string, { agentId: string; report: DelegateStatusReport }>();
@@ -92,6 +93,7 @@ interface DelegationRequest {
   timeoutMs?: number;
   signal?: AbortSignal;
   onProgress: (progress: string) => void;
+  onPresentations: (cards: ToolPresentation[]) => void;
 }
 
 /** Run one A2A Task through the Orchestrator gateway. Never throws. */
@@ -168,6 +170,9 @@ async function runDelegation(req: DelegationRequest): Promise<DelegationOutcome>
       }
       if (evt.type === 'tool_start' && delegateStatus && evt.toolName !== 'delegate_status') {
         toolCallAfterDelegateStatus = true;
+      }
+      if (evt.type === 'tool_end' && evt.isError !== true && evt.presentations) {
+        req.onPresentations(readToolPresentations(evt.presentations));
       }
       if (evt.type === 'tool_end' && evt.toolName === 'delegate_status' && evt.isError !== true) {
         const report = (evt.details as any)?.delegateStatus as Parameters<typeof normalizeDelegateStatusReport>[0] | undefined;
@@ -336,6 +341,7 @@ export function makeDelegateAgentTool(
         return { content: text('Delegation is unavailable for this session.'), details: { isError: true } };
       }
 
+      const presentations: ToolPresentation[] = [];
       const outcome = await runDelegation({
         fromSessionId,
         capability,
@@ -346,17 +352,19 @@ export function makeDelegateAgentTool(
         timeoutMs: p.timeoutMs,
         signal,
         onProgress: progress => onUpdate?.({ content: text(progress), details: {} }),
+        onPresentations: cards => presentations.push(...cards.slice(0, MAX_TOOL_PRESENTATIONS - presentations.length)),
       });
+      const display = presentations.length ? { presentations } : {};
 
       if (outcome.kind === 'error') {
         _delegationTurnGates.set(fromSessionId, { agentId: p.toAgentId, report: {
           status: 'needs_confirmation', summary: outcome.message,
           remaining: 'Confirm the failed run state with the user before retrying; prior side effects may already have occurred.',
         } });
-        return { content: text(outcome.message), details: { isError: true, requiresMainDecision: true } };
+        return { content: text(outcome.message), details: { isError: true, requiresMainDecision: true, ...display } };
       }
       if (outcome.kind === 'empty') {
-        return { content: text('(The delegated agent returned no response content.)'), details: { isError: false } };
+        return { content: text('(The delegated agent returned no response content.)'), details: { isError: false, ...display } };
       }
       const { result, report } = outcome;
       if (report.status === 'needs_confirmation') {
@@ -369,12 +377,12 @@ export function makeDelegateAgentTool(
             `Remaining: ${report.remaining ?? 'Not provided'}\n` +
             `Ask the user whether to continue with this agent, move to another agent, or stop. Do not delegate again in this turn.`
           ),
-          details: { delegationStatus: report, requiresMainDecision: true },
+          details: { delegationStatus: report, requiresMainDecision: true, ...display },
         };
       }
       return {
         content: text(result),
-        details: { delegationStatus: report, requiresMainDecision: false },
+        details: { delegationStatus: report, requiresMainDecision: false, ...display },
       };
     },
   };
@@ -470,6 +478,7 @@ export function makeDelegateParallelTool(
       emitProgress();
 
       const timeoutMs = p.timeoutMs;
+      const presentations: ToolPresentation[] = [];
       const outcomes = await Promise.all(tasks.map(async task => {
         const outcome = await runDelegation({
           fromSessionId,
@@ -480,6 +489,7 @@ export function makeDelegateParallelTool(
           shareFileIds: task.shareFileIds,
           timeoutMs,
           signal,
+          onPresentations: cards => presentations.push(...cards.slice(0, MAX_TOOL_PRESENTATIONS - presentations.length)),
           onProgress: update => {
             const line = progressLine(update);
             if (line) progress.set(task.toAgentId, line);
@@ -527,6 +537,7 @@ export function makeDelegateParallelTool(
         details: {
           isError: failed === outcomes.length,
           requiresMainDecision: pending.length > 0 || failed > 0,
+          ...(presentations.length ? { presentations } : {}),
           parallel: outcomes.map(outcome => ({
             toAgentId: outcome.toAgentId,
             status: parallelStatus(outcome),

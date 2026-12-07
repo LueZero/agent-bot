@@ -9,6 +9,7 @@ import type { AgentSessionEvent } from '@earendil-works/pi-coding-agent';
 import { AGENT_ID } from '../config.js';
 import { agentLog } from '../logger.js';
 import { sumUsage, lastAssistantMessage, hasAssistantText } from '../utils/content.js';
+import { toolResultPresentations, withoutToolPresentations } from '../utils/tool-presentation.js';
 
 export type UsageSnapshot = ReturnType<typeof sumUsage>;
 
@@ -82,8 +83,10 @@ export function handleEvent(
       // isError 是 Pi SDK event 的頂層欄位，不在 event.result 裡
       // Pi 的 createErrorToolResult() 建出的 result 沒有 .isError，但事件本身有 .isError = true
       // 備用 event.result?.details?.isError 相容自訂工具（它們用 details.isError）
-      const isError = (event as any).isError ?? (event.result as any)?.details?.isError ?? false;
-      const rc      = (event.result as any)?.content;
+      const details = event.result?.details;
+      const isError = event.isError ?? details?.isError ?? false;
+      const rc      = event.result?.content;
+      const presentations = toolResultPresentations(details, isError || details?.isError === true);
       const summary = Array.isArray(rc) ? (rc.find((c: any) => c?.type === 'text')?.text ?? '').slice(0, 120) : '';
       agentLog(isError ? 'WARN' : 'INFO', sessionId,
         `tool:end name=${toolName} id=${event.toolCallId.split('|')[0]} isError=${isError}${summary ? ` result="${summary}"` : ''}`);
@@ -91,7 +94,8 @@ export function handleEvent(
       send?.({
         type: 'tool_end', toolName, toolCallId: event.toolCallId, isError,
         result: rc,
-        details: (event.result as any)?.details,
+        details: withoutToolPresentations(details),
+        ...(presentations.length ? { presentations } : {}),
         runId, sessionId, agentId: AGENT_ID,
       }); break;
     }

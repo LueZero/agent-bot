@@ -30,13 +30,14 @@ async function until(check, description) { const end = Date.now() + 5000; while 
 function json(value, status = 200) { return new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } }); }
 const insightFixture=sessionId=>({id:'insight-1',sessionId,userId:'alice',title:'如何整理團隊知識與代理人協作流程',summary:'將對話整理成可重複使用的工作方式，保留資料來源與實際執行結果。',agentsInvolved:['main','worker'],turnCount:4,a2aCount:1,inputTokens:1200,outputTokens:300,userPrompts:[{text:'請依據檔案整理重點並說明來源。'}],suggestedPrompts:[{text:'整理成三項行動與交付檔案。',why:'指定產出形式有助於後續工作。'}],qaPatterns:[{situation:'任務需要多位代理人處理',approach:'由父對話彙整委派結果並保留檔案參照。'}],tags:['工作流程','代理人協作'],isPartial:false,status:'draft',score:80,helpfulVotes:0,createdAt:'2026-11-30T00:00:00Z',updatedAt:'2026-11-30T00:00:00Z'});
 async function mount(t, options = {}) {
-  const calls = [], errors = [], blobs=[], flags = {version:1,revision:0,sessions:{},projects:{}}, names={}, previews={}, sessions=[], history = [
+  const calls = [], errors = [], blobs=[], flags = {version:1,revision:0,sessions:{},projects:{}}, names={}, previews={}, sessions=[], history = options.savedHistory ?? [
     { id: 'user-1', role: 'user', content: '歷史問題', timestamp: '2026-11-30T00:00:00Z' },
     { id: 'assistant-1', role: 'assistant', content: options.history ?? '原版工作區歷史回答', timestamp: '2026-11-30T00:00:01Z' },
   ];
   let stopped=false, activeRunId=options.serverRunning?'server-run-1':null;const deleted=new Set();
   let tasks=[{id:'task-1',ownerUserKey:'alice',agentId:'main',agentFolder:'main',prompt:'整理今日工作資料並產出摘要，檔案路徑：/workspace/reports/daily-summary.md',scheduleType:'cron',scheduleCron:'0 9 * * *',status:'active',maxRetry:0,timeoutSec:600,tags:[],createdAt:'2026-11-30T00:00:00Z',updatedAt:'2026-11-30T00:00:00Z'}];
   const queue={steering:[],followUp:[]};
+  let finishPresentation;
   const runtime=(sessionId='session-1',agentId='main')=>({version:1,sessionId,agentId,observedAt:Date.now(),availability:'available',state:options.unknown?'unknown':stopped?'idle':activeRunId?'running':'idle',loaded:true,
     activeRun:activeRunId&&!stopped?{runId:activeRunId,kind:'prompt',deadlineAt:Date.now()+60000}:null,
     model:{id:'actual-model',name:'實際模型',provider:'test',contextWindow:4096},thinkingLevel:'off',
@@ -119,13 +120,24 @@ async function mount(t, options = {}) {
     if (path === '/api/messages/send') {
       const body = JSON.parse(init.body);
       if(options.hold)activeRunId=body.runId;
-      history.push({ id: 'user-2', role: 'user', content: body.message, timestamp: '2026-11-30T00:00:02Z' }, { id: 'assistant-2', role: 'assistant', content: '新的串流回答', timestamp: '2026-11-30T00:00:03Z' });
+      history.push({ id: 'user-2', role: 'user', content: body.message, timestamp: '2026-11-30T00:00:02Z' });
+      if (options.presentations) history.push({
+        id: 'tool-result', role: 'toolResult', toolCallId: 'report-1', toolName: 'report', content: 'done',
+        timestamp: '2026-11-30T00:00:02Z', blocks: options.presentations.map((card, contentIndex) => ({ type: 'toolPresentation', card, contentIndex })),
+      });
+      history.push({ id: 'assistant-2', role: 'assistant', content: '新的串流回答', timestamp: '2026-11-30T00:00:03Z' });
       if (options.hold) return new Response(new ReadableStream({ start(controller) {
         const events = [{ type: 'session_start' }, ...(options.delegationProgress ? [{ type: 'tool_start', toolName: 'delegate_agent', toolCallId: 'delegate-1', args: { agentId: 'worker', task: '分析資料' } }, { type: 'tool_progress', toolName: 'delegate_agent', toolCallId: 'delegate-1', text: '遠端處理進度：正在分析資料' }] : [])];
         controller.enqueue(new TextEncoder().encode(events.map(event => 'data: ' + JSON.stringify(event) + '\n\n').join('')));
         init.signal?.addEventListener('abort', () => controller.error(new DOMException('Aborted', 'AbortError')), { once: true });
       } }), { headers: { 'Content-Type': 'text/event-stream' } });
       const events = [{ type: 'text_start', blockId: 'answer' }, { type: 'text_delta', blockId: 'answer', delta: '新的串流回答' }, { type: 'text_end', blockId: 'answer' }, { type: 'done' }];
+      if (options.presentations) return new Response(new ReadableStream({ start(controller) {
+        const emit = event => controller.enqueue(new TextEncoder().encode('data: '+JSON.stringify(event)+'\n\n'));
+        emit({ type: 'tool_start', toolCallId: 'report-1', toolName: 'report' });
+        emit({ type: 'tool_end', toolCallId: 'report-1', toolName: 'report', result: 'done', presentations: options.presentations });
+        finishPresentation = () => { events.forEach(emit); controller.close(); };
+      } }), { headers: { 'Content-Type': 'text/event-stream' } });
       return new Response(events.map(event => 'data: ' + JSON.stringify(event) + '\n\n').join(''), { headers: { 'Content-Type': 'text/event-stream' } });
     }
     if (path === '/api/messages/abort') {stopped=true;return json({ stopped: true })}
@@ -141,7 +153,7 @@ async function mount(t, options = {}) {
   t.after(() => w.close());
   w.eval(script);
   await until(() => options.empty ? w.document.querySelector('.new-session-brand-name')?.textContent==='Agent Bot' : w.document.body.textContent.includes(options.entry?.includes('child-1')?'委派結果':'歷史問題'), 'history').catch(error=>{throw Error(error.message+'\n'+errors.join('\n')+'\nDOM: '+w.document.body.textContent.slice(0,2500)+'\nCalls: '+calls.map(call=>call.path).join(','))});
-  return { w, calls, errors,blobs };
+  return { w, calls, errors,blobs, history, finishPresentation: () => finishPresentation() };
 }
 async function type(f, text) {
   const input = f.w.document.querySelector('.chat-input-textarea'); assert.ok(input);
@@ -205,6 +217,32 @@ test('unknown runtime blocks new work and displays its unconfirmed state', async
   await until(() => f.w.document.body.textContent.includes('執行狀態尚未確認'), 'unconfirmed status').catch(error => { throw Error(error.message + '\nURL: ' + f.w.location.href + '\nDOM: ' + f.w.document.body.textContent.slice(0, 2000) + '\nCalls: ' + f.calls.map(call => call.path).join(',')); });
   const result = await f.w.testPlatformFetch('/pi-native-api/agent/bWFpbg.session-1', { method: 'POST', body: JSON.stringify({ type: 'prompt', message: '不能重送' }) });
   assert.equal(result.status, 409); assert.equal(f.calls.filter(call => call.path === '/api/messages/send').length, 0); assert.deepEqual(f.errors, []);
+});
+
+test('ordinary tool result cards render once during streaming, after the answer, and from history', async t => {
+  const f = await mount(t, { presentations: [
+    { title: 'Report ready', lines: ['  Original <preview>  '], link: { label: 'Open report', url: 'https://runtime.invalid/view' } },
+    { title: 'Unsafe link', lines: ['The card still renders'], link: { label: 'Open', url: 'javascript:alert(1)' } },
+  ] });
+  function verify(w) {
+    const cards = w.document.querySelectorAll('[aria-label="Report ready"]');
+    assert.equal(cards.length, 1);
+    assert.equal(cards[0].querySelector('li').textContent, '  Original <preview>  ');
+    assert.equal(cards[0].querySelector('preview, button, form'), null);
+    assert.equal(cards[0].querySelector('a').href, 'https://runtime.invalid/view');
+    assert.equal(w.document.querySelector('[aria-label="Unsafe link"]').querySelector('a'), null);
+  }
+  await send(f, 'Generate a report');
+  await until(() => f.w.document.querySelector('[aria-label="Report ready"]'), 'streaming card');
+  verify(f.w);
+  f.finishPresentation();
+  await until(() => f.w.document.body.textContent.includes('新的串流回答'), 'final answer');
+  verify(f.w);
+  const reloaded = await mount(t, { savedHistory: f.history });
+  await until(() => reloaded.w.document.querySelector('[aria-label="Report ready"]'), 'history card');
+  verify(reloaded.w);
+  assert.equal([...f.calls, ...reloaded.calls].some(call => call.path.startsWith('/api/action-cards')), false);
+  assert.deepEqual([...f.errors, ...reloaded.errors], []);
 });
 
 test('native components render inside the existing ChatPage and submit exactly one existing Run request', async t => {

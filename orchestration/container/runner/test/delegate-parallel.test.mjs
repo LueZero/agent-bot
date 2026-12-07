@@ -18,6 +18,7 @@ test('delegate_parallel fans out concurrently, aggregates results, and validates
   let maxActive = 0;
   let expectedConcurrent = 1;
   const held = [];
+  const cardFor = name => ({ title: `${name} report`, lines: ['  Original report  '] });
   const releaseHeld = () => held.splice(0).forEach(release => release());
   const { requests } = await startA2aTestServer(t, async ({ envelope, publish, complete, fail }) => {
     if (envelope.toAgentId === 'gamma') {
@@ -40,6 +41,8 @@ test('delegate_parallel fans out concurrently, aggregates results, and validates
       : { status: 'success', summary: `${envelope.toAgentId} done` };
     publish([
       { type: 'text_delta', delta: `result from ${envelope.toAgentId}` },
+      { type: 'tool_end', toolName: 'report', presentations: [cardFor(envelope.toAgentId)] },
+      { type: 'tool_end', toolName: 'report', isError: true, presentations: [cardFor('failed tool')] },
       ...statusEvents(report),
       { type: 'done' },
       { type: 'delegation_end' },
@@ -82,6 +85,7 @@ test('delegate_parallel fans out concurrently, aggregates results, and validates
     assert.match(text, /\[Delegation status: confirmation required\]\n- beta: .*beta needs approval/);
     assert.equal(result.details.isError, false);
     assert.equal(result.details.requiresMainDecision, true);
+    assert.deepEqual(result.details.presentations.toSorted((a, b) => a.title.localeCompare(b.title)), [cardFor('alpha'), cardFor('beta')]);
     assert.deepEqual(result.details.parallel.map(p => [p.toAgentId, p.status]), [
       ['alpha', 'success'],
       ['beta', 'needs_confirmation'],
@@ -106,6 +110,23 @@ test('delegate_parallel fans out concurrently, aggregates results, and validates
     assert.match(partial.content[0].text, /## gamma — failed\nDelegation failed: DELEGATION_LIMIT/);
     assert.equal(partial.details.isError, false);
     assert.equal(partial.details.requiresMainDecision, true);
+    assert.deepEqual(partial.details.presentations, [cardFor('alpha')]);
+    beginDelegationTurn(sessionId);
+    const single = await makeDelegateAgentTool(sessionId, capability)
+      .execute('single', { toAgentId: 'alpha', prompt: 'report once' });
+    assert.deepEqual(single.details.presentations, [cardFor('alpha')]);
+    const { handleEvent } = await import('../dist/controllers/prompt.controller.js');
+    const events = [];
+    handleEvent({
+      type: 'tool_execution_end', toolCallId: 'single', result: single, isError: false,
+    }, sessionId, { v: 1 }, new Map([['single', 'delegate_agent']]), {}, {}, event => events.push(event));
+    assert.deepEqual(events[0].presentations, [cardFor('alpha')]);
+    assert.equal(events[0].details.presentations, undefined);
+    const { projectSessionHistory } = await import('../dist/services/session-history.service.js');
+    const [restored] = projectSessionHistory([{ type: 'message', id: 'result', message: {
+      role: 'toolResult', toolName: 'delegate_agent', ...single,
+    } }], sessionId);
+    assert.deepEqual(restored.blocks.filter(block => block.type === 'toolPresentation').map(block => block.card), [cardFor('alpha')]);
     beginDelegationTurn(sessionId);
 
     requests.length = 0;

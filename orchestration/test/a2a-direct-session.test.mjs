@@ -41,6 +41,7 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
     return `http://127.0.0.1:${server.address().port}`;
   };
   const runtimeSessions = new Map();
+  const fixtureCard = { title: 'Worker report', lines: ['  Original output  '], link: { label: 'Open', url: 'https://example.invalid/report' } };
   const promptCounts = new Map();
   const heldPrompts = new Map();
   const promptWaiters = new Map();
@@ -89,6 +90,10 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
     promptCounts.set(req.body.message, (promptCounts.get(req.body.message) ?? 0) + 1);
     res.setHeader('Content-Type', 'text/event-stream');
     res.write(`data: ${JSON.stringify({ type: 'session_start', runId: req.body.runId, policy: readNodePolicy() })}\n\n`);
+    if (req.body.message === 'hello') {
+      res.write(`data: ${JSON.stringify({ type: 'tool_end', toolName: 'report', toolCallId: 'report-1',
+        result: 'done', presentations: [fixtureCard] })}\n\n`);
+    }
     res.write(`data: ${JSON.stringify({ type: 'text_delta', delta: `reply:${req.body.message}` })}\n\n`);
     if (req.body.message === 'delegate') {
       const response = await fetch(`${delegationGateway}/a2a/delegations/stream`, {
@@ -182,6 +187,8 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
   assert.equal(first.headers.get('x-a2a-session'), '1');
   const output = await first.text();
   assert.match(output, /reply:hello/);
+  assert.deepEqual(output.split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)))
+    .find(event => event.toolName === 'report')?.presentations, [fixtureCard]);
   assert.match(output, /"type":"done"/);
   const recorded = await store.readRun(session.sessionId, 'stable-run');
   assert.ok(recorded.taskId);
@@ -205,7 +212,8 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
   assert.equal(store.get(session.sessionId).turnCount, 1, 'Run replay must not increment usage');
   assert.equal(promptCounts.get('hello'), 1);
   const history = await (await fetch(`${ownerUrl}/api/sessions/${session.sessionId}/messages`)).json();
-  assert.deepEqual(history.map(entry => entry.content), ['hello', 'reply:hello']);
+  assert.deepEqual(history.map(entry => entry.content), ['hello', 'done', 'reply:hello']);
+  assert.deepEqual(history.find(entry => entry.role === 'toolResult')?.blocks.find(block => block.type === 'toolPresentation')?.card, fixtureCard);
   await directA2AClient(store).send(store.get(session.sessionId), 'legacy', 'legacy-run', Date.now() + 5000, readNodePolicy(), () => {});
   const legacyReplay = await request('/api/messages/send', { sessionId: session.sessionId, message: 'legacy', runId: 'legacy-run' });
   assert.match(await legacyReplay.text(), /reply:legacy/);
@@ -313,7 +321,11 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
       }),
     });
     nestedAttempt = nested.status;
-    res.type('text/event-stream').end('data: {"type":"text_delta","delta":"child result"}\n\ndata: {"type":"done"}\n\n');
+    res.type('text/event-stream').end([
+      { type: 'tool_end', toolName: 'report', presentations: [fixtureCard] },
+      { type: 'text_delta', delta: 'child result' },
+      { type: 'done' },
+    ].map(event => `data: ${JSON.stringify(event)}\n\n`).join(''));
   });
   workerApp.get('/sessions/:id/workspace', (_req, res) => res.json([]));
   workerApp.delete('/sessions/:id', (req, res) => { runtimeSessions.delete(req.params.id); res.json({ ok: true }); });
@@ -365,6 +377,10 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
   })) { /* Drain the actual SDK Task stream. */ }
   assert.equal(delegationAttempt.status, 200, delegationAttempt.output);
   assert.match(delegationAttempt.output, /child result/);
+  const delegatedResult = delegationAttempt.output.split('\n')
+    .filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)))
+    .find(event => event.type === 'tool_end' && event.toolName === 'report');
+  assert.deepEqual(delegatedResult?.presentations, [fixtureCard]);
   assert.equal(nestedAttempt, 403);
   assert.equal(targetStore.getTree(binding.contextId).length, 2);
   pendingRunnerDeletion = true;

@@ -455,9 +455,15 @@ export async function a2aTranscript(session: SessionRecord): Promise<Event[]> {
       }
       if (event.type === 'tool_end') {
         const content = typeof event.result === 'string' ? event.result : JSON.stringify(event.result ?? '');
+        const cards = Array.isArray(event.presentations) ? event.presentations.slice(0, 8) : [];
         append({
           role: 'toolResult', content, toolCallId: event.toolCallId, toolName: event.toolName, isError: event.isError,
-          blocks: [{ id: `${run.runId}-${history.length}-result`, type: 'text', text: content, contentIndex: 0 }],
+          blocks: [
+            { id: `${run.runId}-${history.length}-result`, type: 'text', text: content, contentIndex: 0 },
+            ...cards.map((card, index) => ({
+              id: `${run.runId}-${history.length}-card-${index}`, type: 'toolPresentation', card, contentIndex: index + 1,
+            })),
+          ],
         });
       }
     }

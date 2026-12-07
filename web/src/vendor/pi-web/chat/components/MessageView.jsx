@@ -1,3 +1,4 @@
+import { ToolResultCards } from "../../../../components/bot/pi-chat/ToolResultCards";
 import { platformFetch as fetch } from "../../../../components/bot/pi-chat/transport";
 import { NativeImg, NativeA } from "../../../../components/bot/pi-chat/Media";
 "use client";
@@ -233,8 +234,7 @@ export const MessageView = memo(function MessageView({ message, isStreaming, too
         return <AssistantMessageView message={message} isStreaming={isStreaming} toolResults={toolResults} toolClocks={toolClocks} modelNames={modelNames} cwd={cwd} onOpenFile={onOpenFile} onOpenSubagent={onOpenSubagent} showTimestamp={showTimestamp} prevTimestamp={prevTimestamp} sessionId={sessionId} entryId={entryId} searchBlock={searchBlock} writtenFiles={writtenFiles} turnDurationMs={turnDurationMs} onCompact={onCompact} isCompacting={isCompacting} compactError={compactError}/>;
     }
     if (message.role === "toolResult") {
-        // Rendered inline under its toolCall — skip standalone rendering if paired
-        return null;
+        return <ToolResultCards content={message.content ?? []}/>;
     }
     if (message.role === "custom") {
         if (message.customType === "compaction") {

@@ -43,6 +43,12 @@
 
 程式位置：[`tools/loader.ts`](../../container/runner/src/tools/loader.ts)、[`agent-config.ts`](../../container/runner/src/agent-config.ts)、[`session-manager.ts`](../../container/runner/src/session-manager.ts)。
 
+### 結果卡資料流
+
+- **格式共用，內容由工具決定。** Runner 驗證 `details.presentation` 後，將展示資料放進既有 `tool_end.presentations`。平台不判斷代理人或工具名稱，也不讓模型生成或轉抄卡片。[回傳格式與範例](../AGENT.md#自訂工具結果卡)
+- **委派回到父對話。** `delegate_agent` 和 `delegate_parallel` 收集子代理人已成功回傳的卡片，隨委派工具的最終結果帶回發起對話，每個工具結果最多八張。沿用既有委派權限；外部 A2A 只回傳純文字時，不會自動產生卡片。
+- **重新整理不重跑工具。** Web 即時顯示工具事件，重新整理從既有對話歷史讀取相同的 `toolPresentation` 區塊，不另建卡片儲存。
+
 ### 檔案規則
 
 - 上傳檔案的 MIME 由伺服器依副檔名決定，不採用用戶端宣告；執行檔類型直接拒絕（`415 FILE_TYPE_BLOCKED`）。

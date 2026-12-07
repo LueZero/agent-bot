@@ -87,7 +87,10 @@ function importOne(file) {
   if(rel==='lib/markdown.ts'){text=`import { remarkInteractive } from "${relative(out,path.join(bridge,'markdown'))}";\n`+text;text=text.replace('export const markdownRemarkPlugins: ReactMarkdownOptions["remarkPlugins"] = [','export const markdownRemarkPlugins: ReactMarkdownOptions["remarkPlugins"] = [remarkInteractive,');}
   if(rel==='components/ChatWindow.tsx'){
     text=`import { NativeArtifacts } from "${relative(out,path.join(bridge,'NativeArtifact'))}";\n`+text;
-    text=text.replace('for (let renderIdx = finalAssistantIdx + 1; renderIdx < endIdx; renderIdx++) {','if(finalAnswerMessage) rendered.push(<NativeArtifacts key={`artifacts-${messageKeys[groupStartIdx]}`} content={messages.slice(groupStartIdx, finalAssistantIdx+1).flatMap(m=>m.role==="toolResult"?m.content:[])}/>);\n                    for (let renderIdx = finalAssistantIdx + 1; renderIdx < endIdx; renderIdx++) {');
+    text=`import { ToolResultCards } from "${relative(out,path.join(bridge,'ToolResultCards'))}";\n`+text;
+    const tail='for (let renderIdx = finalAssistantIdx + 1; renderIdx < endIdx; renderIdx++) {';
+    if(!text.includes(tail))throw Error('Review tool result cards in completed turns');
+    text=text.replace(tail,'if(finalAnswerMessage) rendered.push(<NativeArtifacts key={`artifacts-${messageKeys[groupStartIdx]}`} content={messages.slice(groupStartIdx, finalAssistantIdx+1).flatMap(m=>m.role==="toolResult"?m.content:[])}/>);\n                    const presentationBlocks = messages.slice(groupStartIdx, finalAssistantIdx + 1).flatMap(m => m.role === "toolResult" ? (m.content ?? []).filter(block => block.type === "toolPresentation") : []);\n                    if (presentationBlocks.length) rendered.push(<ToolResultCards key={`cards-${messageKeys[groupStartIdx]}`} content={presentationBlocks}/>);\n                    '+tail);
   }
   if (rel === 'components/FileViewer.tsx') {
     text = `import { InteractiveFrame, isInteractivePath } from "${relative(out, path.join(bridge, 'InteractiveFrame'))}";\n` + text.replace('export function FileViewer(', 'function OriginalFileViewer(');
@@ -143,7 +146,12 @@ export function pruneWorkspaceSessionViews(ids: Set<string>) {
     text=text.replace(/new Map\b/g,'scopedMap').replace(/new Set\b/g,'scopedSet');
   }
   if (rel === 'hooks/useFontPreferences.ts' || rel === 'hooks/useChatAppearance.ts') text = text.replaceAll('document.documentElement.style', 'document.querySelector(".pi-chat")?.style');
-  if (rel === 'components/MessageView.tsx') text = text.replace('from "@earendil-works/pi-ai/utils/json-parse"', `from "${relative(out, path.join(bridge, 'json-parse.js'))}"`);
+  if (rel === 'components/MessageView.tsx') {
+    text = text.replace('from "@earendil-works/pi-ai/utils/json-parse"', `from "${relative(out, path.join(bridge, 'json-parse.js'))}"`);
+    const toolResult = /if \(message\.role === "toolResult"\) \{\s*(?:\/\/[^\n]*\s*)?return null;\s*\}/;
+    if(!toolResult.test(text))throw Error('Review tool result cards in streaming turns');
+    text = `import { ToolResultCards } from "${relative(out, path.join(bridge, 'ToolResultCards'))}";\n` + text.replace(toolResult, 'if (message.role === "toolResult") return <ToolResultCards content={message.content ?? []}/>;');
+  }
   if (file.endsWith('.tsx')) text = gateJsx(text, file, out);
   let compiled = ts.transpileModule(text, { fileName: file, compilerOptions: { jsx: ts.JsxEmit.Preserve, module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
   if (rel === 'hooks/useAgentSession.ts') {

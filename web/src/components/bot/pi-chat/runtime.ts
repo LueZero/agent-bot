@@ -60,7 +60,8 @@ function accept(run: Run, event: Row) {
     else if (type === 'tool_end') {
         const content = Array.isArray(event.result) ? event.result : [{ type: 'text', text: String(event.result ?? '') }];
         emit(run, { type: 'tool_execution_end', toolCallId: event.toolCallId, toolName: event.toolName, result: { content, details: event.details }, isError: event.isError === true });
-        emit(run, { type: 'message_end', message: { role: 'toolResult', toolCallId: event.toolCallId, toolName: event.toolName, content, isError: event.isError === true, timestamp: Date.now() } });
+        const cards = Array.isArray(event.presentations) ? event.presentations.slice(0, 8).map(card => ({ type: 'toolPresentation', card })) : [];
+        emit(run, { type: 'message_end', message: { role: 'toolResult', toolCallId: event.toolCallId, toolName: event.toolName, content: [...content, ...cards], isError: event.isError === true, timestamp: Date.now() } });
     }
     else if (type.startsWith('compaction_'))
         emit(run, event);

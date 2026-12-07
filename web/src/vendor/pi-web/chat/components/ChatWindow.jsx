@@ -1,6 +1,7 @@
 import { platformFetch as fetch } from "../../../../components/bot/pi-chat/transport";
 import { NativeA } from "../../../../components/bot/pi-chat/Media";
 import { NativeArtifacts } from "../../../../components/bot/pi-chat/NativeArtifact";
+import { ToolResultCards } from "../../../../components/bot/pi-chat/ToolResultCards";
 "use client";
 import { registerAbortHandler } from "../hooks/useKeyboardShortcuts";
 import { isHiddenRelation, SIDE_BOUNDARY_MESSAGE_TYPE } from "../lib/session-family";
@@ -1031,6 +1032,9 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                     }
                     if (finalAnswerMessage)
                         rendered.push(<NativeArtifacts key={`artifacts-${messageKeys[groupStartIdx]}`} content={messages.slice(groupStartIdx, finalAssistantIdx + 1).flatMap(m => m.role === "toolResult" ? m.content : [])}/>);
+                    const presentationBlocks = messages.slice(groupStartIdx, finalAssistantIdx + 1).flatMap(m => m.role === "toolResult" ? (m.content ?? []).filter(block => block.type === "toolPresentation") : []);
+                    if (presentationBlocks.length)
+                        rendered.push(<ToolResultCards key={`cards-${messageKeys[groupStartIdx]}`} content={presentationBlocks}/>);
                     for (let renderIdx = finalAssistantIdx + 1; renderIdx < endIdx; renderIdx++) {
                         rendered.push(renderMessage(renderIdx));
                     }

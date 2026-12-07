@@ -166,6 +166,27 @@ export default {
 
 載入失敗會記錄警告並略過該檔。Node 模組快取仍適用；同一路徑程式內容變更後若未重載，重啟 Runner。
 
+### 自訂工具結果卡
+
+`content` 是給模型的工具結果；若也要在 Web 顯示卡片，請另外回傳 `details.presentation`。例如工具完成報表後：
+
+```js
+return {
+  content: [{ type: 'text', text: '報表已完成。' }],
+  details: {
+    presentation: {
+      title: '報表已完成',
+      lines: ['統計期間：2026 年 11 月'],
+      link: { label: '開啟報表', url: 'https://reports.example.com/monthly' },
+    },
+  },
+};
+```
+
+- `title` 必填，最多 250 字元；`lines` 必填，可為空陣列，最多 24 行、每行最多 2000 字元。請只放可讓使用者看見的純文字，不要放憑證。
+- `link` 選填：`label` 最多 100 字元，`url` 最多 2048 字元，僅接受不含帳密的 HTTP(S) 網址。連結不合法時仍顯示文字；卡片不執行 POST 或核准等操作。
+- 不需註冊卡片或修改提示詞。直聊、單一委派與平行委派都用同一格式；沒有回傳此欄位的工具照常運作。[資料流與適用範圍](pi-agent-design/06-tools.md#結果卡資料流)
+
 ### 內建工具名稱（agent.json → tools 陣列）
 
 | 名稱 | 用途 |

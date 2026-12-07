@@ -3,6 +3,7 @@ import path from 'path';
 import { SessionManager as JsonlSessionManager } from '@earendil-works/pi-coding-agent';
 
 import { SESSIONS_DIR } from '../config.js';
+import { toolResultPresentations } from '../utils/tool-presentation.js';
 import type {
   HistoryContentBlock,
   HistoryRole,
@@ -74,6 +75,11 @@ export function projectSessionHistory(
     const entryId = String(entry.id ?? `${sessionId}-${sequence}`);
     const blocks = contentBlocks(message.content, entryId);
     const content = visibleText(blocks);
+    if (role === 'toolResult') {
+      for (const card of toolResultPresentations(message.details, Boolean(message.isError || message.details?.isError))) {
+        blocks.push({ id: `${entryId}:${blocks.length}`, type: 'toolPresentation', card, contentIndex: blocks.length });
+      }
+    }
     // Keep tool calls, thinking and tool results even when they have no text.
     if (blocks.length === 0 && content.trim() === '') continue;
 
