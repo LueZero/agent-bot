@@ -375,7 +375,7 @@ export function buildA2ARouter(
           description: agent.description,
           remote,
           ...(delegationCaller && agent.a2a?.skills?.length ? {
-            skills: agent.a2a.skills.map(({ id, name, description, tags }) => ({ id, name, description, tags })),
+            skills: agent.a2a.skills.map(({ id, name, description, tags, examples }) => ({ id, name, description, tags, examples })),
           } : {}),
           ...(!remote ? { endpoint: agent.endpoint } : {}),
         };

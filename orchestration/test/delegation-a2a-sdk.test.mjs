@@ -229,7 +229,7 @@ test('delegation directory lists configured remote aliases while peer discovery 
   const modules = await loadModules();
   const { issueDelegationCapability } = await import('../src/orchestrator/delegation-capability.ts');
   const local = { id: 'local-worker', name: 'Local worker', description: 'Local capability', endpoint: 'http://local-worker' };
-  const skill = { id: 'inspection', name: 'Inspection', description: 'Interpret measurements', tags: ['quality'] };
+  const skill = { id: 'inspection', name: 'Inspection', description: 'Interpret measurements', tags: ['quality'], examples: ['Explain a drift in the supplied readings.'] };
   const remote = {
     id: 'remote-alias',
     name: 'Remote specialist',

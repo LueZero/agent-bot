@@ -26,4 +26,5 @@ test('list and detail expose display metadata, not private runner configuration'
 
 test('a malformed catalog skill is rejected before it can break discovery for other agents', () => {
   assert.match(catalogError({ a2a: { skills: [null] } }), /a2a.skills/);
+  assert.match(catalogError({ a2a: { skills: [{ id: 'inspect', name: 'Inspect', description: 'Inspect readings.', examples: [{}] }] } }), /examples/);
 });

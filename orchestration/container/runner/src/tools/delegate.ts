@@ -35,6 +35,7 @@ function buildDelegationPrompt(taskPrompt: string): string {
 }
 
 const text = (msg: string) => [{ type: 'text' as const, text: msg }];
+const taskPromptDescription = 'Self-contained request for this target. Include the relevant original intent and confirmed details from this conversation (subject, time and timezone, observed symptom, evidence source and requested output). Do not invent missing details or include unrelated history.';
 
 async function* readDelegationEvents(response: Response): AsyncGenerator<Record<string, unknown>> {
   if (!response.body) throw new Error('Delegation response has no event stream');
@@ -324,7 +325,7 @@ export function makeDelegateAgentTool(
       toAgentId: Type.String({
         description: 'Exact target agent ID, including any project prefix returned by list_agents.',
       }),
-      prompt: Type.String({ description: 'Self-contained task instructions for the target agent.' }),
+      prompt: Type.String({ description: taskPromptDescription }),
       filePaths: Type.Optional(Type.Array(Type.String(), {
         description: 'Optional exact file paths relative to the current user shared file root.',
       })),
@@ -426,7 +427,7 @@ export function makeDelegateParallelTool(
         toAgentId: Type.String({
           description: 'Exact target agent ID returned by list_agents. Each task must use a different agent.',
         }),
-        prompt: Type.String({ description: 'Self-contained task instructions for this agent.' }),
+        prompt: Type.String({ description: taskPromptDescription }),
         filePaths: Type.Optional(Type.Array(Type.String(), {
           description: 'Optional exact file paths relative to the current user shared file root.',
         })),

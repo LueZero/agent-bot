@@ -17,7 +17,8 @@ import type { AgentDefinition } from '../types.js';
 const LOOPBACK = ['localhost', '127.0.0.1', '[::1]'];
 const skillText = z.string().trim().min(1);
 const directorySkills = z.array(z.object({
-  id: skillText, name: skillText, description: skillText, tags: z.array(skillText).optional(),
+  id: skillText, name: skillText, description: skillText,
+  tags: z.array(skillText).optional(), examples: z.array(skillText).optional(),
 }));
 
 /**
@@ -31,7 +32,7 @@ export function catalogError(def: Record<string, unknown>): string | undefined {
   const a2a = def.a2a as { cardUrl?: unknown; skills?: unknown } | undefined;
   const cardUrl = a2a?.cardUrl;
   if (a2a?.skills !== undefined && !directorySkills.safeParse(a2a.skills).success) {
-    return 'a2a.skills must be an array of skills with id, name, description and optional string tags';
+    return 'a2a.skills must contain id, name, description and optional arrays of non-empty strings for tags and examples';
   }
   if (def.endpoint !== undefined && cardUrl !== undefined) {
     return 'endpoint (local agent) and a2a.cardUrl (remote agent) are mutually exclusive';

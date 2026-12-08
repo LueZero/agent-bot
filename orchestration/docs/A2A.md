@@ -66,7 +66,7 @@ Catalog 是本機的代理人登錄及路由設定，每個目標擇一：
 
 Card skills 與內部 pi Skills 不自動互相匯出。skills 描述能力，呼叫仍是 A2A Message，由目標處理需求；Card 的 Agent `version` 與 interface 的 `protocolVersion` 各自表示不同版本。
 
-`list_agents` 透過 capability 查詢 `/a2a/agents`，取得依來源 `allowedTargets` 篩選的本機與已登錄遠端目標。目錄回傳基本描述與位置；來源 Catalog 有宣告 `a2a.skills` 時也回傳技能的 id、名稱、說明及 tags。查詢不連線探測每個 Runner 或模型，也不即時抓取遠端 Card；只有 Card URL 的遠端 alias 仍可依其描述選擇。服務身分查詢同一目錄時只列本機公開目標。外部自動發現見[外部代理人發現](ARCHITECTURE.md#外部代理人發現尚未實作)。
+`list_agents` 透過 capability 查詢 `/a2a/agents`，取得依來源 `allowedTargets` 篩選的本機與已登錄遠端目標。來源 Catalog 有宣告 `a2a.skills` 時，目錄回傳技能的 id、名稱、說明，以及選填的 `tags`、`examples`。說明宜交代可查的資料來源、適用時段、交付結果與限制；範例只放公開的典型問法，不放憑證、會員資料或執行指令。範例不是設備覆蓋清單，也不代表會員已獲授權。查詢不探測服務健康或即時抓取遠端 Card；沒有宣告技能的 alias 仍可依其描述選擇。服務身分查詢同一目錄時只列本機公開目標。外部自動發現見[外部代理人發現](ARCHITECTURE.md#外部代理人發現尚未實作)。
 
 ## 能力與擴充
 
@@ -87,6 +87,8 @@ Card skills 與內部 pi Skills 不自動互相匯出。skills 描述能力，�
 3. Client 取得目標 Card。宣告委派擴充時，A2A Message 的 metadata 帶委派 envelope；否則只送文字 Task。
 4. 平台目標驗證 envelope，以 delegated child 執行。child 沒有再次委派工具，有效 `delegate_status` 回報會立即結束本次執行。
 5. 來源處理 Task 狀態、交接結果及可交付檔案，再將工具結果交回父 Agent。
+
+多輪需求由協調者把原意與同一對話已確認的對象、時段（含時區）、現象、來源及交付要求整理成獨立子任務。平台傳送這段 `prompt` 和授權附件參照，不會自動把父對話歷史交給子代理人。
 
 平台目標的 `needs_confirmation` 可透過委派事件交接，父 Agent 向使用者確認後可重新委派並沿用 child；這是新 Run／Task，不是自動續接同一 Task。平台目標也可能在 A2A 狀態使用 `input-required`；若沒有先收到平台的委派結束事件，現行 Client 會將 `input-required` 或 `auth-required` 回報為錯誤。標準 A2A 外部目標的互動能力須另外驗證。
 
