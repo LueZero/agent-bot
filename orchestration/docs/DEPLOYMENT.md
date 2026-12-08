@@ -140,6 +140,7 @@ Windows Docker Desktop 使用 Linux containers；Linux Docker Engine 須支援 C
 ### 其他掛載與維護事項
 
 - B 若已由作業系統掛好 A 的分享，可改以 `SMB_HOST_PATH` 指向該目錄並使用一般 Compose；主機 Orchestrator 的 `FILE_ROOT` 也指向它。Windows 網路磁碟機須確認 Docker Engine 實際可讀，不能只以檔案總管看得到為準。
+- 若附件能上傳但 Runner 回 `FILE_NOT_FOUND`，比對執行中容器 `/agent-data` 的實際 Mount 與 Orchestrator 的 `FILE_ROOT`。不同目錄可有同名 `STORAGE_DOMAIN_ID`，只看名稱或健康檢查不足以驗證共享；以測試帳號上傳可丟棄的檔案，確認該 Runner 可讀到同一份內容。不要重建標記檔來掩蓋掛載差異。
 - `.env` 密碼含 `$` 或 `#` 時用單引號；帳密含逗號時採主機預先掛載。不要提交 `.env`，Docker 管理者仍可讀取 volume 掛載選項。
 - Docker 會沿用既有 volume；修改 SMB 來源或帳密後，須先停止使用它的容器再重建掛載定義，單純 restart 不會更新參數。
 - Runtime 檢查既有儲存識別與讀寫能力。檔案 API 與 Agent shell 的不同邊界見 [SECURITY.md](SECURITY.md#部署邊界)。Docker CIFS 掛載方式見 [Docker volumes](https://docs.docker.com/engine/storage/volumes/#create-cifssamba-volumes)。

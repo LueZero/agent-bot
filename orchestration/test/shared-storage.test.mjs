@@ -74,7 +74,7 @@ test('uploads and direct Agent output are visible across nodes without an index 
   assert.equal((await peer.listByUser('u1')).length, 2);
   assert.deepEqual(await fs.readdir(root), ['.agent-storage.json', 'u1']);
   assert.deepEqual((await fs.readdir(user)).sort(), ['reports', '資料.csv'].sort());
-  await assert.rejects(files.readFile(upload.fileId, 'u2'), { code: 'ENOENT' });
+  await assert.rejects(files.readFile(upload.fileId, 'u2'), { code: 'FILE_NOT_FOUND', status: 404 });
 });
 test('uploads reject collisions, validate paths, and never follow source or user links', async t => {
   const { root, files } = await fixture(t);

@@ -6,7 +6,7 @@ import type { UploadedFile } from '../types.js';
 import { resolveUploadType } from './file-policy.js';
 import {
   assertStorageRoot, fileIdForPath, pathForFileId, relativeFilePath, resolveStoragePath,
-  storageUserRoot, safeUserId, listStorageFiles, writeStorageFile, validateFileRef, StorageError,
+  storageUserRoot, safeUserId, listStorageFiles, writeStorageFile, validateFileRef, StorageError, resolveStoredFile,
   type FileReference, withStoragePathLock,
 } from './shared-storage.js';
 
@@ -43,9 +43,7 @@ export class FileService {
   async describePath(relativePath: string, userId: string, withHash = false): Promise<UploadedFile> {
     await this.ready;
     const relative = relativeFilePath(relativePath);
-    const absolute = await resolveStoragePath(this.root, this.storageDomainId, userId, relative);
-    const stat = await fs.stat(absolute);
-    if (!stat.isFile()) throw new StorageError('FILE_NOT_FOUND', 'Path is not a file', 404);
+    const { containerPath: absolute, stat } = await resolveStoredFile(this.root, this.storageDomainId, userId, relative);
     const record = this.record(userId, relative, stat.size, stat.mtimeMs);
     if (withHash) {
       const content = await fs.readFile(absolute);

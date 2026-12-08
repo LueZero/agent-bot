@@ -29,5 +29,5 @@ test('remote mapped identity resolves references under the signed storage owner'
   const files = await resolveFileReferences(FILE_ROOT, STORAGE_DOMAIN_ID, { storageDomainId: STORAGE_DOMAIN_ID, storageUserId: 'canonical-user' }, [ref]);
   assert.equal(files[0].containerPath, path.join(user, 'data.csv'));
   await assert.rejects(resolveFileReferences(FILE_ROOT, STORAGE_DOMAIN_ID, undefined, [ref]), { code: 'STORAGE_BINDING_REQUIRED' });
-  await assert.rejects(resolveFileReferences(FILE_ROOT, STORAGE_DOMAIN_ID, { storageDomainId: STORAGE_DOMAIN_ID, storageUserId: 'hashed-transport-owner' }, [ref]), { code: 'ENOENT' });
+  await assert.rejects(resolveFileReferences(FILE_ROOT, STORAGE_DOMAIN_ID, { storageDomainId: STORAGE_DOMAIN_ID, storageUserId: 'hashed-transport-owner' }, [ref]), { code: 'FILE_NOT_FOUND', status: 404 });
 });

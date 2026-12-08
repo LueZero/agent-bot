@@ -186,7 +186,7 @@ export function buildMessagesRouter(
         fileId: record.fileId, fileRef: record.fileRef!, containerPath: sharedContainerPath(record.storagePath),
         originalName: record.originalName, mimeType: record.mimeType,
       }));
-    } catch (error: any) { return res.status(error.status ?? 400).json({ code: error.code ?? 'ATTACHMENT_FAILED', error: error.message }); }
+    } catch (error: any) { return res.status(error.status ?? 400).json({ code: error.code ?? 'ATTACHMENT_FAILED', error: error.message, phase: 'admission' }); }
     if (targetSession.a2a) {
       if (modelOverride || (attachments.length && targetSession.a2a.storageDomainId !== STORAGE_DOMAIN_ID)) {
         return res.status(422).json({ code: 'A2A_INPUT_UNSUPPORTED', error: 'Target does not support this shared storage domain, or a model override was supplied' });
@@ -232,20 +232,20 @@ export function buildMessagesRouter(
     }
     const lifetime = requestLifecycle(res, deadlineAt);
 
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Run-Id', runId);
-    res.flushHeaders();
+    const beginStream = () => {
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Connection', 'keep-alive');
+      res.flushHeaders();
+    };
 
     const base = effectiveEndpoint;
     const headers = runnerAuthHeaders({
       'Content-Type': 'application/json',
       'X-Delegation-Capability': issueDelegationCapability({ sessionId, agentId: effectiveAgentId, userId, userAccount: getUserAccount(req), runId, deadlineAt }),
     });
-    const heartbeat = setInterval(() => {
-      if (!res.destroyed && !res.writableEnded) res.write(': heartbeat\n\n');
-    }, heartbeatMs(policy));
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
     let dispatched = false;
     try {
       // A cross-host Session without an A2A binding used the removed remoteOrchestrator routing.
@@ -264,9 +264,25 @@ export function buildMessagesRouter(
         return fetchWithHeaderTimeout(url, { method: 'POST', headers, body }, lifetime.signal, policy.connectTimeoutMs);
       };
       let response = await dispatch();
-      if (response.status === 404) {
+      for (let attempt = 0; !response.ok; attempt++) {
         dispatched = false;
-        await response.text();
+        const body = await response.text();
+        let rejection: { code?: string; error?: string; phase?: string } = {};
+        try {
+          const parsed = JSON.parse(body);
+          if (parsed && typeof parsed === 'object') rejection = parsed;
+        } catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+        // Only a missing Session is recoverable. A missing attachment must not replay the POST.
+        if (!(attempt === 0 && response.status === 404 && (rejection.code === 'SESSION_NOT_FOUND'
+          || (!rejection.code && rejection.error === 'Session not found')))) {
+          const legacyMissingFile = attachments.length > 0 && rejection.code === 'ENOENT';
+          const code = legacyMissingFile ? 'FILE_NOT_FOUND' : rejection.code ?? 'TARGET_ERROR';
+          const error = legacyMissingFile ? '執行端找不到指定附件，請重新選取或確認共用儲存掛載。' : rejection.error ?? `Runner rejected the request (HTTP ${response.status})`;
+          eventLog.error('prompt:rejected', `${sessionId}/${runId} ${code} HTTP ${response.status}`);
+          res.status(legacyMissingFile ? 404 : response.status).json({ code, error, sessionId, runId,
+            ...(rejection.phase === 'admission' ? { phase: 'admission' } : {}) });
+          return;
+        }
         const recovery = await fetchWithHeaderTimeout(`${base}/sessions`, {
           method: 'POST', headers,
           body: JSON.stringify({ sessionId, userId, mode: 'direct' }),
@@ -276,7 +292,10 @@ export function buildMessagesRouter(
         eventLog.heal(sessionId, 'local');
         response = await dispatch();
       }
-      if (!response.ok) dispatched = false;
+      beginStream();
+      heartbeat = setInterval(() => {
+        if (!res.destroyed && !res.writableEnded) res.write(': heartbeat\n\n');
+      }, heartbeatMs(policy));
       await pipeSSE(response, sessionId, res, sessionStore, req, effectiveAgentId);
       dispatched = false;
     } catch (error) {
@@ -308,6 +327,7 @@ export function buildMessagesRouter(
           .catch(recordError => eventLog.error('run:record', `${sessionId}/${runId}: ${String(recordError)}`));
       }
       if (!res.destroyed && !res.writableEnded) {
+        if (!res.headersSent) beginStream();
         res.write(`data: ${JSON.stringify({ type: 'error', code, message, sessionId, runId, stopConfirmed })}\n\n`);
       }
     } finally {

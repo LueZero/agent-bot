@@ -52,14 +52,16 @@ test('direct chat EOF, disconnect, and 404 recovery all use controlled cancellat
   runner.use(express.json());
   runner.post('/sessions/:id/prompt/stream', (req, res) => {
     prompts.push(req.body.runId);
-    if (mode === 'recovery') { res.status(404).end(); return; }
-    if (mode === 'retry-recovery' && retryCalls++ === 0) { res.status(404).end(); return; }
+    if (mode === 'missing-file') { res.status(404).json({ error: 'Attachment not found', code: 'FILE_NOT_FOUND' }); return; }
+    if (mode === 'recovery') { res.status(404).json({ error: 'Session not found' }); return; }
+    if (mode === 'retry-recovery' && retryCalls++ === 0) { res.status(404).json({ error: 'Session not found' }); return; }
     res.set('Content-Type', 'text/event-stream');
     res.write('data: {"type":"text_delta","delta":"working"}\n\n');
     reached?.();
     if (mode === 'eof') res.end();
   });
   runner.post('/sessions', (_req, res) => {
+    if (mode === 'missing-file') { res.status(500).end(); return; }
     reached?.();
     if (mode === 'retry-recovery') res.json({ ok: true });
   });
@@ -77,6 +79,14 @@ test('direct chat EOF, disconnect, and 404 recovery all use controlled cancellat
     const send = (runId, signal, deadlineAt = Date.now() + 1000) => fetch(`${base}/api/messages/send`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sessionId: 'direct', message: 'task', runId, deadlineAt }), signal,
+    });
+    await t.test('a missing attachment refuses admission over HTTP without healing or cancelling a Session', async () => {
+      mode = 'missing-file';
+      const response = await send('missing-file-run');
+      assert.equal(response.status, 404);
+      assert.equal((await response.json()).code, 'FILE_NOT_FOUND');
+      assert.deepEqual(prompts, ['missing-file-run']);
+      assert.deepEqual(aborts, []);
     });
     await t.test('EOF is visible as an error and aborts the exact run', async () => {
       mode = 'eof';

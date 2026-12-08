@@ -386,8 +386,11 @@ async function dispatchNative(input: RequestInfo | URL, init: RequestInit = {}):
         throw new ApiError('此工作區能力尚未由部署開放', 501, 'CAPABILITY_UNAVAILABLE');
     }
     catch (error) {
-        const value = error instanceof ApiError ? error : new ApiError(error instanceof Error ? error.message : String(error), 500), uncertain = value.status >= 500 && parts[1] === 'agent' && !!activeRun(context.userId, decodeURIComponent(parts[2] ?? ''));
-        const response = json({ error: value.message, code: uncertain ? 'RUN_OUTCOME_UNKNOWN' : value.code ?? 'prompt_rejected', ...(uncertain ? {} : { accepted: false }), reason: 'request-denied' }, value.status);
+        const value = error instanceof ApiError ? error : new ApiError(error instanceof Error ? error.message : String(error), 500);
+        const uncertain = (value.status >= 500 || value.code === 'RUN_ALREADY_EXISTS') && parts[1] === 'agent' && !!activeRun(context.userId, decodeURIComponent(parts[2] ?? ''));
+        const rejectedPrompt = body.type === 'prompt' && !uncertain;
+        const response = json({ error: value.message, code: uncertain ? 'RUN_OUTCOME_UNKNOWN' : rejectedPrompt ? 'prompt_rejected' : value.code ?? 'prompt_rejected',
+            ...(rejectedPrompt && value.code ? { platformCode: value.code } : {}), ...(uncertain ? {} : { accepted: false }), reason: 'request-denied' }, value.status);
         if (value.status === 429 && value.retryAfter) response.headers.set('Retry-After', value.retryAfter);
         return response;
     }

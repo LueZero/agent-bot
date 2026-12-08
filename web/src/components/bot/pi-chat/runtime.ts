@@ -1,5 +1,6 @@
 import { openMessageStream } from '../../../lib/message-stream';
 import { getStorage, STORAGE_KEYS } from '../../../lib/storage';
+import { parseExecutionBudgets, type ClientExecutionBudgets } from '../../../lib/api';
 import { core, coreJson, ApiError, workspaceContext, type Row, type WorkspaceContext } from './context';
 type Listener = (event: Row) => void;
 interface Run {
@@ -14,6 +15,8 @@ interface Run {
     blocks: Map<string, number>;
     timer?: ReturnType<typeof setTimeout>;
     polling?: boolean;
+    retryDelay?: number;
+    budgets?: ClientExecutionBudgets;
     ended?: boolean;
     journalKey: string;
 }
@@ -72,36 +75,76 @@ function accept(run: Run, event: Row) {
     else if (type === 'error')
         emit(run, { type: 'prompt_error', errorMessage: event.message ?? event.errorMessage ?? 'Agent request failed' });
 }
+function retireRun(run: Run) {
+    run.ended = true;
+    clearTimeout(run.timer);
+    const name = key(run.context.userId, run.record.id);
+    if (runs.get(name) === run) runs.delete(name);
+    // Another tab may already have journaled a newer Run for this Session.
+    if (savedRunId(run.context, run.record) === run.runId) localStorage.removeItem(run.journalKey);
+}
+function settleRun(run: Run, data: Row) {
+    if (run.ended) return;
+    retireRun(run);
+    run.status = data.status;
+    endMessage(run);
+    if (data.status === 'error' && data.errorCode !== 'CANCELLED')
+        emit(run, { type: 'prompt_error', errorMessage: data.errorMessage ?? data.errorCode ?? 'Agent failed' });
+    const aborted = data.errorCode === 'CANCELLED';
+    emit(run, { type: 'agent_end' });
+    emit(run, { type: 'prompt_done', aborted });
+    emit(run, { type: 'agent_settled', aborted });
+}
+const runtimePath = (record: Row) => `/api/sessions/${encodeURIComponent(record.platformSessionId)}/runtime?agentId=${encodeURIComponent(record.platformAgentId)}`;
+async function readBudgets(token?: string) {
+    const policy = await coreJson('/api/runtime-policy', { signal: AbortSignal.timeout(5000) }, token);
+    return parseExecutionBudgets(policy.client);
+}
 async function finishFromStatus(run: Run) {
     if (run.ended || run.polling)
         return;
     clearTimeout(run.timer);
     run.polling = true;
     try {
-        const response = await core(`/api/sessions/${encodeURIComponent(run.record.platformSessionId)}/runs/${encodeURIComponent(run.runId)}?agentId=${encodeURIComponent(run.record.platformAgentId)}`, {}, run.token);
-        const data = await response.json();
+        const budgets = run.budgets ??= await readBudgets(run.token);
+        if (run.ended) return;
+        const response = await core(`/api/sessions/${encodeURIComponent(run.record.platformSessionId)}/runs/${encodeURIComponent(run.runId)}?agentId=${encodeURIComponent(run.record.platformAgentId)}`, { cache: 'no-store', signal: AbortSignal.timeout(budgets.controlTimeoutMs) }, run.token);
         if (run.ended)
             return;
-        if (!response.ok || !['done', 'error'].includes(data.status)) {
-            run.status = ['running', 'cancelling'].includes(data.status) ? data.status : 'unknown';
-            throw Error('Awaiting confirmed outcome');
+        if (response.status === 404) {
+            const snapshotResponse = await core(runtimePath(run.record), { cache: 'no-store', signal: AbortSignal.timeout(budgets.controlTimeoutMs) }, run.token);
+            const snapshot = snapshotResponse.ok ? await snapshotResponse.json() : null;
+            if (run.ended) return;
+            const owned = snapshot?.sessionId === run.record.platformSessionId && snapshot?.agentId === run.record.platformAgentId;
+            const idle = owned && snapshot.state === 'idle' && snapshot.activeRun === null;
+            const replaced = owned && ['running', 'cancelling'].includes(snapshot.state) && typeof snapshot.activeRun?.runId === 'string' && snapshot.activeRun.runId !== run.runId;
+            if (idle || replaced || [401, 403, 404, 410].includes(snapshotResponse.status)) {
+                const reason = idle ? '已確認此對話目前閒置，但查不到上一筆執行結果。'
+                    : replaced ? '此對話已有另一筆工作，查不到上一筆執行結果。' : '此對話已不存在或目前無法存取，無法確認執行結果。';
+                settleRun(run, { status: 'error', errorMessage: reason });
+                if (workspaceContext().userId === run.context.userId) {
+                    run.context.notify(reason);
+                    if (replaced) observeRun(run.context, run.record, snapshot);
+                }
+                return;
+            }
         }
-        run.ended = true;
+        if (!response.ok) throw new ApiError('Run state unavailable', response.status);
+        const data = await response.json();
+        if (run.ended) return;
+        if (['done', 'error'].includes(data.status)) return settleRun(run, data);
+        if (!['running', 'cancelling'].includes(data.status)) throw Error('Unconfirmed Run state');
         run.status = data.status;
-        endMessage(run);
-        localStorage.removeItem(run.journalKey);
-        runs.delete(key(run.context.userId, run.record.id));
-        if (data.status === 'error' && data.errorCode !== 'CANCELLED')
-            emit(run, { type: 'prompt_error', errorMessage: data.errorMessage ?? data.errorCode ?? 'Agent failed' });
-        emit(run, { type: 'agent_end' });
-        emit(run, { type: 'prompt_done', aborted: data.errorCode === 'CANCELLED' });
-        emit(run, { type: 'agent_settled', aborted: data.errorCode === 'CANCELLED' });
+        run.retryDelay = 2000;
     }
     catch {
-        if (!run.ended)
-            run.timer = setTimeout(() => void finishFromStatus(run), 2000);
+        run.status = 'unknown';
+        run.retryDelay = Math.min((run.retryDelay ?? 1000) * 2, 30000);
     }
-    finally { run.polling = false; }
+    finally {
+        run.polling = false;
+        if (!run.ended) run.timer = setTimeout(() => void finishFromStatus(run), run.retryDelay);
+    }
 }
 export function activeRun(user: string, id: string) { return runs.get(key(user, id)); }
 /** Adopt only an identity confirmed by the server. Never resubmit its prompt or
@@ -118,8 +161,8 @@ export function observeRun(context: WorkspaceContext, record: Row, snapshot: Row
     }
     return run;
 }
-export async function runtimeSnapshot(context: WorkspaceContext, record: Row) {
-    const value = await coreJson(`/api/sessions/${encodeURIComponent(record.platformSessionId)}/runtime?agentId=${encodeURIComponent(record.platformAgentId)}`, undefined, context.token).catch(error => {
+export async function runtimeSnapshot(context: WorkspaceContext, record: Row, signal?: AbortSignal) {
+    const value = await coreJson(runtimePath(record), { signal }, context.token).catch(error => {
         if (error instanceof ApiError && [401, 403, 404, 410].includes(error.status)) throw error;
         return { state: 'unknown', availability: 'unavailable', controls: {}, capabilities: { resolved: false, tools: [] }, queues: { supported: false } };
     });
@@ -133,20 +176,28 @@ export async function runtimeSnapshot(context: WorkspaceContext, record: Row) {
     }
     return value;
 }
+function savedRunId(context: WorkspaceContext, record: Row): string | undefined {
+    const storageKey = journalKey(context.userId, record.id), raw = localStorage.getItem(storageKey);
+    if (raw === null) return;
+    try {
+        const saved = JSON.parse(raw);
+        if (typeof saved?.runId === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(saved.runId)
+            && saved.sessionId === record.platformSessionId && saved.agentId === record.platformAgentId) return saved.runId;
+    } catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+    if (localStorage.getItem(storageKey) === raw) localStorage.removeItem(storageKey);
+    if (workspaceContext().userId === context.userId) context.notify('本機執行紀錄無效，請以此對話的伺服器狀態為準。');
+}
 export function restoreRun(context: WorkspaceContext, record: Row) {
     const name = key(context.userId, record.id);
     let run = runs.get(name);
     if (run)
         return run;
-    try {
-        const saved = JSON.parse(localStorage.getItem(journalKey(context.userId, record.id)) ?? 'null');
-        if (saved?.runId) {
-            run = { record, context, runId: saved.runId, token: context.token || getStorage(STORAGE_KEYS.memberToken), status: 'unknown', abort: new AbortController(), listeners: new Set(), message: null, blocks: new Map(), journalKey: journalKey(context.userId, record.id) };
-            runs.set(name, run);
-            void finishFromStatus(run);
-        }
+    const runId = savedRunId(context, record);
+    if (runId) {
+        run = { record, context, runId, token: context.token || getStorage(STORAGE_KEYS.memberToken), status: 'unknown', abort: new AbortController(), listeners: new Set(), message: null, blocks: new Map(), journalKey: journalKey(context.userId, record.id) };
+        runs.set(name, run);
+        void finishFromStatus(run);
     }
-    catch { }
     return run;
 }
 export async function waitForRun(context: WorkspaceContext, id: string) { const deadline = Date.now() + 10 * 60 * 1000; while (activeRun(context.userId, id)) {
@@ -158,18 +209,7 @@ export function subscribeRun(context: WorkspaceContext, record: Row, listener: L
     const name = key(context.userId, record.id), group = subscribers.get(name) ?? new Set();
     subscribers.set(name, group);
     group.add(listener);
-    let run = runs.get(name);
-    if (!run) {
-        try {
-            const saved = JSON.parse(localStorage.getItem(journalKey(context.userId, record.id)) ?? 'null');
-            if (saved?.runId) {
-                run = { record, context, runId: saved.runId, token: context.token || getStorage(STORAGE_KEYS.memberToken), status: 'unknown', abort: new AbortController(), listeners: new Set(), message: null, blocks: new Map(), journalKey: journalKey(context.userId, record.id) };
-                runs.set(name, run);
-                void finishFromStatus(run);
-            }
-        }
-        catch { }
-    }
+    const run = restoreRun(context, record);
     listener({ type: 'connected', isStreaming: !!run, pendingExtensionUiIds: [] });
     if (run?.message)
         listener({ type: 'message_start', message: structuredClone(run.message) });
@@ -185,30 +225,26 @@ export async function startRun(context: WorkspaceContext, record: Row, text: str
     const snapshot = await runtimeSnapshot(context, record);
     if (!snapshot.controls?.[kind === 'compaction' ? 'compact' : 'prompt'])
         throw new ApiError(snapshot.state === 'unknown' ? '執行狀態尚未確認，請稍後再試。' : '此對話已有工作執行中。', 409, 'SESSION_BUSY');
-    const policy = await coreJson('/api/runtime-policy', undefined, context.token);
+    const budgets = await readBudgets(context.token);
     if (workspaceContext().userId !== context.userId)
         throw new DOMException('Workspace changed', 'AbortError');
     if (runs.has(name) || localStorage.getItem(journalKey(context.userId, record.id)))
         throw new ApiError('Existing Run is active or awaiting confirmation', 409, 'SESSION_BUSY');
-    const run: Run = { record, context, token: context.token || getStorage(STORAGE_KEYS.memberToken) || getStorage(STORAGE_KEYS.apiKey, 'dev-key'), runId: crypto.randomUUID(), status: 'running', abort: new AbortController(), listeners: new Set(), message: null, blocks: new Map(), journalKey: journalKey(context.userId, record.id) };
+    const run: Run = { record, context, budgets, token: context.token || getStorage(STORAGE_KEYS.memberToken) || getStorage(STORAGE_KEYS.apiKey, 'dev-key'), runId: crypto.randomUUID(), status: 'running', abort: new AbortController(), listeners: new Set(), message: null, blocks: new Map(), journalKey: journalKey(context.userId, record.id) };
     runs.set(name, run);
     localStorage.setItem(run.journalKey, JSON.stringify({ runId: run.runId, agentId: record.platformAgentId, sessionId: record.platformSessionId }));
-    emit(run, { type: 'agent_start' });
     try {
         const payload = { sessionId: record.platformSessionId, agentId: record.platformAgentId, runId: run.runId, ...(kind === 'compaction' ? { customInstructions: text || undefined } : { message: text, fileRefs: refs.length ? refs : undefined }) };
         const response = await openMessageStream('/api/orchestration/api/messages/' + (kind === 'compaction' ? 'compact' : 'send'), { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + run.token }, body: JSON.stringify(payload), signal: run.abort.signal });
         if (!response.ok) {
             const data = await response.json().catch(() => ({}));
-            if (response.status < 500) {
-                run.ended = true;
-                runs.delete(name);
-                localStorage.removeItem(run.journalKey);
-                emit(run, { type: 'agent_end' });
-                emit(run, { type: 'prompt_done', aborted: true });
+            if (data.code !== 'RUN_ALREADY_EXISTS' && (response.status < 500 || data.phase === 'admission')) {
+                retireRun(run);
             }
             throw new ApiError(data.error ?? 'Agent refused request', response.status, data.code);
         }
-        void pump(run, response, policy.client.controlTimeoutMs);
+        emit(run, { type: 'agent_start' });
+        void pump(run, response, budgets.controlTimeoutMs);
         return run;
     }
     catch (error) {
@@ -256,14 +292,17 @@ async function pump(run: Run, response: Response, timeout: number) {
 export async function controlRun(context: WorkspaceContext, record: Row, action: string, text?: string) {
     if (record.platformReadOnly)
         throw new ApiError('Delegated sessions are read-only', 403);
-    const snapshot = await runtimeSnapshot(context, record);
+    const intendedRun = activeRun(context.userId, record.id);
+    const budgets = intendedRun?.budgets ?? await readBudgets(context.token);
+    const snapshot = await runtimeSnapshot(context, record, AbortSignal.timeout(budgets.controlTimeoutMs));
     const run = runs.get(key(context.userId, record.id));
     const allowed = action === 'follow-up' ? 'followUp' : action;
     if (!snapshot.controls?.[allowed]) throw new ApiError('目前執行狀態不允許此操作', 409, 'RUN_NOT_ACTIVE');
     if (!run)
         throw new ApiError('No confirmed active Run', 409);
-    if (snapshot.activeRun?.runId !== run.runId) throw new ApiError('執行狀態已變更，請等待重新確認。', 409, 'RUN_NOT_ACTIVE');
-    const response = await core('/api/messages/' + action, { method: 'POST', body: JSON.stringify({ sessionId: record.platformSessionId, agentId: record.platformAgentId, runId: run.runId, message: text, text, reason: 'user_abort' }) }, run.token);
+    if ((intendedRun && intendedRun !== run) || snapshot.activeRun?.runId !== run.runId)
+        throw new ApiError('執行狀態已變更，請等待重新確認。', 409, 'RUN_NOT_ACTIVE');
+    const response = await core('/api/messages/' + action, { method: 'POST', signal: AbortSignal.timeout(action === 'abort' ? budgets.abortTimeoutMs : budgets.controlTimeoutMs), body: JSON.stringify({ sessionId: record.platformSessionId, agentId: record.platformAgentId, runId: run.runId, message: text, text, reason: 'user_abort' }) }, run.token);
     const data = await response.json();
     if (!response.ok && response.status !== 202)
         throw new ApiError(data.error ?? 'Run control rejected', response.status);

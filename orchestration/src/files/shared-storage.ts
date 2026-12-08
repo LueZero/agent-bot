@@ -139,6 +139,18 @@ export async function writeStorageFile(root: string, domain: string, userId: str
   });
 }
 export interface StoredFile { relativePath: string; size: number; modifiedAt: number }
+export async function resolveStoredFile(root: string, domain: string, userId: string, relativePath: string) {
+  try {
+    const containerPath = await resolveStoragePath(root, domain, userId, relativePath);
+    const stat = await fs.stat(containerPath);
+    if (!stat.isFile()) throw new StorageError('FILE_NOT_FOUND', 'Attachment is not a file', 404);
+    return { containerPath, stat };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT')
+      throw new StorageError('FILE_NOT_FOUND', '找不到指定檔案，請重新選取或上傳；若仍找不到，請確認共用儲存掛載。', 404);
+    throw error;
+  }
+}
 export async function listStorageFiles(root: string, domain: string, userId: string): Promise<StoredFile[]> {
   const directory = await storageUserRoot(root, domain, userId);
   const results: StoredFile[] = [];
@@ -162,8 +174,7 @@ export async function resolveFileReferences(root: string, domain: string, bindin
   if (!binding || binding.storageDomainId !== domain) throw new StorageError('STORAGE_BINDING_REQUIRED', 'An authenticated storage binding is required', 403);
   return Promise.all(values.map(async value => {
     const fileRef = validateFileRef(value, domain);
-    const containerPath = await resolveStoragePath(root, domain, binding.storageUserId, fileRef.relativePath);
-    if (!(await fs.stat(containerPath)).isFile()) throw new StorageError('FILE_NOT_FOUND', 'Attachment is not a file', 404);
+    const { containerPath } = await resolveStoredFile(root, domain, binding.storageUserId, fileRef.relativePath);
     return { fileRef, fileId: fileIdForPath(fileRef.relativePath, domain), containerPath,
       originalName: path.posix.basename(fileRef.relativePath), mimeType: 'application/octet-stream' };
   }));

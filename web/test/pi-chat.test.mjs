@@ -62,6 +62,7 @@ async function mount(t, options = {}) {
   Object.defineProperty(w, 'crypto', { value: webcrypto });
   w.testMember = { id: options.userId ?? 'alice', username: 'Alice', display_name:'Alice', auth_source:options.manual?'manual':'ad', is_admin: false, permissions: options.canSchedule?[{canSchedule:true,groupFolder:'main'}]:[] };
   w.localStorage.setItem('token', 'test-user-token'); w.localStorage.setItem('chat_agent_id', 'main'); w.localStorage.setItem('chat_session_id', 'session-1');
+  if (options.savedRun) w.localStorage.setItem('pi-chat:run:alice:bWFpbg.session-1', JSON.stringify({ runId: options.savedRun, agentId: 'main', sessionId: 'session-1' }));
   if(options.mobile)Object.defineProperty(w,'innerWidth',{value:390});
   w.matchMedia = media => ({ matches:options.mobile&&(/max-width/.test(media)||/pointer: coarse/.test(media))||false, media, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} });
   w.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
@@ -121,6 +122,7 @@ async function mount(t, options = {}) {
     if (path === '/api/messages/compact') return new Response([{ type: 'compaction_start' }, { type: 'compaction_end', tokensBefore: 2000, tokensAfter: 500, summary: '保留任務摘要' }, { type: 'done' }].map(event => 'data: ' + JSON.stringify(event) + '\n\n').join(''), { headers: { 'Content-Type': 'text/event-stream' } });
     if (path === '/api/messages/send') {
       const body = JSON.parse(init.body);
+      if (options.rejectAttachment) return json({ code: 'FILE_NOT_FOUND', error: '執行端找不到指定附件' }, 404);
       if(options.hold)activeRunId=body.runId;
       history.push({ id: 'user-2', role: 'user', content: body.message, timestamp: '2026-11-30T00:00:02Z' });
       if (options.presentations) history.push({
@@ -143,6 +145,7 @@ async function mount(t, options = {}) {
       return new Response(events.map(event => 'data: ' + JSON.stringify(event) + '\n\n').join(''), { headers: { 'Content-Type': 'text/event-stream' } });
     }
     if (path === '/api/messages/abort') {stopped=true;return json({ stopped: true })}
+    if (options.savedRun && path.endsWith('/runs/' + options.savedRun)) return json({error:'Run not found'}, 404);
     if (path.includes('/runs/')) return json({ status: (options.hold||options.serverRunning)&&!stopped?'running':stopped?'error':'done', ...(stopped?{errorCode:'CANCELLED'}:{}) });
     if (path === '/api/files/upload') {
       if (options.failUpload) return json({ error: '儲存服務無法寫入' }, 503);
@@ -202,6 +205,55 @@ test('server-discovered Run can be observed and stopped without replaying a prom
   assert.equal(f.calls.find(call => call.path === '/api/messages/abort').body.runId, 'server-run-1');
   assert.equal(f.calls.filter(call => call.path === '/api/messages/send').length, 0);
   assert.ok(f.calls.some(call => call.path === '/api/sessions/runtime')); assert.deepEqual(f.errors, []);
+});
+
+test('a saved but missing Run stops polling only after its own Session confirms idle', async t => {
+  const f = await mount(t, { savedRun: 'lost-run' });
+  const journal = 'pi-chat:run:alice:bWFpbg.session-1';
+  await until(() => f.w.localStorage.getItem(journal) === null, 'orphan Run released');
+  const command = type => f.w.testPlatformFetch('/pi-native-api/agent/bWFpbg.session-1', { method:'POST', body:JSON.stringify({type}) });
+  assert.equal((await (await command('get_state')).json()).data.isStreaming, false);
+  assert.equal(f.calls.filter(c=>c.path.endsWith('/runs/lost-run')).length, 1);
+  assert.equal(f.calls.some(c=>['/api/messages/send','/api/messages/abort'].includes(c.path)), false);
+  await send(f, '手動開始下一則訊息');
+  await until(() => f.calls.some(c=>c.path==='/api/messages/send'), 'composer unlocked');
+});
+
+test('a missing journal never unlocks an unknown Session or hides a different active Run', async t => {
+  const id = 'pi-chat:run:alice:bWFpbg.session-1';
+  const unknown = await mount(t, { savedRun:'lost-run', unknown:true });
+  const command = (f, body) => f.w.testPlatformFetch('/pi-native-api/agent/bWFpbg.session-1', { method:'POST', body:JSON.stringify(body) });
+  assert.equal((await command(unknown, {type:'prompt', message:'do not submit'})).status,409);
+  assert.equal(JSON.parse(unknown.w.localStorage.getItem(id)).runId,'lost-run');
+  const newer = await mount(t, { savedRun:'lost-run', serverRunning:true });
+  await until(() => JSON.parse(newer.w.localStorage.getItem(id))?.runId === 'server-run-1', 'adopt actual Run');
+  assert.equal(newer.calls.some(c=>c.path==='/api/messages/abort'||c.path==='/api/messages/send'),false);
+  await command(newer, {type:'abort'});
+  assert.deepEqual(newer.calls.filter(c=>c.path==='/api/messages/abort').map(c=>c.body.runId),['server-run-1']);
+});
+
+test('a Run missing from history but still holding the live lock remains stoppable', async t => {
+  const f = await mount(t, { savedRun:'server-run-1', serverRunning:true });
+  const journal = 'pi-chat:run:alice:bWFpbg.session-1';
+  await until(() => f.calls.some(c=>c.path.endsWith('/runs/server-run-1')), 'missing history read');
+  assert.equal(JSON.parse(f.w.localStorage.getItem(journal)).runId,'server-run-1');
+  const stop = [...f.w.document.querySelectorAll('button')].find(button => button.textContent.trim() === '停止');
+  assert.ok(stop); stop.click();
+  await until(() => f.w.localStorage.getItem(journal) === null, 'confirmed idle after manual stop');
+  assert.deepEqual(f.calls.filter(c=>c.path==='/api/messages/abort').map(c=>c.body.runId),['server-run-1']);
+  assert.equal(f.calls.some(c=>c.path==='/api/messages/send'), false);
+});
+
+test('Runner attachment rejection restores the draft without polling or resending', async t => {
+  const f = await mount(t, { rejectAttachment: true });
+  const prompt = '請分析 @plot.png 的內容';
+  await send(f, prompt);
+  await until(() => f.w.document.body.textContent.includes('執行端找不到指定附件'), 'original rejection shown')
+    .catch(error => { throw Error(`${error.message}; requests: ${f.calls.map(c=>c.path).slice(-16)}; UI: ${f.w.document.body.textContent.slice(-900)}; errors: ${f.errors}`); });
+  assert.equal(f.w.document.querySelector('.chat-input-textarea').value, prompt);
+  assert.equal(f.w.localStorage.getItem('pi-chat:run:alice:bWFpbg.session-1'),null);
+  assert.equal(f.calls.filter(c=>c.path==='/api/messages/send').length,1);
+  assert.equal(f.calls.some(c=>c.path.includes('/runs/')||c.path==='/api/messages/abort'),false);
 });
 
 test('actual tools, schemas and pending user controls come from the runtime snapshot', async t => {
