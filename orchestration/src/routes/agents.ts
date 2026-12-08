@@ -10,15 +10,22 @@
 
 import { Router } from 'express';
 import type { AgentRegistry } from '../orchestrator/agent-registry.js';
+import type { AgentDefinition } from '../types.js';
+import { isAdmin } from '../middleware/auth.js';
 import { runnerAuthHeaders } from '../utils/runner-auth.js';
 import { readNodePolicy } from '../orchestrator/execution-policy.js';
+
+function agentSummary({ id, name, description, provider, model, thinkingLevel, contextWindow, endpoint }: AgentDefinition, admin: boolean) {
+  return { id, name, description, provider, model, thinkingLevel, contextWindow, ...(admin && { endpoint }) };
+}
 
 export function buildAgentsRouter(agentRegistry: AgentRegistry) {
   const router = Router();
 
   // 列出所有代理人
-  router.get('/', (_req, res) => {
-    res.json(agentRegistry.list());
+  router.get('/', (req, res) => {
+    const admin = isAdmin(req);
+    res.json(agentRegistry.list().map(agent => agentSummary(agent, admin)));
   });
 
   // 列出執行中容器（需要 ContainerPool；這裡透過 app 注入）
@@ -68,7 +75,7 @@ export function buildAgentsRouter(agentRegistry: AgentRegistry) {
   router.get('/:id', (req, res) => {
     const agent = agentRegistry.get(req.params.id);
     if (!agent) return res.status(404).json({ error: 'Agent not found' });
-    res.json(agent);
+    res.json(agentSummary(agent, isAdmin(req)));
   });
 
   return router;

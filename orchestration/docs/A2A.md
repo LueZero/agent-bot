@@ -66,7 +66,7 @@ Catalog 是本機的代理人登錄及路由設定，每個目標擇一：
 
 Card skills 與內部 pi Skills 不自動互相匯出。skills 描述能力，呼叫仍是 A2A Message，由目標處理需求；Card 的 Agent `version` 與 interface 的 `protocolVersion` 各自表示不同版本。
 
-`list_agents` 透過 capability 查詢 `/a2a/agents`，取得依來源 `allowedTargets` 篩選的本機與已登錄遠端目標，回傳基本描述與位置，不彙整遠端 Card skills，也不檢查 Runner 健康。服務身分查詢同一目錄時只列本機公開目標。外部自動發現見[外部代理人發現](ARCHITECTURE.md#外部代理人發現尚未實作)。
+`list_agents` 透過 capability 查詢 `/a2a/agents`，取得依來源 `allowedTargets` 篩選的本機與已登錄遠端目標。目錄回傳基本描述與位置；來源 Catalog 有宣告 `a2a.skills` 時也回傳技能的 id、名稱、說明及 tags。查詢不連線探測每個 Runner 或模型，也不即時抓取遠端 Card；只有 Card URL 的遠端 alias 仍可依其描述選擇。服務身分查詢同一目錄時只列本機公開目標。外部自動發現見[外部代理人發現](ARCHITECTURE.md#外部代理人發現尚未實作)。
 
 ## 能力與擴充
 
@@ -100,7 +100,7 @@ Card skills 與內部 pi Skills 不自動互相匯出。skills 描述能力，�
 | envelope `toAgentId` | Card 委派擴充 `params.agentId`，可與本地 alias 不同 |
 | envelope `depth` | 固定 1；目標檢查 depth、目標身分與 context 一致 |
 
-來源內部 SSE 可用相同 Run ID 在同程序內重連回放，取消使用 `/a2a/delegations/:runId/cancel`。沒有結束事件時回 `STREAM_INCOMPLETE`；不可自行換新 Run 重做未知結果。這項回放不承諾程序重啟後仍保存同一事件佇列。
+來源內部 SSE 可用相同 Run ID 在同程序內重連回放；收到 `delegation_end` 或 `delegation_error` 即結束等待，不以子 Runner 的 `done` 或 HTTP 斷線代替交接。重連後仍無終態時回報串流未完成或傳輸錯誤；不可自行換新 Run 重做未知結果。取消使用 `/a2a/delegations/:runId/cancel`，必須符合原委派的使用者、來源 Session、代理人與授權 Run 範圍。這項回放不承諾程序重啟後仍保存同一事件佇列。
 
 ## 遠端對話管理
 

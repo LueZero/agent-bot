@@ -248,17 +248,18 @@ test('agent discovery uses the active Run budget through the response body and a
     runId: 'directory', executionPolicy: { ...testPolicy, connectTimeoutMs: 75 },
   });
   let stall = false;
+  const skill = { id: 'inspection', name: 'Inspection', description: 'Inspect the supplied observations.', tags: ['quality'] };
   const server = createServer((_req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     if (stall) res.write('[');
-    else res.end(JSON.stringify([{ id: 'worker', name: 'Worker', remote: true }]));
+    else res.end(JSON.stringify([{ id: 'worker', name: 'Worker', remote: true, skills: [skill] }]));
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   setOrchestratorUrl(`http://127.0.0.1:${server.address().port}`);
   const tool = makeListAgentsTool('directory-policy', () => 'test-capability');
   try {
     const result = await tool.execute('directory', {});
-    assert.deepEqual(result.details.agents, [{ id: 'worker', name: 'Worker', location: 'remote' }]);
+    assert.deepEqual(JSON.parse(result.content[0].text), [{ id: 'worker', name: 'Worker', location: 'remote', skills: [skill] }]);
     stall = true;
     const started = Date.now();
     assert.equal((await tool.execute('stalled-directory', {})).details.isError, true);

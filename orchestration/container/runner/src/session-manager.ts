@@ -13,6 +13,8 @@ import path from 'path';
 import { createRequire } from 'module';
 import {
   createAgentSession,
+  createCodingTools,
+  createReadOnlyTools,
   SessionManager as JsonlSessionManager,
   SettingsManager,
   DefaultResourceLoader,
@@ -481,6 +483,7 @@ export async function createSession(
   allowedTools.delete('delegate_agent');
   allowedTools.delete('delegate_parallel');
   allowedTools.delete('list_agents');
+  allowedTools.delete('delegate_status');
   if (mode === 'delegated') {
     allowedTools.delete('subagent');
     allowedTools.add('delegate_status');
@@ -493,6 +496,12 @@ export async function createSession(
   if (mode === 'delegated' && agentConfig.tools?.includes('subagent') && agentConfig.allowSubagentWhenDelegated !== false) {
     allowedTools.add('subagent');
   }
+  if (agentConfig.noTools === 'all') {
+    allowedTools.clear();
+  } else if (agentConfig.noTools === 'builtin') {
+    for (const tool of [...createCodingTools(workspaceDir), ...createReadOnlyTools(workspaceDir)]) allowedTools.delete(tool.name);
+  }
+  for (const name of agentConfig.excludeTools ?? []) allowedTools.delete(name);
   const loopGuardExtension = makePromptLoopGuardExtension(
     sessionId,
     () => entryRef?.promptRun,
@@ -622,9 +631,7 @@ export async function createSession(
     modelRegistry,
     settingsManager: sm,
     ...(model                      ? { model }                            : {}),
-    ...(agentConfig.tools?.length || mode === 'delegated' || agentConfig.delegation?.enabled
-      ? { tools: [...allowedTools] }
-      : {}),
+    tools: [...allowedTools],
     ...(agentConfig.excludeTools   ? { excludeTools: agentConfig.excludeTools } : {}),
     ...(agentConfig.noTools        ? { noTools: agentConfig.noTools }     : {}),
     ...(customTools.length         ? { customTools }                      : {}),

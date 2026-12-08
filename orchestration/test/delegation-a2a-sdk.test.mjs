@@ -229,11 +229,12 @@ test('delegation directory lists configured remote aliases while peer discovery 
   const modules = await loadModules();
   const { issueDelegationCapability } = await import('../src/orchestrator/delegation-capability.ts');
   const local = { id: 'local-worker', name: 'Local worker', description: 'Local capability', endpoint: 'http://local-worker' };
+  const skill = { id: 'inspection', name: 'Inspection', description: 'Interpret measurements', tags: ['quality'] };
   const remote = {
     id: 'remote-alias',
     name: 'Remote specialist',
     description: 'Remote capability',
-    a2a: { cardUrl: 'https://remote.example/.well-known/agent-card.json' },
+    a2a: { cardUrl: 'https://remote.example/.well-known/agent-card.json', skills: [{ ...skill, privateConfig: 'fixture-only' }] },
   };
   const fallback = { id: 'fallback-target', name: 'Fallback target', description: 'No explicit route' };
   const caller = { id: 'main', delegation: { enabled: true, allowedTargets: ['remote-alias', 'fallback-target'] } };
@@ -269,6 +270,7 @@ test('delegation directory lists configured remote aliases while peer discovery 
     name: 'Remote specialist',
     description: 'Remote capability',
     remote: true,
+    skills: [skill],
   }]);
 
   const peer = await fetch(`${base}/a2a/agents`, {

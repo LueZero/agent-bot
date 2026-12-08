@@ -66,12 +66,20 @@ test('Agent config accepts Card metadata and rejects duplicate or malformed publ
   await assert.rejects(loadAgentConfig(invalidCardUrl), /a2a.cardUrl must be an absolute HTTP\(S\) URL/);
 });
 
-test('built-in Agents publish valid Card skills', async () => {
+test('all enabled local agents in the bundled catalog publish their configured Card skills', async () => {
   const { loadAgentConfig } = await import('../dist/agent-config.js');
   const { buildRunnerA2ACardJson } = await import('../dist/a2a/server.js');
   const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
-  for (const agentId of ['main']) {
-    const config = await loadAgentConfig(path.join(projectRoot, 'agents', agentId));
+  const agentsDir = path.join(projectRoot, 'agents');
+  let published = 0;
+  for (const entry of await fs.readdir(agentsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const agentId = entry.name;
+    const agentDir = path.join(agentsDir, agentId);
+    if (!(await fs.readdir(agentDir)).includes('agent.json')) continue;
+    const catalog = JSON.parse(await fs.readFile(path.join(agentDir, 'agent.json'), 'utf8'));
+    if (!catalog.endpoint || catalog.a2aEnabled === false) continue;
+    const config = await loadAgentConfig(agentDir);
     assert.ok(config.a2a?.skills?.length, `${agentId} must define at least one A2A skill`);
     const card = buildRunnerA2ACardJson('https://runner.example', agentId, config);
     assert.deepEqual(
@@ -79,5 +87,29 @@ test('built-in Agents publish valid Card skills', async () => {
       config.a2a.skills.map(skill => skill.id),
       `${agentId} Card must expose configured skills`,
     );
+    published++;
+  }
+  assert.ok(published > 0, 'expected enabled local agents in the bundled catalog');
+});
+
+test('explicit model credential references cannot silently select another credential source', async t => {
+  const { resolveApiKey } = await import('../dist/agent-config.js');
+  const name = `PI_FIXTURE_KEY_${process.pid}`;
+  assert.equal(process.env[name], undefined);
+  t.after(() => { delete process.env[name]; });
+  assert.throws(() => resolveApiKey(`env:${name}`), new RegExp(name));
+  process.env[name] = ' ';
+  assert.throws(() => resolveApiKey(`env:${name}`), /not configured/);
+  process.env[name] = 'fixture-value';
+  assert.equal(resolveApiKey(`env:${name}`), 'fixture-value');
+  assert.equal(resolveApiKey(undefined), undefined);
+  assert.equal(resolveApiKey('none'), undefined);
+});
+
+test('invalid tool grants fail config loading instead of falling back to defaults', async t => {
+  const { loadAgentConfig } = await import('../dist/agent-config.js');
+  for (const [field, value] of [['tools', null], ['excludeTools', 'bash'], ['noTools', true]]) {
+    const dir = await writeConfig(t, { provider: 'fixture', model: 'fixture', [field]: value });
+    await assert.rejects(loadAgentConfig(dir), new RegExp(field));
   }
 });

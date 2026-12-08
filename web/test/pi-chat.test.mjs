@@ -38,7 +38,9 @@ async function mount(t, options = {}) {
   let tasks=[{id:'task-1',ownerUserKey:'alice',agentId:'main',agentFolder:'main',prompt:'整理今日工作資料並產出摘要，檔案路徑：/workspace/reports/daily-summary.md',scheduleType:'cron',scheduleCron:'0 9 * * *',status:'active',maxRetry:0,timeoutSec:600,tags:[],createdAt:'2026-11-30T00:00:00Z',updatedAt:'2026-11-30T00:00:00Z'}];
   const queue={steering:[],followUp:[]};
   let finishPresentation;
-  const runtime=(sessionId='session-1',agentId='main')=>({version:1,sessionId,agentId,observedAt:Date.now(),availability:'available',state:options.unknown?'unknown':stopped?'idle':activeRunId?'running':'idle',loaded:true,
+  const runtime=(sessionId='session-1',agentId='main')=>options.unreachableChild&&sessionId==='child-1'
+    ? {version:1,sessionId,agentId,availability:'unavailable',state:'unknown',loaded:false,activeRun:null,readOnly:true,controls:{}}
+    : ({version:1,sessionId,agentId,observedAt:Date.now(),availability:'available',state:options.unknown?'unknown':stopped?'idle':activeRunId?'running':'idle',loaded:true,
     activeRun:activeRunId&&!stopped?{runId:activeRunId,kind:'prompt',deadlineAt:Date.now()+60000}:null,
     model:{id:'actual-model',name:'實際模型',provider:'test',contextWindow:4096},thinkingLevel:'off',
     capabilities:{resolved:true,tools:[{name:'read',description:'實際檔案讀取',parameters:{type:'object',properties:{path:{type:'string'}}}}]},
@@ -217,6 +219,31 @@ test('unknown runtime blocks new work and displays its unconfirmed state', async
   await until(() => f.w.document.body.textContent.includes('執行狀態尚未確認'), 'unconfirmed status').catch(error => { throw Error(error.message + '\nURL: ' + f.w.location.href + '\nDOM: ' + f.w.document.body.textContent.slice(0, 2000) + '\nCalls: ' + f.calls.map(call => call.path).join(',')); });
   const result = await f.w.testPlatformFetch('/pi-native-api/agent/bWFpbg.session-1', { method: 'POST', body: JSON.stringify({ type: 'prompt', message: '不能重送' }) });
   assert.equal(result.status, 409); assert.equal(f.calls.filter(call => call.path === '/api/messages/send').length, 0); assert.deepEqual(f.errors, []);
+});
+
+test('an unreachable delegated session without an active Run is not shown as running', async t => {
+  const f = await mount(t, { withChild: true, unreachableChild: true });
+  const id = 'd29ya2Vy.child-1';
+  const sidebar = await f.w.testPlatformFetch('/pi-native-api/agent/running').then(response => response.json());
+  assert.ok(sidebar.sessions.some(row => row.id === id), 'delegation history is retained');
+  assert.ok(!sidebar.runningSessionIds.includes(id));
+  const result = await f.w.testPlatformFetch(`/pi-native-api/agent/${id}`, {
+    method: 'POST', body: JSON.stringify({ type: 'get_state' }),
+  }).then(response => response.json());
+  assert.equal(result.data.platformRuntime.state, 'unknown');
+  assert.equal(result.data.isStreaming, false);
+  assert.equal(result.data.isPromptRunning, false);
+});
+
+test('the workspace toolbar keeps the running delegated count and Session control together', async t => {
+  for (const mobile of [false, true]) {
+    const f = await mount(t, { withChild: true, serverRunning: true, mobile, metering: true });
+    await until(() => f.w.document.querySelector('.ab-agent-switcher > .ab-agent-count > svg'), 'running delegation badge');
+    assert.equal(f.w.document.querySelector('.ab-agent-switcher > .ab-agent-count').textContent.trim(), '1');
+    const stats = `[data-session-statistics="${mobile ? 'mobile' : 'desktop'}"]`;
+    await until(() => f.w.document.querySelector(stats)?.title.includes('12,000'), 'Session metering');
+    await captureVisual(f.w, mobile ? 'delegation-toolbar-mobile' : 'delegation-toolbar-desktop');
+  }
 });
 
 test('ordinary tool result cards render once during streaming, after the answer, and from history', async t => {

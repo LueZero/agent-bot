@@ -38,28 +38,20 @@ const text = (msg: string) => [{ type: 'text' as const, text: msg }];
 
 async function* readDelegationEvents(response: Response): AsyncGenerator<Record<string, unknown>> {
   if (!response.body) throw new Error('Delegation response has no event stream');
-  const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let boundary = buffer.indexOf('\n\n');
-      while (boundary >= 0) {
-        const frame = buffer.slice(0, boundary);
-        buffer = buffer.slice(boundary + 2);
-        const data = frame.split(/\r?\n/).find(line => line.startsWith('data:'))?.slice(5).trim();
-        if (data) {
-          const parsed: unknown = JSON.parse(data);
-          if (parsed && typeof parsed === 'object') yield parsed as Record<string, unknown>;
-        }
-        boundary = buffer.indexOf('\n\n');
+  for await (const value of response.body) {
+    buffer += decoder.decode(value, { stream: true });
+    let boundary: RegExpExecArray | null;
+    while ((boundary = /\r?\n\r?\n/.exec(buffer))) {
+      const frame = buffer.slice(0, boundary.index);
+      buffer = buffer.slice(boundary.index + boundary[0].length);
+      const data = frame.split(/\r?\n/).find(line => line.startsWith('data:'))?.slice(5).trim();
+      if (data) {
+        const parsed: unknown = JSON.parse(data);
+        if (parsed && typeof parsed === 'object') yield parsed as Record<string, unknown>;
       }
     }
-  } finally {
-    reader.releaseLock();
   }
 }
 
@@ -70,10 +62,11 @@ function blockedByTurnGate(fromSessionId: string, nextTarget: string) {
     `delegate:blocked_by_status previous=${gate.agentId} status=${gate.report.status} next=${nextTarget}`);
   return {
     content: text(
-      `Cannot delegate to ${nextTarget} again in this turn. ` +
+      `No further delegation is allowed in this user turn, including to ${nextTarget}. ` +
       `The previous agent ${gate.agentId} reported ${gate.report.status}: ` +
       `${gate.report.remaining ?? gate.report.summary}. ` +
-      'Ask the user whether to continue with the current agent or move to another agent.'
+      'This block does not indicate whether the requested target is available. ' +
+      'A new user turn clears this block; check the current directory before delegating.'
     ),
     details: { isError: true, blockedByDelegateStatus: gate.report },
   };
@@ -216,10 +209,16 @@ async function runDelegation(req: DelegationRequest): Promise<DelegationOutcome>
             const parsed = JSON.parse(body) as { code?: unknown };
             if (typeof parsed.code === 'string') code = parsed.code;
           } catch { /* use HTTP status */ }
-          throw new Error(`${code}: ${body || response.statusText}`);
+          const message = `${code}: ${body || response.statusText}`;
+          if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
+            agentLog('WARN', fromSessionId, `delegate:rejected to=${toAgentId} traceId=${traceId} http=${response.status}`);
+            return { kind: 'error', toAgentId, message: `Delegation failed: ${message}` };
+          }
+          throw new Error(message);
         }
         for await (const event of readDelegationEvents(response)) {
           processEvent(event);
+          if (terminalReceived) break;
           lifetime.signal.throwIfAborted();
         }
       } catch (streamError) {

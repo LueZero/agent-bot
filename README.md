@@ -46,6 +46,8 @@ Web  :5174
 
 每個 Agent Runner 以 `pi` SDK 運行，Orchestrator 透過 `agents/` 目錄自動掃描並載入所有代理人，無需額外設定。詳見 [orchestration/docs/ARCHITECTURE.md](orchestration/docs/ARCHITECTURE.md)。
 
+**共用委派契約**：協調者依當輪授權目錄中的技能與描述選擇目標；技能宣告不等於服務在線。工具權限、委派終態與取消授權由平台執行，不靠模型提示詞保證。各部署自行設定專業代理人、模型、端點及可委派目標；新增代理人不需要改協調者的路由程式。詳見 [A2A 核心設計](orchestration/docs/A2A.md)與 [Agent 配置](orchestration/docs/AGENT.md)。
+
 ---
 
 ## 快速開始

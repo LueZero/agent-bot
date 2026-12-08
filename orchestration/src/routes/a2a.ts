@@ -92,6 +92,8 @@ export function validateDelegationCaller(
 interface CallJob {
   requestKey: string;
   userId: string;
+  callerAgentId: string;
+  grantRunId?: string;
   events: Array<Record<string, unknown>>;
   listeners: Set<ExpressResponse>;
   controller: AbortController;
@@ -290,6 +292,8 @@ export function buildA2ARouter(
         job = {
           requestKey,
           userId,
+          callerAgentId: data.fromAgentId,
+          grantRunId: request.delegationCapability!.runId,
           events: [],
           listeners: new Set(),
           controller: new AbortController(),
@@ -328,9 +332,15 @@ export function buildA2ARouter(
     if (!capability || !RUN_ID_PATTERN.test(req.params.runId)) {
       return res.status(400).json({ error: 'Invalid delegation cancellation request' });
     }
-    const key = `${capability.userId}\0${String(req.body?.fromSessionId ?? '')}\0${req.params.runId}`;
+    if (req.body?.fromSessionId !== capability.sessionId) {
+      return res.status(403).json({ error: 'Cancellation is outside the delegation grant', code: 'CAPABILITY_INVALID' });
+    }
+    const key = `${capability.userId}\0${capability.sessionId}\0${req.params.runId}`;
     const job = calls.get(key);
     if (!job) return res.status(404).json({ error: 'Delegation run not found', code: 'RUN_NOT_FOUND' });
+    if (job.callerAgentId !== capability.agentId || job.grantRunId !== capability.runId) {
+      return res.status(403).json({ error: 'Cancellation is outside the delegation grant', code: 'CAPABILITY_INVALID' });
+    }
     job.controller.abort(new Error('CANCELLED'));
     res.json({ ok: true });
   });
@@ -364,6 +374,9 @@ export function buildA2ARouter(
           name: agent.name,
           description: agent.description,
           remote,
+          ...(delegationCaller && agent.a2a?.skills?.length ? {
+            skills: agent.a2a.skills.map(({ id, name, description, tags }) => ({ id, name, description, tags })),
+          } : {}),
           ...(!remote ? { endpoint: agent.endpoint } : {}),
         };
       }));

@@ -157,6 +157,7 @@ export function pruneWorkspaceSessionViews(ids: Set<string>) {
   }
   if (file.endsWith('.tsx')) text = gateJsx(text, file, out);
   let compiled = ts.transpileModule(text, { fileName: file, compilerOptions: { jsx: ts.JsxEmit.Preserve, module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
+  if (rel === 'components/AppShell.tsx') compiled = stabilizeAgentToolbar(compiled);
   if (rel === 'hooks/useAgentSession.ts') {
     const marker = '    const loadContext = useCallback(async (sid, leafId, before, options) => {';
     if (!compiled.includes(marker)) throw Error('Review voice session refresh integration');
@@ -198,6 +199,38 @@ export function pruneWorkspaceSessionViews(ids: Set<string>) {
   }
   fs.mkdirSync(path.dirname(out), { recursive: true }); fs.writeFileSync(out, compiled);
   imports.forEach(importOne);
+}
+function stabilizeAgentToolbar(source) {
+  const start = source.indexOf('    const renderAgentsBadge =');
+  const end = source.indexOf('    const renderAgentsButton =', start);
+  if (start < 0 || end <= start) throw Error('Review upstream Agent badge');
+  const badge = source.slice(start, end);
+  const spinner = badge.indexOf('<circle');
+  const closeSvg = badge.indexOf('</svg>', spinner);
+  if (spinner < 0 || closeSvg < 0) throw Error('Review upstream Agent spinner');
+  source = source.slice(0, start) + `    const renderAgentsBadge = (badge) => (<span aria-hidden="true" className="ab-agent-count" style={{
+            visibility: badge?.count ? "visible" : "hidden",
+            background: badge?.running ? "color-mix(in srgb, var(--accent) 22%, var(--bg-panel))" : "var(--bg-selected)",
+            fontWeight: badge?.running ? 600 : undefined,
+        }}>
+      {badge?.running && (<svg className="animate-spin motion-reduce:animate-none" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          ${badge.slice(spinner, closeSvg)}</svg>)}
+      {badge && (badge.count > 99 ? "99+" : badge.count)}
+    </span>);
+    // Keep the switcher outside the scrollable actions so a narrow bar cannot hide the badge.
+` + source.slice(end);
+  for (const [before, after] of [
+    ['ref={agentsButtonRef} type="button" ', 'ref={agentsButtonRef} type="button" className="ab-agent-switcher"'],
+    ['{agentsBadge && agentsBadge.count > 0 && renderAgentsBadge(agentsBadge, mobile)}', '{renderAgentsBadge(agentsBadge)}'],
+    ['        {!(mobile && isNarrowMobile) && renderAgentsButton(mobile)}\n', ''],
+    ['if (!mobile && (!showChat || (!sessionStats && !contextUsage)))', 'if (!mobile && !showChat)'],
+    ['{isNarrowMobile && renderAgentsButton(true)}', '{renderAgentsButton(true)}'],
+    ['{renderChatToolbarActions(false)}', '{showChat && renderAgentsButton(false)}\n              {renderChatToolbarActions(false)}'],
+  ]) {
+    if (!source.includes(before) || source.indexOf(before) !== source.lastIndexOf(before)) throw Error('Review upstream Agent toolbar: ' + before);
+    source = source.replace(before, after);
+  }
+  return source;
 }
 function gateJsx(text, file, out) {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX), media = new Set();

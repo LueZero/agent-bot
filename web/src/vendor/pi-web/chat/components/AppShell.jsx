@@ -1692,25 +1692,19 @@ export function AppShell() {
       </button>);
     };
     // While subagents run: their count, ringed by a spinner; otherwise all of them.
-    const renderAgentsBadge = (badge, mobile) => (<span aria-hidden="true" style={{
-            position: "relative",
-            minWidth: 15, height: 15, padding: "0 4px", display: "grid", placeItems: "center",
-            borderRadius: 7,
-            background: badge.running ? "color-mix(in srgb, var(--accent) 22%, var(--bg-panel))" : "var(--bg-selected)",
-            color: "var(--accent)",
-            fontSize: 10, lineHeight: 1, fontVariantNumeric: "tabular-nums",
-            fontWeight: badge.running ? 600 : undefined,
-            ...(mobile ? { position: "absolute", top: 3, right: 3, minWidth: 13, height: 13, padding: "0 3px", fontSize: 9 } : {}),
+    const renderAgentsBadge = (badge) => (<span aria-hidden="true" className="ab-agent-count" style={{
+            visibility: badge?.count ? "visible" : "hidden",
+            background: badge?.running ? "color-mix(in srgb, var(--accent) 22%, var(--bg-panel))" : "var(--bg-selected)",
+            fontWeight: badge?.running ? 600 : undefined,
         }}>
-      {badge.running && (<svg className="animate-spin motion-reduce:animate-none" viewBox="0 0 24 24" fill="none" aria-hidden="true" style={{ position: "absolute", top: -3, left: -3, width: "calc(100% + 6px)", height: "calc(100% + 6px)", pointerEvents: "none" }}>
+      {badge?.running && (<svg className="animate-spin motion-reduce:animate-none" viewBox="0 0 24 24" fill="none" aria-hidden="true">
           <circle cx="12" cy="12" r="11" stroke="currentColor" strokeWidth="2" opacity="0.2"/>
           <path d="M23 12a11 11 0 0 0-11-11" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/>
         </svg>)}
-      {badge.count}
+      {badge && (badge.count > 99 ? "99+" : badge.count)}
     </span>);
-    // The Agents switcher's button. A narrow phone shows it left of the More button instead of
-    // folding it into that menu: the bar has the room, and the badge stays in sight.
-    const renderAgentsButton = (mobile) => (<button ref={agentsButtonRef} type="button" 
+    // Keep the switcher outside the scrollable actions so a narrow bar cannot hide the badge.
+    const renderAgentsButton = (mobile) => (<button ref={agentsButtonRef} type="button" className="ab-agent-switcher"
     // On a narrow phone it sits outside the More menu, so it leaves that menu as it is.
     onClick={() => toggleTopPanel("agents", mobile && !isNarrowMobile)} disabled={!activeSessionFamily} title={agentsButtonLabel} aria-label={agentsButtonLabel} aria-pressed={activeTopPanel === "agents"} style={{
             position: "relative",
@@ -1730,7 +1724,7 @@ export function AppShell() {
         <rect x="5" y="7" width="14" height="11" rx="2"/><path d="M9 11h.01M15 11h.01M9 15h6M12 7V4M10 4h4"/>
       </svg>
       {!mobile && <span>{translate("agentSwitcher.title")}</span>}
-      {agentsBadge && agentsBadge.count > 0 && renderAgentsBadge(agentsBadge, mobile)}
+      {renderAgentsBadge(agentsBadge)}
     </button>);
     const renderChatToolbarActions = (mobile) => {
         if (!mobile && !showChat)
@@ -1837,7 +1831,6 @@ export function AppShell() {
               {!mobile && <span>{label}</span>}
             </button>);
             })()}
-        {!(mobile && isNarrowMobile) && renderAgentsButton(mobile)}
         {sessionHasBranches && (mobile ? (<button type="button" onClick={() => toggleTopPanel("branches", true)} title={translate("i18n.branches")} aria-label={translate("i18n.branches")} aria-pressed={activeTopPanel === "branches"} style={{
                     display: "flex", alignItems: "center", justifyContent: "center",
                     width: TOP_BAR_ICON_BUTTON_SIZE, height: "100%", padding: 0,
@@ -1909,7 +1902,7 @@ export function AppShell() {
       </div><WorkspaceControls mobile={mobile}/></>);
     };
     const renderSessionStatsButton = (mobile) => {
-        if (!mobile && (!showChat || (!sessionStats && !contextUsage)))
+        if (!mobile && !showChat)
             return null;
         const tokens = sessionStats?.tokens;
         const cost = sessionStats?.cost ?? 0;
@@ -2201,7 +2194,7 @@ export function AppShell() {
                 minWidth: 0,
                 height: "100%",
             }}>
-              {isNarrowMobile && renderAgentsButton(true)}
+              {renderAgentsButton(true)}
               {isNarrowMobile && (<button type="button" onClick={handleMobileToolbarMoreToggle} title={moreControlsLabel} aria-label={moreControlsLabel} aria-controls="mobile-toolbar-actions" aria-expanded={mobileToolbarMoreOpen} data-mobile-toolbar-more="true" style={{
                     position: "relative",
                     zIndex: mobileToolbarMoreOpen ? 21 : undefined,
@@ -2246,6 +2239,7 @@ export function AppShell() {
             </div>)}
           {!isMobile && (<>
               {renderProjectTrustWarning(false)}
+              {showChat && renderAgentsButton(false)}
               {renderChatToolbarActions(false)}
               {renderDebugButton(false)}
               {renderSessionStatsButton(false)}

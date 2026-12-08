@@ -10,10 +10,15 @@
 import fs from 'fs/promises';
 import { existsSync, watch as fsWatch, type FSWatcher } from 'fs';
 import path from 'path';
+import { z } from 'zod';
 import { AGENTS_DIR } from '../config.js';
 import type { AgentDefinition } from '../types.js';
 
 const LOOPBACK = ['localhost', '127.0.0.1', '[::1]'];
+const skillText = z.string().trim().min(1);
+const directorySkills = z.array(z.object({
+  id: skillText, name: skillText, description: skillText, tags: z.array(skillText).optional(),
+}));
 
 /**
  * A Catalog entry is either local (`endpoint`: direct SSE chat, delegation reads the endpoint Card) or remote
@@ -23,7 +28,11 @@ export function catalogError(def: Record<string, unknown>): string | undefined {
   if ('remoteOrchestrator' in def || 'remoteAgentId' in def) {
     return 'remoteOrchestrator/remoteAgentId were removed; register the remote agent with a2a.cardUrl only';
   }
-  const cardUrl = (def.a2a as { cardUrl?: unknown } | undefined)?.cardUrl;
+  const a2a = def.a2a as { cardUrl?: unknown; skills?: unknown } | undefined;
+  const cardUrl = a2a?.cardUrl;
+  if (a2a?.skills !== undefined && !directorySkills.safeParse(a2a.skills).success) {
+    return 'a2a.skills must be an array of skills with id, name, description and optional string tags';
+  }
   if (def.endpoint !== undefined && cardUrl !== undefined) {
     return 'endpoint (local agent) and a2a.cardUrl (remote agent) are mutually exclusive';
   }

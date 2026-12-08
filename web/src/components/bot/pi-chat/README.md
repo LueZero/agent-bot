@@ -40,7 +40,9 @@
 
 原版 UI 使用 `base64url(agentId).sessionId` 區分同名 Session；這是顯示層識別碼，不改寫後端 Session、JSONL 或 A2A 協定。`wire.ts` 負責歷史訊息格式對接。沒有可靠的佇列快照時不顯示推測的順序，執行中補充訊息仍走原有 steer／follow-up。
 
-執行狀態由 `GET /api/sessions/:id/runtime?agentId=...` 取得，列表以 `POST /api/sessions/runtime` 每批最多 32 筆查詢。後端驗證所有權後讀取 Runner 的執行鎖、Run、實際模型與啟用工具參數，並回傳可用操作。另一個瀏覽器啟動的 Run 也能被觀察及停止；不另外發送 Prompt 或假裝重播遺失的增量。`unknown`／`cancelling` 顯示等待確認，阻擋新工作。
+工具列的代理人徽章在執行中顯示執行數，否則顯示子對話總數。徽章預留固定位置；圖示模式也保留計數，數字不擠動相鄰工具或 Session 統計。匯入腳本會將切換按鈕放在可捲動工具區外，避免重新匯入後又把徽章裁切掉。
+
+執行狀態由 `GET /api/sessions/:id/runtime?agentId=...` 取得，列表以 `POST /api/sessions/runtime` 每批最多 32 筆查詢。後端驗證所有權後讀取 Runner 的執行鎖、Run、實際模型與啟用工具參數，並回傳可用操作。另一個瀏覽器啟動的 Run 也能被觀察及停止；不另外發送 Prompt 或假裝重播遺失的增量。`unknown`／`cancelling` 顯示等待確認，阻擋新工作；沒有可追蹤的 Run 時，`unknown` 不顯示執行中。
 
 側欄只在分頁可見時每 10 秒背景更新，並沿用同一筆回應中的列表、執行狀態與側欄設定，不因版本變動另發一次查詢。遇到 HTTP 429 時遵守 `Retry-After`（沒有該欄位則等 30 秒）；目前對話的事件串流不受側欄輪詢間隔影響。
 

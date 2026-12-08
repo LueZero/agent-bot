@@ -73,6 +73,10 @@ async function detail(context: WorkspaceContext, row: Row) {
     const stats = nativeSessionStats(row, native, metering);
     return { sessionId: row.id, filePath: row.id, cwd: '/workspace', tree, treeFormat: 'full', leafId: ids.at(-1) ?? null, context: { messages: native, entryIds: ids, oldestEntryId: ids[0] ?? null, hasMore: false, turnsBefore: 0, model: m, thinkingLevel: effective.agent.thinkingLevel ?? 'off' }, stats };
 }
+function hasRunEvidence(snapshot: Row) {
+    return snapshot.state === 'running' || snapshot.state === 'cancelling'
+        || (snapshot.state === 'unknown' && Boolean(snapshot.activeRun?.runId));
+}
 async function state(context: WorkspaceContext, row: Row) {
     const [snapshot, effective] = await Promise.all([
         runtimeSnapshot(context, row), targetContext(context, row),
@@ -81,7 +85,7 @@ async function state(context: WorkspaceContext, row: Row) {
     // after the new observation endpoint has confirmed an already loaded Session.
     const live = snapshot.loaded && snapshot.availability === 'available';
     const stats = await requestJson(context, `/api/sessions/${encodeURIComponent(row.platformSessionId)}/stats?agentId=${encodeURIComponent(row.platformAgentId)}&live=${live ? 1 : 0}`).catch(() => null);
-    const busy = snapshot.state !== 'idle' || !!activeRun(context.userId, row.id);
+    const busy = hasRunEvidence(snapshot) || !!activeRun(context.userId, row.id);
     return { isStreaming: busy, isPromptRunning: busy, isCompacting: busy && snapshot.activeRun?.kind === 'compaction', isRunning: busy,
         model: snapshot.model ?? model(effective), thinkingLevel: snapshot.thinkingLevel ?? effective.agent.thinkingLevel ?? 'off',
         tools: snapshot.capabilities?.tools?.map((tool: Row) => tool.name) ?? [], toolsResolved: snapshot.capabilities?.resolved === true,
@@ -97,7 +101,7 @@ async function runningSessions(context: WorkspaceContext, rows: Row[]) {
         const result = await requestJson(context, '/api/sessions/runtime', { method: 'POST', body: JSON.stringify({ sessions: batch.map(row => ({ sessionId: row.platformSessionId, agentId: row.platformAgentId })) }) });
         for (const snapshot of result.sessions) {
             const row = batch.find(row => row.platformSessionId === snapshot.sessionId && row.platformAgentId === snapshot.agentId);
-            if (row && snapshot.state !== 'idle') { observeRun(context, row, snapshot); running.add(row.id); }
+            if (row && hasRunEvidence(snapshot)) { observeRun(context, row, snapshot); running.add(row.id); }
         }
     }
     return [...running];

@@ -182,7 +182,7 @@ flowchart LR
 
 | 工具 | 誰使用 | 重點與主要參數 |
 |---|---|---|
-| `list_agents` | 開啟委派的 direct Session | 無參數；回傳可委派目標的 `id`、`name`、`description`、`location`。依 `a2aEnabled`、路由及 `allowedTargets` 篩選；不是健康檢查，也不自動搜尋外部主機 |
+| `list_agents` | 開啟委派的 direct Session | 無參數；回傳可委派目標的 `id`、`name`、`description`、`location`，以及 Catalog 明確宣告的 `skills`。依 `a2aEnabled`、路由及 `allowedTargets` 篩選；不是健康檢查，也不自動搜尋外部主機 |
 | `delegate_agent` | 同上 | `{toAgentId, prompt, filePaths?, timeoutMs?}`；委派單一目標並等待結果，目標 ID 使用查詢結果原值 |
 | `delegate_parallel` | 同上，且 `maxParallel ≥ 2` | `{tasks: [{toAgentId, prompt, filePaths?}], timeoutMs?}`；一次 2..`maxParallel` 個不同目標，各任務須互相獨立 |
 | `delegate_status` | 平台 delegated Session | `{status, summary, remaining?, artifacts?}`；`success` 或 `needs_confirmation`，後者必填 `remaining`；有效回報立即結束該次委派 |

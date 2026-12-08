@@ -141,14 +141,22 @@ test('A2A cancellation aborts the active delegated Run and releases admission', 
   }));
   await once(server, 'listening');
   const base = `http://127.0.0.1:${server.address().port}`;
-  const token = issueDelegationCapability({ sessionId: 'root', agentId: 'main', userId: 'user-1' }, 60_000);
+  const grant = { sessionId: 'root', agentId: 'main', userId: 'user-1', runId: 'parent-run' };
+  const token = issueDelegationCapability(grant, 60_000);
   const call = signal => startDelegation(base, {
-    fromAgentId: 'main', fromSessionId: 'root', toAgentId: 'alpha', prompt: 'task',
+    fromAgentId: 'main', fromSessionId: 'root', toAgentId: 'alpha', prompt: 'task', parentRunId: grant.runId,
   }, { 'X-Delegation-Capability': token }, signal);
 
   const controller = new AbortController();
   const aborted = once(events, 'downstreamAborted');
   const pending = await call(controller.signal);
+  for (const owner of [{ ...grant, sessionId: 'other-conversation' }, { ...grant, runId: 'next-turn' }]) {
+    const response = await fetch(`${base}/a2a/delegations/${pending.runId}/cancel`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Delegation-Capability': issueDelegationCapability(owner, 60_000) },
+      body: JSON.stringify({ fromSessionId: grant.sessionId }),
+    });
+    assert.equal(response.status, 403);
+  }
   const cancelled = assert.rejects(pending.done, { name: 'AbortError' });
   controller.abort();
   await Promise.all([cancelled, aborted]);

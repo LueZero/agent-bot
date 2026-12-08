@@ -187,6 +187,11 @@ export async function loadAgentConfig(agentDir = AGENT_DIR): Promise<AgentConfig
   const config = JSON.parse(raw) as AgentConfig;
   if (!config.provider) throw new Error('[agent-config] agent.json is missing required field: provider');
   if (!config.model)    throw new Error('[agent-config] agent.json is missing required field: model');
+  validateStringList(config.tools, 'tools');
+  validateStringList(config.excludeTools, 'excludeTools');
+  if (config.noTools !== undefined && config.noTools !== 'all' && config.noTools !== 'builtin') {
+    throw new Error('[agent-config] noTools must be all or builtin');
+  }
   validateA2AConfig(config.a2a, configPath);
   return config;
 }
@@ -194,11 +199,15 @@ export async function loadAgentConfig(agentDir = AGENT_DIR): Promise<AgentConfig
 /**
  * 解析 apiKey 值：
  *   undefined / "none" → undefined
- *   "env:VAR_NAME"     → process.env["VAR_NAME"]
+ *   "env:VAR_NAME"     → required environment variable
  *   其他               → 原始字串
  */
 export function resolveApiKey(apiKey: string | undefined): string | undefined {
   if (!apiKey || apiKey === 'none') return undefined;
-  if (apiKey.startsWith('env:')) return process.env[apiKey.slice(4)];
+  if (apiKey.startsWith('env:')) {
+    const name = apiKey.slice(4);
+    if (!name || !process.env[name]?.trim()) throw new Error(`[agent-config] Model API key environment variable ${name || '(unspecified)'} is not configured`);
+    return process.env[name];
+  }
   return apiKey;
 }

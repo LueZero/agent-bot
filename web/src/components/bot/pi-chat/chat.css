@@ -17,9 +17,13 @@
 .ab-voice-inline [role="alert"] { color:var(--error, #c33); white-space:normal; overflow-wrap:anywhere; }
 .ab-chat-controls.is-mobile select { max-width:118px; }
 .ab-chat-controls.is-mobile .ab-chat-action { width:36px; padding:0; }
+.ab-agent-count { position:relative; display:grid; place-items:center; flex:none; width:24px; height:15px; border-radius:8px; color:var(--accent); font-size:10px; line-height:1; font-variant-numeric:tabular-nums; }
+.ab-agent-count > svg { position:absolute; inset:-2px 0; width:100%; height:calc(100% + 4px); pointer-events:none; }
+.ab-agent-switcher[data-mobile-toolbar-action] > .ab-agent-count { position:absolute; inset:2px 2px auto auto; width:20px; height:13px; font-size:9px; }
 @media (min-width:768px) and (max-width:1279px) {
-  .ab-native-chat-actions > button { width:32px !important; padding:0 !important; }
-  .ab-native-chat-actions > button > span { display:none; }
+  .ab-native-chat-actions > button, .ab-agent-switcher:not([data-mobile-toolbar-action]) { width:32px !important; padding:0 !important; }
+  .ab-native-chat-actions > button > span, .ab-agent-switcher:not([data-mobile-toolbar-action]) > span:not(.ab-agent-count) { display:none; }
+  .ab-agent-switcher:not([data-mobile-toolbar-action]) > .ab-agent-count { position:absolute; inset:0 1px auto auto; width:20px; height:13px; font-size:9px; }
   .ab-chat-controls select { max-width:118px; }
   .ab-chat-action { width:34px; padding:0; }
   .ab-chat-action > span { display:none; }

@@ -100,6 +100,8 @@ test('delegate_parallel fans out concurrently, aggregates results, and validates
       .execute('call-2', { toAgentId: 'alpha', prompt: 'again' });
     assert.equal(blocked.details.isError, true);
     assert.ok(blocked.details.blockedByDelegateStatus);
+    assert.match(blocked.content[0].text, /including to alpha.*does not indicate whether the requested target is available/);
+    assert.match(blocked.content[0].text, /A new user turn clears this block/);
     beginDelegationTurn(sessionId);
 
     requests.length = 0;

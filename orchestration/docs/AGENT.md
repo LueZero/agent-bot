@@ -58,7 +58,7 @@ Runner 必須有 `provider` 與 `model`。下列為地端配置範例，模型�
 
 | `apiKey` | 來源 |
 |---|---|
-| `"env:VAR_NAME"` | 指定環境變數 |
+| `"env:VAR_NAME"` | 必須有值；未設定或全空白時 Runner 回報設定錯誤，不改用 OAuth、其他 key 或地端佔位值 |
 | 直接字串 | 該值作為 runtime API key |
 | `"none"` 或省略，且有 `baseUrl` | 使用地端 `local-no-auth` 佔位值 |
 | 省略，且為雲端模型 | SDK 的 provider 環境變數或 OAuth 登入資料 |
@@ -79,7 +79,7 @@ Runner 必須有 `provider` 與 `model`。下列為地端配置範例，模型�
 | `compat` | 模型伺服器相容選項，如 `maxTokensField`、`supportsReasoningEffort` |
 | `temperature`、`topP` | 覆寫任務取樣設定 |
 | `thinkingLevel` | 思考強度，由模型與伺服器實際能力決定 |
-| `tools`、`excludeTools` | 工具清單與排除項目 |
+| `tools`、`excludeTools` | 工具白名單與排除項目；空陣列或省略都不會啟用 SDK 預設的讀寫與 shell。平台仍依模式加入檔案連結與委派工具，`excludeTools` 優先 |
 | `noTools` | `all` 停用所有工具，`builtin` 停用內建工具 |
 | `a2aEnabled` | 是否列為可接受委派的目標，預設接受 |
 | `a2a.cardUrl` | 遠端 Agent Card 的絕對 HTTP(S) URL |
@@ -91,6 +91,8 @@ Runner 必須有 `provider` 與 `model`。下列為地端配置範例，模型�
 | `allowSubagentWhenDelegated` | delegated Session 是否可用受管前景 subagent，預設 true |
 
 `a2a.skills` 描述對外能力；`skills/<name>/SKILL.md` 提供 Agent 內部操作知識。Card 宣告與範例見 [A2A.md](A2A.md#catalogcard-與-skills)。
+
+前台 `/api/agents` 與 `/api/agents/:id` 只回傳代理人識別、顯示資訊與模型摘要；管理員另可查看 Runner endpoint。這兩個 API 都不回傳原始配置或模型認證。
 
 ## AGENTS.md — 系統提示
 
