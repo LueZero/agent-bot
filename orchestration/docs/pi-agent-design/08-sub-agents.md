@@ -44,7 +44,7 @@
 ### 委派如何路由
 
 - 本機目標：Orchestrator A2A Client 讀取 `{endpoint}/.well-known/agent-card.json`，呼叫本機 Runner A2A Server。
-- 跨主機目標：Orchestrator A2A Client 讀取 Catalog 的 `a2a.cardUrl`，直接呼叫 Card 宣告的 A2A Server（對方 Runner 或 Gateway）。Card 宣告 delegation profile 時帶單層委派 envelope，否則送標準文字 Task；後者不保證平台 delegated 模式或結構化交接。相同儲存域的跨主機委派支援檔案參照；目標直接讀寫共用 SMB，來源驗證已完成產出，不複製檔案內容。見[對話流程](../ARCHITECTURE.md#對話流程)與 [A2A.md](../A2A.md)。
+- 跨主機目標：Orchestrator A2A Client 讀取登錄的 `a2a.cardUrl`，呼叫 Card 宣告的介面。同信任域內使用平台委派擴充的 Runner 以 delegated 模式執行；獨立服務使用標準 Message／Task，不必實作平台的子對話或交接工具。
 - 子 Session ID 由「父 Session ＋ 目標 Agent」決定；同一個父 Session 再次委派同一 Agent 會沿用同一個子 Session 與歷史。本機與跨主機使用相同 ID。
 - direct Session 委派時帶短效的委派憑證（HMAC 簽章），綁定使用者、來源 Session、Agent 與父 Run 期限；Orchestrator 拒絕 delegated Session 發起委派。
 
@@ -52,13 +52,13 @@
 
 - 被委派者以 `delegate_status` 回報 `success` 或 `needs_confirmation`（附 `remaining` 說明還缺什麼）。
 - 有效 `delegate_status` 回報立即終止本次執行；來源仍防禦性檢查回報後的其他工具事件，異常時改為 `needs_confirmation`。
-- 上一次委派回報 `needs_confirmation` 時，同一回合不能再委派，必須先詢問使用者。
+- 委派回報 `needs_confirmation` 或結果不明時，本回合不能再派給該目標，也不得改派同一工作來繞過確認。若確定未派送，可先修正；使用者已要求的其他獨立工作仍可由別的目標處理。
 - SSE 結束卻沒收到終止事件，回 `STREAM_INCOMPLETE`，不當成完成。
 
 ### 檔案往返
 
-- **送出**：本輪附件自動合併 filePaths，入口驗證並轉為 fileRefs；本機與相同儲存域的跨主機目標都可直接讀取。
-- **交回**：delegate_status.artifacts 最多 8 個使用者根目錄相對路徑；來源驗證共用檔案與類型、計算 SHA-256，再回傳檔案卡，不複製內容。其他原生產出也會出現在使用者檔案清單。
+- **受管 Runner 共用同一儲存域**：入口合併本輪附件與 `filePaths`，用 A2A 擴充傳授權參照。目標讀寫同一份 SMB，透過 `delegate_status.artifacts` 交回最多 8 個已完成檔案的相對路徑；來源驗證檔案並產生檔案卡，不複製內容。
+- **獨立服務**：附件放在 `Message.parts`；回覆的 Message 或 Task Artifact 可包含檔案 Part，來源驗證後匯入原使用者目錄。見 [A2A 附件傳遞](../A2A.md#附件傳遞)。
 - subagent 的進度、transcript 與插件 artifacts 留在本機 Session 執行資料區。目前 cwd 為 `/agent-data/<userId>`，所有 Agent／Session 共用已驗證使用者檔案樹。AGENTS.md／Skills／工具從 `/agent-config` 載入，程式依 Dockerfile 放置；使用者交付物直接寫入共用根目錄，再以 `link_file` 取得入口下載連結。平台不建立固定分類目錄，詳見[檔案管理](../ARCHITECTURE.md#檔案管理)。
 
 ### 前端呈現

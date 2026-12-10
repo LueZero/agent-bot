@@ -37,6 +37,8 @@ export function nativeMessage(message: ChatMessage): NativeMessage {
             return { type: 'image', source: block.source ?? { type: 'base64', data: block.data, media_type: block.mimeType } };
         if (message.role === 'toolResult' && block.type === 'toolPresentation')
             return { type: 'toolPresentation', card: block.card };
+        if (message.role === 'toolResult' && block.type === 'fileArtifact')
+            return { type: 'fileArtifact', card: block.card };
         return { type: 'text', text: String(block.text ?? '') };
     });
     return { role: message.role, content, timestamp: Date.parse(message.timestamp), toolCallId: message.toolCallId, toolName: message.toolName, isError: message.isError };

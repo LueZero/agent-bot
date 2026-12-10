@@ -25,6 +25,7 @@ test('managed A2A contexts persist lifecycle, isolate owners and replay idempote
   const pendingAborts = new Set();
   let deletionPending = false;
   const active = new Map();
+  const burstSize = 3400;
   const app = express();
   app.use(express.json());
   app.post('/sessions', (req, res) => {
@@ -38,6 +39,9 @@ test('managed A2A contexts persist lifecycle, isolate owners and replay idempote
     prompts++;
     capabilities.push(req.get('x-delegation-capability'));
     res.setHeader('Content-Type', 'text/event-stream');
+    if (req.body.message === 'hello') {
+      res.write(Array.from({ length: burstSize }, (_, index) => `data: ${JSON.stringify({ type: 'thinking_delta', delta: String(index) })}\n\n`).join(''));
+    }
     res.write(`data: ${JSON.stringify({ type: 'text_delta', delta: 'result' })}\n\n`);
     if (req.body.message === 'wait') active.set(`${req.params.id}:${req.body.runId}`, res);
     else {
@@ -157,12 +161,22 @@ test('managed A2A contexts persist lifecycle, isolate owners and replay idempote
   };
   const input = request('run-one');
   const capabilityOptions = options();
+  capabilityOptions.signal = AbortSignal.timeout(15000);
   capabilityOptions.serviceParameters['X-Delegation-Capability'] = 'signed-delegation-capability';
   const [first, duplicate] = await Promise.all([collect(input, capabilityOptions), collect(input, capabilityOptions)]);
   const taskId = first.find(event => event.payload?.$case === 'task').payload.value.id;
   assert.deepEqual(first, duplicate);
   assert.equal(prompts, 1);
   assert.deepEqual(capabilities, ['signed-delegation-capability']);
+  const batches = first.flatMap(event => event.payload?.$case === 'statusUpdate' ? event.payload.value.metadata?.[SESSION_EXTENSION]?.events ?? [] : []);
+  assert.deepEqual(batches.filter(event => event.type === 'thinking_delta').map(event => event.delta),
+    Array.from({ length: burstSize }, (_, index) => String(index)));
+  assert.deepEqual(batches.map(event => event.eventSequence), Array.from({ length: burstSize + 2 }, (_, index) => index));
+  assert.ok(first.length < 160, `Expected the burst to be batched; received ${first.length} SDK events`);
+  const rawManaged = request('managed-raw');
+  rawManaged.message.parts = [{ content: { $case: 'raw', value: Buffer.from('not a shared ref') }, mediaType: 'text/plain', filename: 'sample.txt' }];
+  await assert.rejects(collect(rawManaged), /400|A2A_INPUT_UNSUPPORTED/);
+  assert.equal(prompts, 1, 'standard file input does not widen managed direct prompt admission');
   assert.ok(first.some(event => event.payload?.$case === 'statusUpdate'
     && event.payload.value.metadata?.[SESSION_EXTENSION]?.events?.[0]?.eventSequence === 0));
   assert.deepEqual(await collect({ ...input, message: { ...input.message, messageId: randomUUID() } }), first);

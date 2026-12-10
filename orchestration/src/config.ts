@@ -30,12 +30,6 @@ export const SESSION_ROOT = path.resolve(
   PROJECT_ROOT,
   process.env.SESSION_ROOT ?? 'data/sessions',
 );
-// Sessions are kept until the user deletes them. This only bounds delegated children whose parent
-// is not on this node (cross-host caller reset or retired): they are removed after this many idle days.
-export const SESSION_MAX_AGE_DAYS = parseInt(
-  process.env.SESSION_MAX_AGE_DAYS ?? '30',
-  10,
-);
 
 // ── Agents config dir ──────────────────────────────────────────────────────
 export const AGENTS_DIR = path.resolve(PROJECT_ROOT, 'agents');

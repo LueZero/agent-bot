@@ -20,7 +20,7 @@
 | 右側面板 | 原版檔案分頁、程式碼及文件預覽；網站 URL、獨立 iframe 與 `interactive-card` 可開互動網站 |
 | 檔案管理 | 本人的 SMB 檔案樹、空目錄、上傳、下載、新增目錄、移動／重新命名與刪除 |
 | 平台功能 | 代理人選擇、對話分析與有權限者的排程入口接在聊天上方「工具」之後；手機版放在原版「更多」工具列 |
-| A2A | 顯示委派進度與父子對話關係；子對話唯讀，繼續在父對話操作 |
+| A2A | 可從中央目錄選取遠端 Runner 或獨立 Card 直聊，也可在父對話檢視委派進度；委派子對話唯讀 |
 
 分析及排程使用與工作區設定相同的 body portal、主題、焦點管理和對話框層級，內容獨立捲動。分析進度、失敗與公開狀態錯誤都顯示在分析視窗內；關閉後可從工具列重開同一個進度，不重送分析請求。結果綁定原分析對話，重新分析由視窗內明確操作。排程清單、建立表單及執行記錄在同一視窗切換，沿用既有權限與 API。
 
@@ -38,15 +38,19 @@
 
 `runtime.ts` 使用原有 `src/lib/message-stream.ts` 送出 Prompt、壓縮與控制請求，保留實際 Session ID、Run ID、JWT 和 A2A 續接方式。切換對話只更換顯示訂閱，串流繼續由原 Run 執行；停止仍指向同一 Run。本機 Prompt 串流斷線沿用取消語義；停止尚未確認時維持執行鎖，查詢實際 Run 結果，避免重複送出。重新載入頁面向後端核對既有 Run，不會重新發送 Prompt，也不重播本機已遺失的串流增量。
 
-原版 UI 使用 `base64url(agentId).sessionId` 區分同名 Session；這是顯示層識別碼，不改寫後端 Session、JSONL 或 A2A 協定。`wire.ts` 負責歷史訊息格式對接。沒有可靠的佇列快照時不顯示推測的順序，執行中補充訊息仍走原有 steer／follow-up。
+串流中的錯誤訊息不直接定案；橋接層查詢原 Run，有確認的失敗才送出一次 `prompt_error`。`STOP_UNCONFIRMED` 不是模型錯誤，已確認的取消以 `aborted` 結束。
+
+原版 UI 使用 `base64url(agentId).sessionId` 區分同名 Session；這是顯示層識別碼，不改寫後端 Session、JSONL 或 A2A 協定。新對話建立後，網址隨即包含 `agent` 和 `session`；同一會員可直接複製到另一個分頁讀取歷史，不需先重新整理或再送一次訊息。`wire.ts` 負責歷史訊息格式對接。沒有可靠的佇列快照時不顯示推測的順序，執行中補充訊息仍走原有 steer／follow-up。
 
 工具列的代理人徽章在執行中顯示執行數，否則顯示子對話總數。徽章預留固定位置；圖示模式也保留計數，數字不擠動相鄰工具或 Session 統計。匯入腳本會將切換按鈕放在可捲動工具區外，避免重新匯入後又把徽章裁切掉。
 
-執行狀態由 `GET /api/sessions/:id/runtime?agentId=...` 取得，列表以 `POST /api/sessions/runtime` 每批最多 32 筆查詢。後端驗證所有權後讀取 Runner 的執行鎖、Run、實際模型與啟用工具參數，並回傳可用操作。另一個瀏覽器啟動的 Run 也能被觀察及停止；不另外發送 Prompt 或假裝重播遺失的增量。`unknown`／`cancelling` 顯示等待確認，阻擋新工作；沒有可追蹤的 Run 時，`unknown` 不顯示執行中。
+執行狀態由 `GET /api/sessions/:id/runtime?agentId=...` 取得，列表以 `POST /api/sessions/runtime` 每批最多 32 筆查詢。受管 Runner 可提供執行鎖、實際模型、工具及等待訊息；是否能送出、停止、引導、follow-up 或壓縮，一律依後端 `controls`。另一個瀏覽器啟動的 Run 也能被觀察，不另送 Prompt。`unknown`／`cancelling` 阻擋新工作；沒有可追蹤的 Run 時，`unknown` 不顯示執行中。
+
+標準 Card 的直聊顯示中央 Run 紀錄的 idle／running，不以 `loaded:false` 或 `model:null` 鎖住輸入。只有閒置時可以傳送；不提供停止、引導、follow-up 或壓縮。Web 處理 `session_start`、`text_delta`、`done` 或 `error`，不要求遠端產生 Pi 的 `text_start`。重新整理後仍可讀本地歷史；若對方不提供 `contextId`，不能保證它記得上輪內容。刪除本地記錄不代表獨立服務已刪除資料。
 
 側欄只在分頁可見時每 10 秒背景更新，並沿用同一筆回應中的列表、執行狀態與側欄設定，不因版本變動另發一次查詢。遇到 HTTP 429 時遵守 `Retry-After`（沒有該欄位則等 30 秒）；目前對話的事件串流不受側欄輪詢間隔影響。
 
-等待訊息只包含目前程序接收且仍在 Pi SDK 等待的使用者 steer／follow-up，排除 Runner 內部提示。受理不代表已執行，不提供全域順序或撤回。遠端需在新 Session binding 宣告 `observationVersion:1`；舊端點保留原有查詢及控制，不虛構工具與佇列。完整能力需重新建置 Runner 映像；查詢不會為了載入能力而還原 Session。
+等待訊息只包含目前程序接收且仍在 Pi SDK 等待的使用者 steer／follow-up，排除 Runner 內部提示。受理不代表已執行，不提供全域順序或撤回。受管遠端需在新 Session binding 宣告 `observationVersion:1` 才提供 Runner 即時觀察；不會為了顯示工具與佇列而還原 Session。
 
 協調者的 `/api/workspace/ui?agentId=...` 保存名稱、預覽、釘選、封存及已讀狀態，位於 `SESSION_ROOT/workspace-ui`，以使用者與代理人雜湊分檔並序列化寫入；它不變更 Agent 執行狀態。UI 封存只整理清單；真正刪除仍呼叫 Session 刪除及委派清理流程。刪除同步清除父／子對話的 UI 名稱、預覽、旗標及已讀；共用索引還有其他有效資料時保留，否則刪除空檔案。啟動、每小時維護與 UI 讀寫也會清理殘留，延遲請求不能寫回已刪除對話。後端回傳 202 時顯示部分資料待清理，不當成完整刪除。瀏覽器同步清除父／子的草稿、歷史快取與 Run 紀錄；清單更新會清理已不存在的對話快取。
 
@@ -68,10 +72,10 @@ UI 的 `/workspace` 對應目前登入使用者的共用檔案根目錄，實際
 
 ## 維護與驗證
 
-`src/vendor/pi-web/chat` 保存原版瀏覽器元件圖譜；平台轉接集中在本目錄。`tools/import-pi-chat.cjs` 驗證來源 commit、轉換 TypeScript／JSX、保留 CSS 模組、限制操作入口並將全域樣式限定到 `.pi-chat`。工具列擴充、統計摘要與平台橋接的轉換也在此腳本維護；重新匯入會按上一份來源清單清理不再產生的模組。原版服務端 Agent SDK 不會放進瀏覽器，平台 SDK 版本不變。
+`src/vendor/pi-web/chat` 保存原版瀏覽器元件圖譜；平台轉接集中在本目錄。`tools/import-pi-chat.cjs` 驗證來源 commit、轉換 TypeScript／JSX、保留 CSS 模組、限制操作入口並將全域樣式限定到 `.pi-chat`。工具列擴充、統計摘要與平台橋接的轉換也在此腳本維護；重新匯入會按上一份來源清單清理不再產生的模組。瀏覽器透過平台 API／SSE 操作 Run，不載入服務端 Agent SDK；升級後端不會自動開放新的前台操作。
 
 掛到頁面外層的選單與對話框由 `Portal.tsx` 補上同一樣式範圍，保留原版視窗定位，避開聊天容器的裁切。對話刪除失敗會顯示伺服器錯誤並保留目前對話與草稿；只有入口接受刪除後才清除相關草稿。
 
-`npm run import:pi-chat -- <上游 checkout 路徑>` 可重建匯入內容；匯入時也會從相鄰 `orchestration` 的 SDK 0.79.10 取得相容的 JSON parser。一般安裝與建置不需要上游 checkout。
+`npm run import:pi-chat -- <上游 checkout 路徑>` 可重建匯入內容；匯入時從相鄰 `orchestration` 安裝的 `@earendil-works/pi-ai` 取得串流 JSON parser，並與後端宣告的 SDK 版本比對。[輸入控制轉換](../../../../tools/pi-chat-controls.cjs)讓按鈕、快捷鍵與壓縮命令依同一份 runtime 能力顯示；[側欄修補](../../../../tools/pi-chat-sidebar.patch)保留既有的清單快照重用與 HTTP 429 `Retry-After` 等候行為。一般安裝與建置使用已匯入的檔案，不需要上游 checkout 或後端套件。
 
 驗證指令：`npm run test:chat`、`npm run test:voice`、`npm run typecheck`、`npm run build`。DOM 整合測試載入真正的原版 AppShell 與平台 ChatPage，模擬 HTTP 檢查送出、控制、檔案、跨代理人父子導覽、用量、工具列權限、預覽與使用者隔離。`test/helpers/` 提供獨立 Chrome 的桌面／手機畫面檢查；這些檢查不代表真實模型、跨主機 SMB 或所有瀏覽器均已驗收。

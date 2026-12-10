@@ -69,6 +69,8 @@ export class SecureResourceLoader implements ResourceLoader {
   getThemes()              { return this.inner.getThemes(); }
   getAgentsFiles()         { return this.inner.getAgentsFiles(); }
   getSystemPrompt()        { return this.inner.getSystemPrompt(); }
+  getSystemPromptSource()  { return this.inner.getSystemPromptSource(); }
+  getAppendSystemPromptSources() { return this.inner.getAppendSystemPromptSources(); }
   extendResources(paths: Parameters<ResourceLoader['extendResources']>[0]) {
     return this.inner.extendResources(paths);
   }

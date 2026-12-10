@@ -13,28 +13,25 @@ import path from 'path';
 import { createRequire } from 'module';
 import {
   createAgentSession,
-  createCodingTools,
-  createReadOnlyTools,
   SessionManager as JsonlSessionManager,
   SettingsManager,
   DefaultResourceLoader,
-  estimateTokens,
 } from '@earendil-works/pi-coding-agent';
 import { cleanupSessionResources } from '@earendil-works/pi-ai';
 import type {
   AgentSession,
   ToolDefinition,
-  AuthStorage,
-  ModelRegistry,
   ExtensionFactory,
 } from '@earendil-works/pi-coding-agent';
 import { loadAgentConfig } from './agent-config.js';
 import type { AgentConfig } from './agent-config.js';
 import { SecureResourceLoader } from './secure-resource-loader.js';
 import { OperationalResourceLoader } from './operational-resource-loader.js';
-import { buildAuthStorage, buildModelRegistry, loadModel, prepareSubagentChildRuntime } from './model-loader.js';
+import { buildModelRuntime, loadModel, prepareSubagentChildRuntime } from './model-loader.js';
 import { resolveModelLimits, withSharedContextBackoff } from './model-capacity.js';
+import { estimateConversationTokens } from './context-guard.js';
 import { loadCustomTools } from './tools/loader.js';
+import type { ToolAttachment } from './input-attachments.js';
 import { AGENT_ID, SESSIONS_DIR, STORAGE_DOMAIN_ID } from './config.js';
 import { type StorageBinding } from './shared-storage.js';
 import { normalizeMaxParallel } from './utils/delegation-limits.js';
@@ -102,11 +99,6 @@ export interface SessionEntry {
 
 
 interface SessionDeps {
-  agentConfig: AgentConfig;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  model?: any;
-  authStorage: AuthStorage;
-  modelRegistry: ModelRegistry;
   /** Canonical deployment source. Resources load directly from here, independently of user cwd. */
   sourceAgentDir: string;
   /** 工廠函式：為每個 session 建立專屬工具組（含 delegate_agent / delegate_parallel + link_file） */
@@ -386,7 +378,7 @@ export function recalcOverheadFromSession(entry: SessionEntry, session: any, ses
     const m = msgs[i] as any;
     if (m.role === 'assistant' && m.usage && m.stopReason !== 'aborted' && m.stopReason !== 'error') {
       const msgsBeforeAsst = msgs.slice(0, i);
-      const preMsgEst = msgsBeforeAsst.reduce((acc: number, msg: any) => acc + estimateTokens(msg), 0);
+      const preMsgEst = estimateConversationTokens(msgsBeforeAsst);
       const promptTokens = (m.usage.input ?? 0) + (m.usage.cacheRead ?? 0) + (m.usage.cacheWrite ?? 0);
       const overhead = promptTokens - preMsgEst;
       agentLog('INFO', sessionId, `${logPrefix} promptTokens=${promptTokens} msgEst=${preMsgEst} overhead=${overhead}`);
@@ -400,17 +392,16 @@ export function recalcOverheadFromSession(entry: SessionEntry, session: any, ses
   }
 }
 
-interface ResolvedAttachment { fileId: string; containerPath: string; originalName: string; mimeType: string }
-const _sessionAttachments = new Map<string, ResolvedAttachment[]>();
+const _sessionAttachments = new Map<string, ToolAttachment[]>();
 
 /** 在每次 /prompt 呼叫開始時儲存本次附件；無附件時清除。*/
-export function setSessionAttachments(sessionId: string, attachments: ResolvedAttachment[]): void {
+export function setSessionAttachments(sessionId: string, attachments: ToolAttachment[]): void {
   if (attachments.length > 0) _sessionAttachments.set(sessionId, attachments);
   else _sessionAttachments.delete(sessionId);
 }
 
 /** delegate tool 讀取目前 session 的附件 fileId。*/
-export function getSessionAttachments(sessionId: string): ResolvedAttachment[] {
+export function getSessionAttachments(sessionId: string): ToolAttachment[] {
   return _sessionAttachments.get(sessionId) ?? [];
 }
 
@@ -466,8 +457,11 @@ export async function createSession(
   // Load the allowlist before composing operational hints. A model must never be
   // instructed to call a tool that this agent does not actually expose.
   const agentConfig = await loadAgentConfig(agentDir);
+  if (agentConfig.tools?.some(name => name.includes('*') || /^[+-]/.test(name))) {
+    throw new Error('tools must contain exact tool names, not Pi patterns or modifiers');
+  }
   let entryRef: SessionEntry | undefined;
-  const freshTools = await loadCustomTools(agentDir, () => entryRef?.verifiedAccount);
+  const freshTools = await loadCustomTools(agentDir, () => entryRef?.verifiedAccount, () => getSessionAttachments(sessionId));
   const delegation = {
     enabled: agentConfig.delegation?.enabled === true,
     maxParallel: normalizeMaxParallel(agentConfig.delegation?.maxParallel),
@@ -499,7 +493,7 @@ export async function createSession(
   if (agentConfig.noTools === 'all') {
     allowedTools.clear();
   } else if (agentConfig.noTools === 'builtin') {
-    for (const tool of [...createCodingTools(workspaceDir), ...createReadOnlyTools(workspaceDir)]) allowedTools.delete(tool.name);
+    for (const name of ['read', 'bash', 'powershell', 'edit', 'write', 'grep', 'find', 'ls']) allowedTools.delete(name);
   }
   for (const name of agentConfig.excludeTools ?? []) allowedTools.delete(name);
   const loopGuardExtension = makePromptLoopGuardExtension(
@@ -530,6 +524,8 @@ export async function createSession(
     noPromptTemplates: true,
     additionalPromptTemplatePaths: [path.join(agentDir, 'prompts')],
     noExtensions: true,
+    noThemes: true,
+    disabledBuiltinExtensions: ['mcp'],
     extensionFactories: [
       loopGuardExtension,
       publicProgressExtension,
@@ -558,22 +554,21 @@ export async function createSession(
   // 判斷是建立還是續接
   let isResume = false;
   try {
-    await fs.access(sessionFile);
+    // Opening an empty file makes Pi persist the header even before the first turn.
+    await fs.writeFile(sessionFile, '', { flag: 'wx' });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     isResume = true;
-  } catch {
-    await fs.writeFile(sessionFile, '', 'utf-8');
   }
   agentLog('INFO', sessionId, isResume ? `session:resume user=${userId}` : `session:create user=${userId}`);
 
-  const sessionManager = JsonlSessionManager.open(sessionFile);
+  const sessionManager = JsonlSessionManager.open(sessionFile, sessionDir, workspaceDir);
 
   // 每次新 session 從磁碟重新讀取 agent.json 與 tools/
   // 修改 agent.json（model / maxTokens / provider）或新增/修改自訂工具後，
   // 開新對話即可生效，不需重建或重啟容器。
   // AGENTS.md / skills / prompts 在此建立 AgentSession 時讀取並交給 ResourceLoader；
   // 已快取的 Session 不會在每輪 prompt 自動重新讀取磁碟上的角色內容。
-  const authStorage   = buildAuthStorage(agentConfig);
-  const modelRegistry = buildModelRegistry(authStorage);
   // Local servers may hold a smaller context than agent.json declares; compaction
   // must be planned against the context the server actually loaded.
   const modelLimits   = await resolveModelLimits(agentConfig);
@@ -581,8 +576,11 @@ export async function createSession(
     agentLog('WARN', sessionId,
       `model:limits:clamped configured=${agentConfig.contextWindow ?? '-'}/${agentConfig.maxTokens ?? '-'} effective=${modelLimits.contextWindow}/${modelLimits.maxTokens} serverContext=${modelLimits.serverContextLength ?? 'unknown'}`);
   }
-  const model         = loadModel({ ...agentConfig, contextWindow: modelLimits.contextWindow, maxTokens: modelLimits.maxTokens }, modelRegistry);
-  await prepareSubagentChildRuntime(_deps.sourceAgentDir, { ...agentConfig, contextWindow: modelLimits.contextWindow, maxTokens: modelLimits.maxTokens });
+  const effectiveConfig = { ...agentConfig, contextWindow: modelLimits.contextWindow, maxTokens: modelLimits.maxTokens };
+  const modelRuntime = await buildModelRuntime(effectiveConfig, agentDir);
+  const model = loadModel(effectiveConfig, modelRuntime);
+  modelRuntime.streamSimple = withSharedContextBackoff(modelRuntime.streamSimple.bind(modelRuntime));
+  await prepareSubagentChildRuntime(agentDir, effectiveConfig);
 
   // ── SettingsManager ───────────────────────────────────────────────────────
   // 官方設計（docs/compaction.md）：
@@ -627,16 +625,14 @@ export async function createSession(
     agentDir,
     resourceLoader:  loader,
     sessionManager,
-    authStorage,
-    modelRegistry,
+    modelRuntime,
     settingsManager: sm,
-    ...(model                      ? { model }                            : {}),
+    model,
     tools: [...allowedTools],
     ...(agentConfig.excludeTools   ? { excludeTools: agentConfig.excludeTools } : {}),
     ...(agentConfig.noTools        ? { noTools: agentConfig.noTools }     : {}),
     ...(customTools.length         ? { customTools }                      : {}),
   });
-  session.agent.streamFn = withSharedContextBackoff(session.agent.streamFn);
 
   const entry: SessionEntry = {
     session,
@@ -684,8 +680,13 @@ export async function createSession(
         if (run.turnCount === 1 && run.verificationExpected && run.toolCallCount === 0 && !run.verificationRetryQueued) {
           run.verificationRetryQueued = true;
           agentLog('WARN', sessionId, JSON.stringify({ event: 'verification_retry', reason: 'project_evidence_expected_but_no_tool_call' }));
-          session.followUp(
-            '[平台查證提醒] 這個問題明確涉及目前專案內容，但首輪尚未取得專案證據。請先判斷是否需要使用可用工具查證；若現有可信內容確實充分，請說明依據後再完成回答。',
+          session.sendCustomMessage(
+            {
+              customType: 'platform-verification-reminder',
+              content: '[平台查證提醒] 這個問題明確涉及目前專案內容，但首輪尚未取得專案證據。請先判斷是否需要使用可用工具查證；若現有可信內容確實充分，請說明依據後再完成回答。',
+              display: false,
+            },
+            { deliverAs: 'followUp' },
           ).catch((err: any) => agentLog('WARN', sessionId, `verification_retry:queue_failed ${err.message}`));
         }
         if (run.turnCount >= LOOP_POLICY.softTurnReminder &&
@@ -698,8 +699,13 @@ export async function createSession(
           }));
           // A budget reminder must affect the active tool loop. followUp waits
           // until the loop finishes, so it cannot help the model converge.
-          session.steer(
-            '[平台執行預算提醒] 已接近本次工具迴圈上限。請停止擴張搜尋範圍，使用目前證據完成回答；若必要資訊仍不足，請清楚說明已完成內容、剩餘事項與需要確認的決定。',
+          session.sendCustomMessage(
+            {
+              customType: 'platform-loop-budget-reminder',
+              content: '[平台執行預算提醒] 已接近本次工具迴圈上限。請停止擴張搜尋範圍，使用目前證據完成回答；若必要資訊仍不足，請清楚說明已完成內容、剩餘事項與需要確認的決定。',
+              display: false,
+            },
+            { deliverAs: 'steer' },
           ).catch((err: any) => agentLog('WARN', sessionId, `loop_budget_reminder:steer_failed ${err.message}`));
         }
         if (run.turnCount >= LOOP_POLICY.maxTurnsPerPrompt && !run.abortReason) {

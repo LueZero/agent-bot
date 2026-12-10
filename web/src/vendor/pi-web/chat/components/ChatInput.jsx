@@ -1,7 +1,7 @@
 import { platformFetch as fetch } from "../../../../components/bot/pi-chat/transport";
 import { NativeImg } from "../../../../components/bot/pi-chat/Media";
-import { workspaceContext } from "../../../../components/bot/pi-chat/context";
 import { WorkspaceVoiceButton } from "../../../../components/bot/pi-chat/WorkspaceControls";
+import { workspaceContext } from "../../../../components/bot/pi-chat/context";
 "use client";
 import React, { memo, useRef, useState, useCallback, useEffect, useLayoutEffect, useImperativeHandle, forwardRef } from "react";
 import { clearDraft, getDraft, holdStoredDraft, mergeRestoredSubmissionDraft, mergeRestoredSubmissionText, rekeyDraft as rekeyStoredDraft, setDraft, } from "../lib/draft-store";
@@ -1174,6 +1174,11 @@ export const ChatInput = memo(forwardRef(function ChatInput({ onSend, onAbort, o
         if (!msg && !attachedImages.length && !references.length)
             return;
         onAudioUnlock?.();
+        if (!onCompact && /^\/compact(?:\s|$)/i.test(msg)) {
+            workspaceContext().notify("此對話目前不支援壓縮。");
+            return;
+        }
+        if (!onSend) return;
         const builtinAllowed = !isStreaming || offersBuiltinSlashCommandWhileStreaming(msg);
         if (builtinAllowed && await runBuiltinCommand(msg))
             return;
@@ -1184,14 +1189,14 @@ export const ChatInput = memo(forwardRef(function ChatInput({ onSend, onAbort, o
         // The chips become `[title](#session:id)` tokens at the end of the message,
         // the one form the server expands (lib/session-reference.ts).
         onSend(withSessionReferences(msg, references), attachedImages.length ? attachedImages : undefined);
-    }, [value, attachedImages, isStreaming, runBuiltinCommand, onSend, clearInput, onAudioUnlock]);
+    }, [value, attachedImages, isStreaming, runBuiltinCommand, onCompact, onSend, clearInput, onAudioUnlock]);
     const slashQuery = !compact && value.startsWith("/") && !/\s/.test(value.slice(1))
         ? value.slice(1).toLowerCase()
         : null;
     const filteredSlashCommands = (() => {
         if (slashQuery === null)
             return [];
-        const builtinCommands = isStreaming
+        const builtinCommands = !onCompact ? [] : isStreaming
             ? BUILTIN_SLASH_COMMANDS.filter((command) => command.availableWhileStreaming)
             : BUILTIN_SLASH_COMMANDS;
         const commands = [...builtinCommands, ...(slashCommands ?? [])];
@@ -2686,7 +2691,7 @@ export const ChatInput = memo(forwardRef(function ChatInput({ onSend, onAbort, o
                   </svg>
                   <span className="chat-composer-run-label">{t("chat.followUp")}</span>
                 </button>)}
-            </div>) : (<button onClick={handleSend} disabled={!value.trim() && !attachedImages.length} title={t("chat.send")} aria-label={t("chat.send")} style={{
+            </div>) : (<button onClick={handleSend} disabled={!onSend || (!value.trim() && !attachedImages.length)} title={t("chat.send")} aria-label={t("chat.send")} style={{
                 flexShrink: 0,
                 alignSelf: "flex-end",
                 display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
@@ -2988,7 +2993,7 @@ export const ChatInput = memo(forwardRef(function ChatInput({ onSend, onAbort, o
                   </div>)}
               </div>)}
 
-            {(!isStreaming || isCompacting) && onCompact && (<div>
+            {(isCompacting ? onAbortCompaction : !isStreaming && onCompact) && (<div>
                 <button onClick={isCompacting ? onAbortCompaction : (e) => {
                     if (!isStrayClick(e))
                         onCompact();
@@ -3018,7 +3023,7 @@ export const ChatInput = memo(forwardRef(function ChatInput({ onSend, onAbort, o
                 </button>
               </div>)}
 
-            {isStreaming && (<button onClick={onAbort} title={t("chat.stopAgent")} style={{
+            {isStreaming && onAbort && (<button onClick={onAbort} title={t("chat.stopAgent")} style={{
                     display: "flex", alignItems: "center", gap: 6,
                     padding: "8px 14px",
                     height: controlSize,

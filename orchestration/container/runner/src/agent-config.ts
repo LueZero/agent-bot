@@ -16,8 +16,8 @@
  *   { "provider": "openai", "model": "gpt-4o", "apiKey": "sk-..." }
  *
  * ── 地端模型（設 baseUrl）────────────────────────────────────────────────
- * baseUrl 存在時 Runner 直接構造 Model 物件（openai-completions API），
- * provider 欄位為任意識別字串（如 'vllm'/'ollama'），不需在 SDK 登錄。
+ * baseUrl 存在時 Runner 在 ModelRuntime 註冊 openai-completions 模型；
+ * provider 欄位為任意識別字串（如 'vllm'/'ollama'），不需在 SDK 內建清單內。
  *
  * vLLM（不需 apiKey）：
  *   { "provider": "vllm", "model": "nvidia/Gemma-4-26B-A4B-NVFP4",
@@ -36,6 +36,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import type { AgentProvider, AgentSkill } from '@a2a-js/sdk';
 import { AGENT_DIR } from './config.js';
+import { STANDARD_MODES } from './a2a/standard-files.js';
 
 export type AgentCardSkillConfig = Pick<AgentSkill, 'id' | 'name' | 'description'>
   & Partial<Omit<AgentSkill, 'id' | 'name' | 'description' | 'securityRequirements'>>;
@@ -57,7 +58,7 @@ export interface AgentConfig {
   /**
    * 覆寫 provider 的 API base URL。
    * 地端模型填 runner 可到達的 URL，如 "http://host.docker.internal:11434/v1"。
-   * 設置此欄時 Runner 會直接構造 Model 物件，不經過 SDK 模型登錄查詢。
+   * 設置此欄時 Runner 會在該 Session 的 ModelRuntime 註冊模型。
    */
   baseUrl?: string;
   /**
@@ -168,9 +169,9 @@ function validateA2AConfig(value: unknown, configPath: string): void {
       validateStringList(skill[key], `a2a.skills[${index}].${key}`);
     }
     for (const key of ['inputModes', 'outputModes']) {
-      const modes = skill[key] as unknown[] | undefined;
-      if (modes?.some(mode => mode !== 'text/plain')) {
-        throw new Error(`[agent-config] a2a.skills[${index}].${key} currently supports text/plain only`);
+      const modes = skill[key];
+      if (Array.isArray(modes) && modes.some(mode => !STANDARD_MODES.includes(mode))) {
+        throw new Error(`[agent-config] a2a.skills[${index}].${key} must use supported MIME types: ${STANDARD_MODES.join(', ')}`);
       }
     }
   }

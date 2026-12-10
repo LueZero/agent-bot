@@ -33,7 +33,7 @@ pi 使用模型摘要取代較早的歷史，依 `firstKeptEntryId` 保留近期
 | Overflow | 模型回報 context overflow 後壓縮並嘗試本輪 |
 | Manual | 前台壓縮操作經 Run 與 Session 鎖執行同一套摘要機制 |
 
-手動與自動壓縮都受 `compactionTimeoutMs` 與 Run deadline 約束。未確認停止時維持 `STOP_UNCONFIRMED`，由[對話管理](ARCHITECTURE.md#執行重連與停止)處理。
+手動與自動壓縮都受 `compactionTimeoutMs` 與 Run deadline 約束。這是受管 Runner 的能力；工作區只在 `controls.compact` 允許時提供手動壓縮，獨立 A2A Card 的直聊不提供此操作。未確認停止時維持 `STOP_UNCONFIRMED`，由[對話管理](ARCHITECTURE.md#執行重連與停止)處理。
 
 ## 壓縮參數怎麼算
 

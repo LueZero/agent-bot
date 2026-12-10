@@ -24,13 +24,13 @@
 | Agent 指示 | `agents/<id>/AGENTS.md` | 角色、行為規則與路由指引；本身不是權限隔離 |
 | Skills | `agents/<id>/skills/*/SKILL.md` | 領域知識與操作步驟 |
 | Prompt 範本 | `agents/<id>/prompts/*.md` | 提供可依名稱展開的輸入範本 |
-| 子代理人定義 | `agents/<id>/agents/*.md` | 範例協調者 `main` 使用 |
+| 子代理人定義 | `agents/<id>/agents/*.md` | 定義該 Runner 可啟動的本機子代理人 |
 | 自訂工具 | `agents/<id>/tools/*.js`、`*.mjs` | 建立 Session 時動態載入 |
 | 平台 extension | Runner 內建 | 執行政策（迴圈防護、回合上限）、進度、`pi-subagents` 包裝 |
 | 資源包裝 | `OperationalResourceLoader`、`SecureResourceLoader` | 把安全與操作提示附加到 system prompt |
 
 - 新 Session 讀取 agent.json 與配置資源；既有自訂工具模組的更新須考慮 Node import cache，操作方式見 [設定手冊](../AGENT.md#custom-tools--自訂工具)。
-- 範例協調者 `main` 的路由規則寫在 `AGENTS.md`，並以 `list_agents` 查詢已登錄且允許委派的 Agent。
+- 路由指引可寫在 `AGENTS.md`；可委派的目標由 `list_agents` 依登錄與授權查詢。
 - 目前 cwd 為 `/agent-data/<userId>`，所有 Agent／Session 共用已驗證使用者檔案樹。AGENTS.md／Skills／工具從 `/agent-config` 載入，程式依 Dockerfile 放置；使用者交付物直接寫入共用根目錄，再以 `link_file` 取得入口下載連結。平台不建立固定分類目錄，詳見[檔案管理](../ARCHITECTURE.md#檔案管理)。
 
 ## AGENTS.md 與使用者工作目錄
@@ -52,6 +52,7 @@ flowchart LR
 | 平台是否使用這個預設搜尋？ | 設 `noContextFiles: true`，再用 `agentsFilesOverride` 只注入可信任來源的 AGENTS.md |
 | Skills 跟著使用者 cwd 變嗎？ | 設 `noSkills: true` 關閉一般搜尋，以 `additionalSkillPaths` 明確指定來源 `skills/`；metadata 進 prompt，全文按需讀取 |
 | 使用者上傳 AGENTS.md／.pi/SYSTEM.md 呢？ | 不自動當角色或系統配置載入；Runner 另明確設定 SYSTEM.md 與 APPEND_SYSTEM.md 的來源 |
+| `.pi/mcp.json` 能啟動工具嗎？ | 不能；Runner 停用 `builtin:mcp`，容器預設子程序也以 `--no-mcp` 啟動，見 [15](15-mcp.md) |
 | 兩個 Agent 使用同一使用者目錄會混用角色嗎？ | 各 Runner 的配置來源與每個 AgentSession 的 ResourceLoader 各自組裝；cwd 共用不代表角色檔共用 |
 | 修改後何時生效？ | 新建／重新建立 AgentSession 時讀取；已有記憶體 Session 沒有每輪自動重讀機制。新對話或 Runner 重啟後重新建立 Session 才能確認新內容 |
 | 沒有來源 AGENTS.md 呢？ | 不注入該角色檔；SDK 基底與平台提示仍存在，不會改去採信使用者上傳的同名檔案 |
@@ -60,7 +61,7 @@ flowchart LR
 
 此處指 Runner 建立的 direct／delegated AgentSession。同容器 subagent 的額外 context 繼承由插件及定義控制，見 [08](08-sub-agents.md)，不能直接推定為複製父 Session 的全部 prompt。
 
-驗證使用 [resource-loading.test.mjs](../../container/runner/test/resource-loading.test.mjs) 與其真實 SDK probe：在使用者目錄放入不同的 AGENTS.md、SYSTEM.md 及 Skill，確認 Session 只載入可信任來源的指示與 Skill，且輸出提示包含正確使用者 cwd。
+驗證使用 [resource-loading.test.mjs](../../container/runner/test/resource-loading.test.mjs) 與其真實 SDK probe：在使用者目錄放入不同的 AGENTS.md、SYSTEM.md、Skill 及 MCP 配置，確認來源與工具不越界。測試也經本機模擬模型執行實際 TypeBox 工具、續接舊版 JSONL，並啟動獨立的子代理人 CLI；不需真實帳戶。
 
 ## 後續改善與驗收
 

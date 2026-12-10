@@ -10,14 +10,14 @@ Runner 的模型選擇與容量由配置、SDK 及模型伺服器載入值共同
 
 | 項目 | 行為 |
 |---|---|
-| 模型來源 | 沒有 baseUrl 時由 SDK ModelRegistry 載入，有 baseUrl 時建立相容模型 |
+| 模型來源 | 由 SDK ModelRuntime 載入，有 baseUrl 時在同一 runtime 註冊相容模型 |
 | 地端 context | 配置上限與可探測載入值取較小者；未配置使用 32768 |
 | 地端 maxTokens | 宣告值與 max(1024, floor(context×0.25)) 取較小者；宣告預設 8192 |
 | 載入值探測 | LM Studio state=loaded 的 loaded_context_length，期限 2 秒、快取 30 秒 |
 | 壓縮 | 依有效上限計算 reserveTokens 與 keepRecentTokens |
 | 子程序 | 使用來源 models.json 或 Runner 產生的本機模型配置 |
 
-system prompt 與工具 schema 的開銷隨 Agent 配置改變；Runner 使用 usage 反推或估算，不能套用固定的歷史數字。
+system prompt 與工具 schema 的開銷隨 Agent 配置改變；Runner 使用 usage 反推或估算。Pi 1.8 會把 system 與工具更新保存在對話歷史中，計算對話本身的 token 時排除這些條目，不重複計入固定開銷。
 
 ## 並行與重試
 

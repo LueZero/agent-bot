@@ -5,10 +5,35 @@ export interface ToolPresentation {
   review?: { fields: { label: string; value: string }[] };
 }
 
+export interface FileArtifactCard {
+  name: string;
+  relativePath: string;
+  mimeType: string;
+  sizeBytes: number;
+  downloadPath: string;
+}
+
 export const MAX_TOOL_PRESENTATIONS = 8;
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+export function delegationArtifactCards(value: unknown): FileArtifactCard[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap(item => {
+    const file = record(item);
+    if (!file || typeof file.fileId !== 'string' || !/^f_[\w-]+$/.test(file.fileId)
+      || typeof file.originalName !== 'string' || typeof file.sourcePath !== 'string'
+      || typeof file.mimeType !== 'string' || typeof file.sizeBytes !== 'number'
+      || !Number.isSafeInteger(file.sizeBytes) || file.sizeBytes < 0) return [];
+    return [{ name: file.originalName, relativePath: file.sourcePath, mimeType: file.mimeType,
+      sizeBytes: file.sizeBytes, downloadPath: `/api/files/${file.fileId}` }];
+  });
+}
+
+export function toolFileArtifacts(details: unknown): FileArtifactCard[] {
+  return delegationArtifactCards(record(details)?.verifiedDelegationArtifacts);
 }
 
 function readReview(value: unknown): ToolPresentation['review'] {
@@ -49,7 +74,7 @@ export function toolResultPresentations(details: unknown, failed: boolean): Tool
 
 export function withoutToolPresentations(details: unknown): unknown {
   const fields = record(details);
-  if (!fields || (!('presentation' in fields) && !('presentations' in fields))) return details;
-  const { presentation, presentations, ...rest } = fields;
+  if (!fields || (!('presentation' in fields) && !('presentations' in fields) && !('verifiedDelegationArtifacts' in fields))) return details;
+  const { presentation, presentations, verifiedDelegationArtifacts, ...rest } = fields;
   return rest;
 }

@@ -2,14 +2,14 @@
 
 Runner 在 Node 程序內直接呼叫 Pi SDK 建立 `AgentSession`。一般對話不透過 `pi --mode rpc` 子程序；`pi-subagents` 另以子程序執行同容器子任務，A2A 則由平台負責跨 Agent 通訊。
 
-本篇以專案固定的 **0.79.10** 為準。API 詳細定義見[官方 SDK 文件](https://github.com/earendil-works/pi/blob/v0.79.10/packages/coding-agent/docs/sdk.md)；教材對照索引見 [README](README.md)。
+本篇以專案固定的 **1.9.0**（Node.js ≥22.19.0）為準。API 詳細定義見[官方 SDK 文件](https://github.com/earendil-works/pi/blob/v1.9.0/packages/coding-agent/docs/sdk.md)；教材對照索引見 [README](README.md)。
 
 ## 三層套件怎麼分工
 
 | 套件／元件 | SDK 責任 | 平台如何使用 |
 |---|---|---|
 | `pi-ai` | Provider、Model、串流型別與用量 | `model-loader.ts` 選模型，地端組合相容模型 |
-| `pi-agent-core` | 模型與工具迴圈的底層 Agent | 主要透過 AgentSession 使用；平台包裝 streamFn 與工具事件 |
+| `pi-agent-core` | 模型與工具迴圈的底層 Agent | 主要透過 AgentSession 使用；平台在 ModelRuntime 串流處處理地端容量退避 |
 | `pi-coding-agent` | AgentSession、SessionManager、ResourceLoader、工具與 extension | Runner 在每個使用者對話建立／恢復獨立 AgentSession |
 | `pi-subagents` | 獨立插件，同容器子程序工作 | 平台包裝期限、取消、數量與 delegated 模式限制 |
 | Orchestrator／Runner | SDK 外的產品層 | 認證、使用者目錄、Session／Run 索引、HTTP／SSE、A2A、刪除與 SMB |
@@ -43,8 +43,9 @@ flowchart LR
 ```javascript
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { InMemoryCredentialStore } from '@earendil-works/pi-ai';
 import {
-  AuthStorage, ModelRegistry, SessionManager, SettingsManager,
+  ModelRuntime, SessionManager, SettingsManager,
   DefaultResourceLoader, createAgentSession,
 } from '@earendil-works/pi-coding-agent';
 
@@ -58,10 +59,9 @@ const modelId = process.env.MODEL_ID;
 const apiKey = process.env.MODEL_API_KEY;
 if (!provider || !modelId || !apiKey) throw new Error('Model configuration is required');
 
-const authStorage = AuthStorage.inMemory();
-authStorage.setRuntimeApiKey(provider, apiKey);
-const modelRegistry = ModelRegistry.inMemory(authStorage);
-const model = modelRegistry.find(provider, modelId);
+const modelRuntime = await ModelRuntime.create({ credentials: new InMemoryCredentialStore(), modelsPath: null });
+await modelRuntime.setRuntimeApiKey(provider, apiKey);
+const model = modelRuntime.getModel(provider, modelId);
 if (!model) throw new Error('Model is not registered in this SDK version');
 const instructions = await fs.readFile(path.join(agentDir, 'AGENTS.md'), 'utf8');
 const settingsManager = SettingsManager.inMemory();
@@ -74,10 +74,11 @@ const resourceLoader = new DefaultResourceLoader({
   systemPrompt: '', appendSystemPrompt: [],
   noSkills: true, additionalSkillPaths: [path.join(agentDir, 'skills')],
   noPromptTemplates: true, noExtensions: true, noThemes: true,
+  disabledBuiltinExtensions: ['mcp'],
 });
 await resourceLoader.reload();
 const { session } = await createAgentSession({
-  cwd, agentDir, authStorage, modelRegistry, model, settingsManager, resourceLoader,
+  cwd, agentDir, modelRuntime, model, settingsManager, resourceLoader,
   sessionManager: SessionManager.inMemory(cwd),
   tools: ['read', 'write'],
 });
@@ -95,6 +96,8 @@ try {
 ```
 
 平台在這個組裝方式外，再加入 `SecureResourceLoader`、`OperationalResourceLoader`、平台工具、白名單、附件授權及 Run 控制。範例中的路徑與 API key 由宿主設定；產品 API 不得讓模型自行替換使用者綁定。地端 `baseUrl` 模型與自訂模型走平台 `model-loader.ts`，不能假設所有自訂 ID 都存在於 SDK 內建登錄。
+
+Pi 1.8 的 `AgentSession.abort()` 會取消 SDK 的重試、壓縮和 Agent 迴圈，再等待 idle；發出取消不等於 Run 已停止，平台仍以執行鎖和 Run 紀錄確認。`getSessionStats()` 是整個 Session 已保存的統計，不是一次 `prompt()` 的用量。工具已有可確認的用量時使用工具結果 `usage`，不再透過 `appendUsage()` 重複填入；後者適合有明確模型歸屬、未由訊息或工具計入的獨立用量。
 
 ## 常用 API 與平台責任
 

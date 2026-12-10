@@ -10,7 +10,7 @@
 4. 在 Compose 加入 `agent-<id>` 服務，掛載配置、Session、共用儲存與日誌。
 5. 確認 `/health` 與 Orchestrator 代理人清單。登錄表監看 `agent.json` 變更；模型與資源於新 Session 載入。
 
-遠端代理人在入口只需登錄 `a2a.cardUrl`，設定見[跨主機代理人](#跨主機代理人)。
+遠端代理人以 `a2a.cardUrl` 登錄。先區分同信任域的受管 Runner 與接受匿名委派的獨立服務，再設定認證，見[跨主機代理人](#跨主機代理人)。
 
 ## 目錄結構
 
@@ -19,7 +19,7 @@ agents/<id>/
 ├── agent.json
 ├── AGENTS.md
 ├── Dockerfile               # 有額外容器依賴時使用
-├── models.json              # 子程序模型配置
+├── models.json              # Pi 自訂模型配置
 ├── skills/<name>/SKILL.md
 ├── prompts/<name>.md
 ├── tools/<name>.mjs
@@ -32,8 +32,10 @@ agents/<id>/
 
 | 條件 | 載入方式 |
 |---|---|
-| 沒有 `baseUrl` | 使用 SDK ModelRegistry；provider 與 model 須在可用模型定義內 |
-| 有 `baseUrl` | 建立 OpenAI 相容模型，使用指定 API 位址；provider 為識別名稱 |
+| 沒有 `baseUrl` | 使用 SDK ModelRuntime；provider 與 model 須在可用模型定義內 |
+| 有 `baseUrl` | 在該 Session 的 ModelRuntime 註冊 OpenAI 相容模型與指定 API 位址；provider 為識別名稱 |
+
+目前用 `agent.json` 的 `baseUrl` 自動註冊的是文字模型。需要讓 Runner 自己讀圖時，改由 Pi 的 `models.json` 設定支援視覺的模型與 `input: ["text", "image"]`；在 `agent.json` 選同一組 `provider`／`model`，不加 `baseUrl` 覆寫模型。附件能上傳或經 A2A 轉送，不代表接收端模型能辨識圖像。
 
 Runner 必須有 `provider` 與 `model`。下列為地端配置範例，模型名稱替換為伺服器實際提供的 ID：
 
@@ -42,7 +44,7 @@ Runner 必須有 `provider` 與 `model`。下列為地端配置範例，模型�
   "id": "my-agent",
   "name": "資料代理人",
   "description": "整理資料並產出報表",
-  "endpoint": "http://localhost:10010",
+  "endpoint": "http://localhost:29001",
   "provider": "lmstudio",
   "model": "server-model-id",
   "baseUrl": "http://host.docker.internal:1234/v1",
@@ -83,6 +85,7 @@ Runner 必須有 `provider` 與 `model`。下列為地端配置範例，模型�
 | `noTools` | `all` 停用所有工具，`builtin` 停用內建工具 |
 | `a2aEnabled` | 是否列為可接受委派的目標，預設接受 |
 | `a2a.cardUrl` | 遠端 Agent Card 的絕對 HTTP(S) URL |
+| `a2a.auth` | 匿名獨立服務設 `"none"`；省略時會傳平台服務密鑰，只適用於同一信任域 |
 | `a2a.version`、`a2a.provider` | Card 版本及服務提供者資訊；不是模型 provider |
 | `a2a.skills` | 明確公開的 Card 能力描述，每項含 id、name、description |
 | `delegation.enabled` | direct Session 是否能發起委派，預設 false |
@@ -165,6 +168,8 @@ export default {
 ```
 
 需要每個 Session 的執行期身分時，default export 也可以是工廠函式，接收 `{ Type, getUserAccount, agentDir }` 並回傳工具定義或陣列。`Type` 來自 Runner，`agentDir` 是可信配置來源；`getUserAccount()` 只在執行期間提供經驗證的會員登入名稱，沒有可信帳號時回傳 `undefined`。工具必須在每次呼叫時取得並檢查它，不可讓模型指定帳號，也不可沿用前一輪身分。未傳遞會員身分的排程、語音或遠端工作會得到 `undefined`。
+
+工具工廠也可取得 `getAttachments` 和 `getAttachmentDownloadUrl`。工具執行時，用 `getAttachments()` 選取本輪附件；只需在本地讀檔時，不必產生網址。若要交給外部服務，再呼叫 `await getAttachmentDownloadUrl(file.fileId, signal)`。只有平台已授權對外發布的附件才能取得短效網址；收到標準 A2A 附件本身不代表獲得轉交權限。不要接受模型自填的下載網址，也不要在回覆或日誌中輸出票證。
 
 載入失敗會記錄警告並略過該檔。Node 模組快取仍適用；同一路徑程式內容變更後若未重載，重啟 Runner。
 
@@ -251,7 +256,7 @@ delegated Session 以一次有效 `delegate_status` 結束本次執行：
 }
 ```
 
-`needs_confirmation` 必須附 `remaining`，說明需要父代理人或使用者決定的內容。缺少有效回報或交接後仍呼叫其他工具，來源會要求確認；父代理人本回合停止續派。
+`needs_confirmation` 必須附 `remaining`，說明需要父代理人或使用者決定的內容。缺少有效回報或交接後仍呼叫其他工具，來源會回報該工作的狀態未確認；本輪不再向該目標派送，不可改派同一工作來繞過確認。已要求的獨立工作不受影響。
 
 `artifacts` 最多 8 個已完成檔案，路徑相對於使用者根目錄。工具先驗證存在與範圍，來源再驗證檔案類型並計算 SHA-256，直接交回共用檔案參照。檔案 API 的類型與下載規則見[檔案管理](ARCHITECTURE.md#檔案管理)。
 
@@ -273,7 +278,7 @@ delegated Session 以一次有效 `delegate_status` 結束本次執行：
 
 跨主機與父 Run 政策只能縮限；退避延遲取較嚴格的較大值。Runner 取得有效政策後保留磁碟快取；首次無有效政策時拒絕工作。執行中 Run 使用開始時的政策。
 
-查詢入口為 `GET /api/runtime-policy`，Runner 為 `GET /runtime-policy`；Run API 顯示該次有效值。執行與停止流程見[對話管理](ARCHITECTURE.md#對話管理)。
+工作區從中央 `GET /api/runtime-policy` 取得執行期限；Runner 以服務身分向同一中央入口的 `GET /a2a/runtime-policy` 取得政策。Run API 顯示該次有效值。執行與停止流程見[對話管理](ARCHITECTURE.md#對話管理)。
 
 ## 子代理人
 
@@ -310,13 +315,13 @@ base 提供 Runner 與共用 entrypoint。專業程式安裝在容器目錄；�
 
 ### 本機代理人
 
-Compose 範例沿用專案預設網路：
+以下是通用 Runner 範例。將 `agent-my-agent` 加入 Compose 的 `services`，並備妥 `agents/my-agent` 配置。若範例的主機端連接埠已被使用，請更換並同步修改中央登錄的 `endpoint`。
 
 ```yaml
 agent-my-agent:
   image: agent-base:latest
   ports:
-    - "10010:9999"
+    - "127.0.0.1:29001:9999"
   environment:
     - PORT=9999
     - AGENT_ID=my-agent
@@ -325,6 +330,7 @@ agent-my-agent:
     - FILE_ROOT=/agent-data
     - STORAGE_DOMAIN_ID=${STORAGE_DOMAIN_ID:-shared-main}
     - ORCHESTRATOR_URL=http://orchestrator:9999
+    - ORCHESTRATOR_BASE_URL
     - A2A_SHARED_SECRET=${A2A_SHARED_SECRET}
     - RUNNER_LOGS_DIR=/logs/agents/my-agent
   volumes:
@@ -334,39 +340,24 @@ agent-my-agent:
     - ./logs/agents:/logs/agents
 ```
 
-SMB 直連模式另在 [docker-compose.smb.yml](../docker-compose.smb.yml) 的 `services` 加入這個新服務，覆蓋其檔案掛載：
-
-```yaml
-services:
-  agent-my-agent:
-    volumes:
-      - type: volume
-        source: agent-shared-smb
-        target: /agent-data
-        volume:
-          nocopy: true
-```
-
-啟動時加上 `-f docker-compose.smb.yml`，由節點 `.env` 的 `SMB_SHARE` 與帳密連線。新增 Agent 後執行 `test/shared-storage-deployment.test.mjs`，確認各 Compose 的儲存服務均已覆蓋。
-
-Orchestrator 在 Docker 內會將本機 endpoint 的 localhost／127.0.0.1 改為 `agent-<id>:9999`。OAuth 憑證掛載、SMB 位址與初始化一次的規則依[部署文件](DEPLOYMENT.md#共用-smb-掛載)處理。
+共用儲存的掛載步驟見[新增需要共用儲存的 Runner](SMB.md#新增需要共用儲存的-runner)。Orchestrator 在 Docker 內會將本機 endpoint 的 localhost／127.0.0.1 改為 `agent-<id>:9999`；OAuth 憑證掛載見[部署文件](DEPLOYMENT.md#volume-階段)。
 
 ### 跨主機代理人
 
-目標主機以 endpoint 配置本機 Runner，入口主機以 alias 登錄 Card：
+在中央 Orchestrator 的 `agents/<alias>/agent.json` 登錄目標直接提供的 Card。使用者在 Web 選取這個 alias 即可直聊；其他具有委派權限的 Agent 也可選它：
 
 ```json
 {
   "id": "remote-helper",
   "name": "遠端資料代理人",
   "a2a": {
-    "cardUrl": "http://192.0.2.20:9000/a2a/agents/helper/.well-known/agent-card.json"
+    "cardUrl": "http://192.0.2.20:29002/.well-known/agent-card.json"
   }
 }
 ```
 
-Card 可由目標 Runner 直接公開或由其 Orchestrator Gateway 提供。遠端直聊要求 Session v1；介面及管理 URL 與 Card 同 origin。相關節點使用同一信任域憑證，檔案工作另要求同一 SMB／storageDomainId。
+上例是同信任域的受管 Runner；不要把這種預設會傳送服務密鑰的設定用於未知端點。Runner 可直接發布 Session v1 擴充，以支援工作續接、停止與清理。Card 及其介面、管理 URL 須同 origin。使用共用檔案參照時，兩端須掛載同一 SMB 並使用同一 `storageDomainId`。
 
-直接訪問 Runner 時，`cardUrl` 例如 `http://192.0.2.20:10002/.well-known/agent-card.json`；另一個 Runner 使用它自己的 port。目標會依這次請求的地址產生 Card 服務 URL，遠端直聊與模型委派都沿用相同的 Card 設定。
+alias 是中央目錄中的名稱，不一定等於 Runner 在 Card 宣告的 ID。若要讓受管 Runner 在 direct 模式繼續委派，中央 alias 必須啟用 `delegation.enabled` 並允許目標，Runner 也需啟用對應工具、以 `ORCHESTRATOR_URL` 連到同一中央入口。沒有該父 Run 的中央授權便不能發起委派。
 
-alias 是入口名稱；委派的實際目標 ID 由 Card 提供。目標 Runner 仍向其所屬 Orchestrator 取得政策，managed direct 若需再發起委派，須經該主機 Gateway 建立當地准入索引。詳見 [A2A.md](A2A.md)。
+獨立服務不必部署 Runner 或掛載 SMB。其 Card 與 A2A 1.0 `HTTP+JSON` 介面均接受匿名請求時，在 `cardUrl` 旁設 `"auth": "none"`。直聊與委派都依 Card 支援的 MIME 類型以[標準 A2A Part](A2A.md#標準-a2a-附件)收發，不傳平台內部憑證，也不提供 Runner 專有控制。目前不支援需其他認證方式的外部端點。

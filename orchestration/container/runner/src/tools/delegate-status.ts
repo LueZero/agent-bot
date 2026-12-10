@@ -1,7 +1,7 @@
 /** Structured completion handoff for delegated agents. */
 import fs from 'fs/promises';
 import path from 'path';
-import { Type } from '@earendil-works/pi-ai';
+import { Type } from 'typebox';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { userAgentDir } from '../workspace-layout.js';
 

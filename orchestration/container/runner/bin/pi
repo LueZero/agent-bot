@@ -1,0 +1,3 @@
+#!/bin/sh
+# pi-subagents starts the CLI independently of the parent SDK ResourceLoader.
+exec "$(dirname "$0")/../node_modules/.bin/pi" --no-mcp "$@"

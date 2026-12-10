@@ -8,10 +8,11 @@ import fs from 'fs/promises';
 import path from 'path';
 import { pathToFileURL } from 'node:url';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
-import { Type } from '@earendil-works/pi-ai';
+import { Type } from 'typebox';
 import { AGENT_DIR } from '../config.js';
+import { getAttachmentDownloadUrl, type ToolAttachment } from '../input-attachments.js';
 
-export async function loadCustomTools(agentDir = AGENT_DIR, getUserAccount: () => string | undefined = () => undefined): Promise<ToolDefinition[]> {
+export async function loadCustomTools(agentDir = AGENT_DIR, getUserAccount: () => string | undefined = () => undefined, getAttachments: () => ToolAttachment[] = () => []): Promise<ToolDefinition[]> {
   const toolsDir = path.join(agentDir, 'tools');
   const tools: ToolDefinition[] = [];
 
@@ -20,7 +21,12 @@ export async function loadCustomTools(agentDir = AGENT_DIR, getUserAccount: () =
     for (const file of files.filter(f => f.endsWith('.js') || f.endsWith('.mjs'))) {
       try {
         const mod = await import(pathToFileURL(path.join(toolsDir, file)).href);
-        const exported = typeof mod.default === 'function' ? await mod.default({ Type, getUserAccount, agentDir }) : mod.default;
+        const exported = typeof mod.default === 'function' ? await mod.default({ Type, getUserAccount, agentDir,
+          getAttachments: () => getAttachments().map(({ fileRef, storageUserId: _owner, ...file }) => ({
+            ...file, ...(fileRef ? { fileRef: { storageDomainId: fileRef.storageDomainId, relativePath: fileRef.relativePath } } : {}),
+          })),
+          getAttachmentDownloadUrl: (fileId: string, signal?: AbortSignal) => getAttachmentDownloadUrl(getAttachments(), fileId, signal),
+        }) : mod.default;
         const defs: ToolDefinition[] = Array.isArray(exported) ? exported : exported ? [exported] : [];
         tools.push(...defs);
         console.log(`[runner:tools] loaded ${file}: ${defs.map((d: any) => d.name).join(', ')}`);

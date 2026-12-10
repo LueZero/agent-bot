@@ -8,7 +8,7 @@ import { isSessionClosed, type SessionStore } from '../session/session-store.js'
 import { abortTimeoutMs, policyRevision, restrictPolicy } from '../utils/execution-policy.js';
 import { fetchWithHeaderTimeout } from '../utils/request-lifecycle.js';
 import { runnerAuthHeaders } from '../utils/runner-auth.js';
-import { consumeSSE, StreamFailure } from '../utils/sse.js';
+import { consumeSSE, isUnconfirmedRunEvent, StreamFailure } from '../utils/sse.js';
 
 export interface VoiceAgentBinding {
   userId: string;
@@ -35,7 +35,6 @@ export async function runVoiceAgent(store: SessionStore, binding: VoiceAgentBind
   let resultTooLarge = false;
   let terminal: Record<string, unknown> | undefined;
   let recorded = false;
-  let noUsage = false;
   const onEvent = async (event: Record<string, unknown>) => {
     if (event.type === 'session_start' && !session.a2a && typeof event.runId === 'string' && event.policy) {
       const actualPolicy = restrictPolicy(policy, event.policy);
@@ -57,7 +56,6 @@ export async function runVoiceAgent(store: SessionStore, binding: VoiceAgentBind
       if (event.type === 'done' && usage && typeof usage === 'object'
         && 'inputTokens' in usage && 'outputTokens' in usage
         && typeof usage.inputTokens === 'number' && typeof usage.outputTokens === 'number') {
-        noUsage = usage.inputTokens === 0 && usage.outputTokens === 0;
         if (!session.a2a) await store.updateUsage(binding.sessionId, binding.agentId, {
           inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
         });
@@ -118,17 +116,16 @@ export async function runVoiceAgent(store: SessionStore, binding: VoiceAgentBind
       }
       throw error;
     }
-    if (recorded && terminal) {
-      await store.finishRun(binding.sessionId, runId, terminal.type === 'done' && !noUsage
+    if (recorded && terminal && !isUnconfirmedRunEvent(terminal)) {
+      await store.finishRun(binding.sessionId, runId, terminal.type === 'done'
         ? { status: 'done' }
-        : { status: 'error', errorCode: noUsage ? 'LLM_UNAVAILABLE' : String(terminal.code ?? 'MODEL_ERROR') });
+        : { status: 'error', errorCode: String(terminal.code ?? 'MODEL_ERROR') });
     }
   }
   if (terminal?.type === 'error' && terminal.code === 'MODEL_ERROR') {
     throw new StreamFailure('MODEL_ERROR', '目前代理人的模型服務發生錯誤，請檢查模型服務設定');
   }
   if (!terminal || terminal.type !== 'done') throw new StreamFailure('RUN_FAILED', '代理人任務未完成');
-  if (noUsage) throw new StreamFailure('LLM_UNAVAILABLE', '代理人模型未回覆');
   if (resultTooLarge) throw new StreamFailure('RESULT_TOO_LARGE', '代理人回覆過長，請查看對話');
   if (terminal.paused === true) return { runId, text: text.trim(), paused: true };
   if (!text.trim()) throw new StreamFailure('EMPTY_RESULT', '代理人未提供可播報的結果');

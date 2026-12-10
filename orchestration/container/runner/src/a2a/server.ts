@@ -15,6 +15,7 @@ import type { UserBuilder } from '@a2a-js/sdk/server/express';
 import { Router } from 'express';
 import { AGENT_ID, A2A_SHARED_SECRET, PORT, FILE_ROOT, STORAGE_DOMAIN_ID } from '../config.js';
 import { SHARED_FILES_EXTENSION, verifyStorageGrant, resolveFileReferences, type StorageBinding } from '../shared-storage.js';
+import { resolveInputAttachments } from '../input-attachments.js';
 import type { AgentConfig } from '../agent-config.js';
 import { agentLog } from '../logger.js';
 import {
@@ -22,6 +23,9 @@ import {
   type SessionGrant, type ManagedContext, type Scope,
 } from './sessions.js';
 import { SessionRequestHandler, sessionEnvelope, inputFingerprint } from './session-handler.js';
+import {
+  STANDARD_MODES, collectLinkedFile, negotiateStandardModes, persistableFileParts, readLinkedParts, receiveStandardMessage, validateWireFiles,
+} from './standard-files.js';
 import { SendMessageRequest } from '@a2a-js/sdk';
 export { SESSION_EXTENSION, managedOwnerId } from './sessions.js';
 
@@ -178,7 +182,12 @@ function card(
   agentId = AGENT_ID,
   metadata: AgentCardMetadata = {},
 ): AgentCard {
-  const modes = ['text/plain'];
+  const modes = STANDARD_MODES;
+  const skillModes = (declared?: string[]): string[] => {
+    if (!declared?.length) return modes;
+    if (declared.some(mode => !modes.includes(mode))) throw new Error('A2A_CARD_UNSUPPORTED: unsupported skill MIME');
+    return declared;
+  };
   const name = metadata.name?.trim() || agentId;
   const description = metadata.description?.trim() || `A2A endpoint for ${agentId}.`;
   const skills: AgentSkill[] = metadata.a2a?.skills
@@ -188,8 +197,8 @@ function card(
       description: skill.description,
       tags: skill.tags ?? [],
       examples: skill.examples ?? [],
-      inputModes: skill.inputModes ?? modes,
-      outputModes: skill.outputModes ?? modes,
+      inputModes: skillModes(skill.inputModes),
+      outputModes: skillModes(skill.outputModes),
       securityRequirements: [{ schemes: { runnerService: { list: [] } } }],
     }))
     : [{
@@ -239,8 +248,8 @@ function card(
       }],
       extendedAgentCard: false,
     },
-    defaultInputModes: modes,
-    defaultOutputModes: modes,
+    defaultInputModes: skills.length ? [...new Set(skills.flatMap(skill => skill.inputModes))] : modes,
+    defaultOutputModes: skills.length ? [...new Set(skills.flatMap(skill => skill.outputModes))] : modes,
     skills,
     securitySchemes: {
       runnerService: {
@@ -274,7 +283,7 @@ function standardRunId(taskId: string): string {
   return `a2a-${createHash('sha256').update(taskId).digest('base64url')}`;
 }
 
-function standardPrompt(message: Message): string {
+function managedTextPrompt(message: Message): string {
   const parts = message.parts.map(part => {
     if (part.content?.$case !== 'text' || (part.mediaType && part.mediaType !== 'text/plain')) {
       throw new Error('A2A_INPUT_UNSUPPORTED: this Agent accepts text message parts only');
@@ -284,6 +293,16 @@ function standardPrompt(message: Message): string {
   const prompt = parts.join('\n').trim();
   if (!prompt) throw new Error('A2A_INPUT_INVALID: message must contain non-empty text');
   return prompt;
+}
+
+function delegatedPrompt(taskPrompt: string): string {
+  return `[New delegated task — supersedes any earlier unfinished or interrupted task in this session; do not resume earlier work unless asked below]\n\n` +
+    `${taskPrompt}\n\n[Delegation handoff protocol]\n` +
+    `This transport protocol is not part of the task. When work ends, call delegate_status exactly once; a valid report immediately terminates this delegated run:\n` +
+    `- success: delegated work is fully complete.\n` +
+    `- needs_confirmation: work, a blocker, or a decision remains; explain it in remaining.\n` +
+    `Write deliverables into the current user's shared file root. List completed relative paths in delegate_status.artifacts so the caller receives their handoff references; other files remain available in that same user's file management.\n` +
+    `Do not report status only in ordinary response text, and do not emit more output or call another tool after delegate_status.`;
 }
 
 async function* readSse(response: Response): AsyncGenerator<Record<string, unknown>> {
@@ -321,6 +340,36 @@ async function* readSse(response: Response): AsyncGenerator<Record<string, unkno
   }
 }
 
+async function* readManagedEventBatches(response: Response): AsyncGenerator<Record<string, unknown>[]> {
+  const source = readSse(response);
+  const isDelta = (event: Record<string, unknown>) => event.type === 'thinking_delta' || event.type === 'text_delta';
+  let pending: ReturnType<typeof source.next> | undefined;
+  try {
+    while (true) {
+      const first = await (pending ?? source.next());
+      if (first.done) return;
+      pending = undefined;
+      const batch = [first.value];
+      if (isDelta(first.value)) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const elapsed = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 80); });
+        try {
+          while (batch.length < 64) {
+            pending = source.next();
+            // If the read fails, retain the prefix; awaiting it after this batch surfaces the error.
+            const item = await Promise.race([pending.catch(() => undefined), elapsed]);
+            if (!item || item.done) break;
+            pending = undefined;
+            batch.push(item.value);
+            if (!isDelta(item.value)) break;
+          }
+        } finally { clearTimeout(timer); }
+      }
+      yield batch;
+    }
+  } finally { await source.return(undefined); }
+}
+
 class RunnerDelegationExecutor implements AgentExecutor {
   private readonly running = new Map<string, {
     contextId: string;
@@ -336,6 +385,7 @@ class RunnerDelegationExecutor implements AgentExecutor {
     private readonly agentId: string,
     private readonly taskStore: TaskStoreWithFlush,
     private readonly journal: SessionJournal,
+    private readonly agentCard: AgentCard,
   ) {}
 
   async execute(context: RequestContext, bus: ExecutionEventBus): Promise<void> {
@@ -427,7 +477,7 @@ class RunnerDelegationExecutor implements AgentExecutor {
       const storageBinding = fileMetadata
         ? verifyStorageGrant(fileMetadata.storageGrant, contextId, this.agentId, STORAGE_DOMAIN_ID, A2A_SHARED_SECRET)
         : undefined;
-      const attachments = fileMetadata ? await resolveFileReferences(FILE_ROOT, STORAGE_DOMAIN_ID, storageBinding, fileMetadata.inputs ?? []) : [];
+      const attachments = fileMetadata ? await resolveInputAttachments(storageBinding, fileMetadata.inputs ?? []) : [];
       if (envelope.resolvedAttachments?.length && !fileMetadata) throw new Error('STORAGE_BINDING_REQUIRED: raw attachment paths are not accepted');
       const create = await fetch(`${this.baseUrl}/sessions`, {
         method: 'POST',
@@ -454,7 +504,7 @@ class RunnerDelegationExecutor implements AgentExecutor {
           ...(envelope.deadlineAt ? { 'X-Delegation-Deadline': String(envelope.deadlineAt) } : {}),
         },
         body: JSON.stringify({
-          message: envelope.prompt,
+          message: delegatedPrompt(envelope.prompt),
           attachments,
           runId: envelope.runId ?? taskId,
           traceId: envelope.traceId,
@@ -565,7 +615,7 @@ class RunnerDelegationExecutor implements AgentExecutor {
         return found;
       });
       const fileMetadata = userMessage.metadata?.[SHARED_FILES_EXTENSION] as { inputs?: unknown } | undefined;
-      const attachments = await resolveFileReferences(FILE_ROOT, STORAGE_DOMAIN_ID, managed.storageBinding, fileMetadata?.inputs ?? []);
+      const attachments = await resolveInputAttachments(managed.storageBinding, fileMetadata?.inputs ?? []);
       timer = setTimeout(() => controller.abort(new Error('DEADLINE_EXCEEDED')),
         Math.max(0, Math.min(2_147_483_647, envelope.deadlineAt - Date.now())));
       const requestHeaders = context.context.state.get('headers') as Record<string, unknown> | undefined;
@@ -582,21 +632,33 @@ class RunnerDelegationExecutor implements AgentExecutor {
         body: JSON.stringify({
           ...(envelope.kind === 'compaction'
             ? { customInstructions: envelope.customInstructions }
-            : { message: standardPrompt(userMessage), attachments }),
+            : { message: managedTextPrompt(userMessage), attachments }),
           runId: envelope.operationId, traceId: envelope.operationId,
           deadlineAt: envelope.deadlineAt, executionPolicy: envelope.executionPolicy, verifiedAccount: grant.userAccount,
         }),
         signal: controller.signal,
       });
-      if (!response.ok) throw new Error(`TARGET_ERROR: HTTP ${response.status} ${await response.text()}`);
+      if (!response.ok) {
+        const detail: unknown = response.headers.get('content-type')?.includes('application/json') ? await response.json() : undefined;
+        const code = detail && typeof detail === 'object' && 'code' in detail && typeof detail.code === 'string'
+          && /^[A-Z][A-Z0-9_]{0,63}$/.test(detail.code) ? detail.code : 'TARGET_ERROR';
+        const message = detail && typeof detail === 'object' && 'error' in detail && typeof detail.error === 'string'
+          ? detail.error : `Runner returned HTTP ${response.status}`;
+        await publishStatus(bus, this.taskStore, taskId, contextId, TaskState.TASK_STATE_FAILED, message, {
+          [SESSION_EXTENSION]: { events: [{ type: 'error', code, message, eventSequence: 0 }] },
+        });
+        return;
+      }
       let sequence = 0;
       let failure: string | undefined;
       let result = '';
-      for await (const event of readSse(response)) {
-        if (event.type === 'text_delta' && typeof event.delta === 'string') result += event.delta;
-        if (event.type === 'error') failure = `${String(event.code ?? 'TARGET_ERROR')}: ${String(event.message)}`;
+      for await (const batch of readManagedEventBatches(response)) {
+        for (const event of batch) {
+          if (event.type === 'text_delta' && typeof event.delta === 'string') result += event.delta;
+          if (event.type === 'error') failure = `${String(event.code ?? 'TARGET_ERROR')}: ${String(event.message)}`;
+        }
         await publishStatus(bus, this.taskStore, taskId, contextId, TaskState.TASK_STATE_WORKING, undefined, {
-          [SESSION_EXTENSION]: { events: [{ ...event, eventSequence: sequence++ }] },
+          [SESSION_EXTENSION]: { events: batch.map(event => ({ ...event, eventSequence: sequence++ })) },
         });
       }
       if (result) await this.publishTextChunk(bus, taskId, contextId, result, true);
@@ -621,17 +683,6 @@ class RunnerDelegationExecutor implements AgentExecutor {
       return;
     }
 
-    let prompt: string;
-    try {
-      prompt = standardPrompt(userMessage);
-    } catch (error) {
-      await publishStatus(
-        bus, this.taskStore, taskId, contextId, TaskState.TASK_STATE_FAILED,
-        error instanceof Error ? error.message : String(error),
-      );
-      return;
-    }
-
     const sessionId = standardSessionId(context, userId);
     const sessionOwnerId = standardOwnerId(context, userId);
     const runId = standardRunId(taskId);
@@ -641,12 +692,16 @@ class RunnerDelegationExecutor implements AgentExecutor {
       'X-A2A-Secret': A2A_SHARED_SECRET,
       'X-Forwarded-User': userId,
     };
-    let phase = 'session-create';
+    let phase = 'standard-input';
     let sawError: string | undefined;
     let pendingText = '';
     let failed = false;
+    const linked = new Set<string>();
 
     try {
+      const modes = negotiateStandardModes(userMessage, this.agentCard, context.request.configuration?.acceptedOutputModes);
+      const input = await receiveStandardMessage(userMessage, sessionOwnerId, controller.signal);
+      phase = 'session-create';
       const create = await fetch(`${this.baseUrl}/sessions`, {
         method: 'POST',
         headers,
@@ -660,13 +715,14 @@ class RunnerDelegationExecutor implements AgentExecutor {
       const response = await fetch(`${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/prompt/stream`, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ message: prompt, runId, traceId: runId }),
+        body: JSON.stringify({ ...input, runId, traceId: runId }),
         signal: controller.signal,
       });
       if (!response.ok) throw new Error(`TARGET_ERROR: HTTP ${response.status} ${await response.text()}`);
 
       for await (const event of readSse(response)) {
-        if (event.type === 'text_delta' && typeof event.delta === 'string') {
+        collectLinkedFile(linked, event);
+        if (modes.has('text/plain') && event.type === 'text_delta' && typeof event.delta === 'string' && event.delta) {
           if (pendingText) {
             await this.publishTextChunk(bus, taskId, contextId, pendingText, false);
           }
@@ -678,8 +734,23 @@ class RunnerDelegationExecutor implements AgentExecutor {
         }
       }
 
+      phase = 'standard-output';
+      const parts = !failed && linked.size ? await readLinkedParts(linked, sessionOwnerId, modes, controller.signal) : [];
       if (pendingText) await this.publishTextChunk(bus, taskId, contextId, pendingText, true);
-      else if (!failed) await this.publishTextChunk(bus, taskId, contextId, '', true);
+      else if (!failed && !parts.length) {
+        if (!modes.has('text/plain')) throw new Error('A2A_OUTPUT_UNSUPPORTED: no linked file matched the requested output modes');
+        await this.publishTextChunk(bus, taskId, contextId, '', true);
+      }
+      for (const [index, part] of parts.entries()) {
+        bus.publish(AgentEvent.artifactUpdate({
+          taskId, contextId, append: false, lastChunk: true, metadata: {},
+          artifact: {
+            artifactId: `${taskId}-file-${index + 1}`, name: part.filename, description: '',
+            parts: [part], metadata: {}, extensions: [],
+          },
+        }));
+        await settleTaskEvents(this.taskStore);
+      }
       await publishStatus(
         bus,
         this.taskStore,
@@ -817,10 +888,15 @@ export function buildRunnerA2ARouter(
       userName: userId ?? 'orchestrator',
     };
   };
-  const executor = new RunnerDelegationExecutor(baseUrl, agentId, taskStore, journal);
+  const agentCard = card(baseUrl, agentId, metadata);
+  const executor = new RunnerDelegationExecutor(baseUrl, agentId, taskStore, journal, agentCard);
   const handler = new SessionRequestHandler(
-    card(baseUrl, agentId, metadata),
-    taskStore,
+    agentCard,
+    {
+      save: (task, context) => taskStore.save(persistableFileParts(task), context),
+      load: (id, context) => taskStore.load(id, context),
+      list: (params, context) => taskStore.list(params, context),
+    },
     executor,
   );
   handler.journal = journal;
@@ -836,6 +912,10 @@ export function buildRunnerA2ARouter(
       const token = req.get('x-agent-bot-grant');
       const hasEnvelope = Object.prototype.hasOwnProperty.call(req.body?.message?.metadata ?? {}, SESSION_EXTENSION);
       if (!management && !token && !hasEnvelope) {
+        if (!Object.hasOwn(req.body?.message?.metadata ?? {}, DELEGATION_EXTENSION)) {
+          try { validateWireFiles(req.body?.message?.parts); }
+          catch (error) { throw new SessionError(400, error instanceof Error ? error.message : 'A2A_INPUT_INVALID'); }
+        }
         const contextId = req.body?.message?.contextId ?? req.query.contextId;
         if (typeof contextId === 'string' && await journal.transaction(contextId, async existing => existing)) {
           throw new SessionError(403, 'SESSION_GRANT_REQUIRED');
@@ -863,6 +943,9 @@ export function buildRunnerA2ARouter(
           }
           if (Object.prototype.hasOwnProperty.call(parsed.message.metadata ?? {}, DELEGATION_EXTENSION)) {
             throw new SessionError(400, 'SESSION_ENVELOPE_INVALID');
+          }
+          if (parsed.message.parts.some(part => part.content?.$case === 'raw' || part.content?.$case === 'url')) {
+            throw new SessionError(400, 'A2A_INPUT_UNSUPPORTED: managed tasks use authorized shared file references');
           }
           const envelope = sessionEnvelope(parsed.message);
           const operation = managed.operations[envelope.operationId];

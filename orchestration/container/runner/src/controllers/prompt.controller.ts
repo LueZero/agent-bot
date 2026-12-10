@@ -6,20 +6,23 @@
  */
 
 import type { AgentSessionEvent } from '@earendil-works/pi-coding-agent';
+import type { AgentToolResult } from '@earendil-works/pi-agent-core';
+import type { AssistantMessage } from '@earendil-works/pi-ai';
 import { AGENT_ID } from '../config.js';
 import { agentLog } from '../logger.js';
-import { sumUsage, lastAssistantMessage, hasAssistantText } from '../utils/content.js';
-import { toolResultPresentations, withoutToolPresentations } from '../utils/tool-presentation.js';
+import { addUsage, emptyRunUsage, extractText, lastAssistantMessage } from '../utils/content.js';
+import { toolFileArtifacts, toolResultPresentations, withoutToolPresentations } from '../utils/tool-presentation.js';
 
-export type UsageSnapshot = ReturnType<typeof sumUsage>;
+type UsageSnapshot = ReturnType<typeof emptyRunUsage>;
+export type PromptModelError = Pick<AssistantMessage, 'stopReason' | 'errorMessage'>;
 
 export function handleEvent(
   event: AgentSessionEvent,
   sessionId: string,
   turnIdx: { v: number },
   toolNames: Map<string, string>,
-  usageRef: { v: UsageSnapshot },
-  errorRef: { v?: any },
+  usage: UsageSnapshot,
+  errorRef: { v?: PromptModelError },
   send?: (data: object) => void,
   runId = sessionId,
 ): void {
@@ -54,8 +57,9 @@ export function handleEvent(
     }
 
     case 'message_end': {
-      const msg = (event as any).message;
-      if (msg?.role !== 'assistant') break;
+      const msg = event.message;
+      if (msg.role === 'assistant' || msg.role === 'toolResult') addUsage(usage, msg.usage);
+      if (msg.role !== 'assistant') break;
       if (msg.stopReason === 'error' || msg.stopReason === 'aborted' || msg.errorMessage) {
         // Not terminal yet: pi may auto-retry or compact-and-retry after this. The route
         // reports the final outcome once session.prompt() resolves.
@@ -68,6 +72,10 @@ export function handleEvent(
       }
       break;
     }
+
+    case 'entry_appended':
+      if (event.entry.type === 'usage') addUsage(usage, event.entry.usage);
+      break;
 
     case 'tool_execution_start': {
       toolNames.set(event.toolCallId, event.toolName);
@@ -82,12 +90,13 @@ export function handleEvent(
       toolNames.delete(event.toolCallId);
       // isError 是 Pi SDK event 的頂層欄位，不在 event.result 裡
       // Pi 的 createErrorToolResult() 建出的 result 沒有 .isError，但事件本身有 .isError = true
-      // 備用 event.result?.details?.isError 相容自訂工具（它們用 details.isError）
+      // 自訂工具可能回傳失敗結果而不 throw；Pi 在該事件會設定 isError=false。
       const details = event.result?.details;
-      const isError = event.isError ?? details?.isError ?? false;
-      const rc      = event.result?.content;
-      const presentations = toolResultPresentations(details, isError || details?.isError === true);
-      const summary = Array.isArray(rc) ? (rc.find((c: any) => c?.type === 'text')?.text ?? '').slice(0, 120) : '';
+      const isError = event.isError === true || details?.isError === true;
+      const rc: AgentToolResult<unknown>['content'] | undefined = event.result?.content;
+      const presentations = toolResultPresentations(details, isError);
+      const fileArtifacts = isError ? [] : toolFileArtifacts(details);
+      const summary = (Array.isArray(rc) ? rc.find(content => content?.type === 'text')?.text ?? '' : '').slice(0, 120);
       agentLog(isError ? 'WARN' : 'INFO', sessionId,
         `tool:end name=${toolName} id=${event.toolCallId.split('|')[0]} isError=${isError}${summary ? ` result="${summary}"` : ''}`);
 
@@ -96,35 +105,33 @@ export function handleEvent(
         result: rc,
         details: withoutToolPresentations(details),
         ...(presentations.length ? { presentations } : {}),
+        ...(fileArtifacts.length ? { fileArtifacts } : {}),
         runId, sessionId, agentId: AGENT_ID,
       }); break;
     }
 
     // tool_execution_update: onUpdate() callback 觸發，轉傳工具執行中的即時進度給前台
     case 'tool_execution_update': {
-      const partialResult = (event as any).partialResult;
-      const toolName = (event as any).toolName ?? toolNames.get((event as any).toolCallId) ?? 'tool';
-      if (!partialResult?.content) break;
-      const texts: string[] = Array.isArray(partialResult.content)
-        ? partialResult.content.filter((c: any) => c?.type === 'text').map((c: any) => c.text as string)
-        : [];
-      for (const text of texts) {
-        if (text) {
-          send?.({ type: 'tool_progress', toolName, toolCallId: (event as any).toolCallId, text, sessionId, agentId: AGENT_ID });
+      const { partialResult, toolName, toolCallId } = event;
+      const blocks: AgentToolResult<unknown>['content'] | undefined = partialResult?.content;
+      if (!Array.isArray(blocks)) break;
+      for (const content of blocks) {
+        if (content?.type === 'text' && content.text) {
+          send?.({ type: 'tool_progress', toolName: toolName ?? toolNames.get(toolCallId) ?? 'tool', toolCallId, text: content.text, sessionId, agentId: AGENT_ID });
         }
       }
       break;
     }
 
     case 'compaction_start': {
-      const reason = (event as any).reason ?? 'manual';
+      const { reason } = event;
       agentLog('INFO', sessionId, `compaction:start reason=${reason}`);
       send?.({ type: 'compaction_start', reason, sessionId, agentId: AGENT_ID }); break;
     }
 
     case 'compaction_end': {
-      const result = (event as any).result;
-      const errorMsg = (event as any).errorMessage as string | undefined;
+      const { result, errorMessage: errorMsg } = event;
+      addUsage(usage, result?.usage);
       agentLog(errorMsg ? 'WARN' : 'INFO', sessionId,
         `compaction:end tokensBefore=${result?.tokensBefore ?? 0}${errorMsg ? ` error=${errorMsg}` : ''}`);
       // NOTE: send is intentionally skipped here.
@@ -134,26 +141,26 @@ export function handleEvent(
 
     case 'auto_retry_start':
       agentLog('WARN', sessionId,
-        `model:retry attempt=${(event as any).attempt}/${(event as any).maxAttempts} delayMs=${(event as any).delayMs} error="${(event as any).errorMessage ?? ''}"`);
+        `model:retry attempt=${event.attempt}/${event.maxAttempts} delayMs=${event.delayMs} error="${event.errorMessage ?? ''}"`);
       send?.({
         type: 'model_retry',
-        attempt: (event as any).attempt,
-        maxAttempts: (event as any).maxAttempts,
-        delayMs: (event as any).delayMs,
-        message: (event as any).errorMessage,
+        attempt: event.attempt,
+        maxAttempts: event.maxAttempts,
+        delayMs: event.delayMs,
+        message: event.errorMessage,
         sessionId,
         agentId: AGENT_ID,
       });
       break;
 
     case 'auto_retry_end':
-      agentLog((event as any).success ? 'INFO' : 'ERROR', sessionId,
-        `model:retry:end success=${(event as any).success} attempt=${(event as any).attempt} finalError="${(event as any).finalError ?? ''}"`);
+      agentLog(event.success ? 'INFO' : 'ERROR', sessionId,
+        `model:retry:end success=${event.success} attempt=${event.attempt} finalError="${event.finalError ?? ''}"`);
       send?.({
         type: 'model_retry_end',
-        success: (event as any).success,
-        attempt: (event as any).attempt,
-        finalError: (event as any).finalError,
+        success: event.success,
+        attempt: event.attempt,
+        finalError: event.finalError,
         sessionId,
         agentId: AGENT_ID,
       });
@@ -163,24 +170,23 @@ export function handleEvent(
       send?.({ type: 'turn_end', sessionId, agentId: AGENT_ID, turnIndex: turnIdx.v }); break;
 
     case 'agent_end': {
-      const messages = (event as any).messages ?? [];
-      const assistant = lastAssistantMessage(messages);
-      const errorAssistant = errorRef.v;
-      usageRef.v = sumUsage(messages);
-      const willRetry = (event as any).willRetry === true;
+      const assistant = lastAssistantMessage(event.messages);
+      const willRetry = event.willRetry === true;
       agentLog('INFO', sessionId,
-        `agent:end turns=${turnIdx.v} in=${usageRef.v.inputTokens} out=${usageRef.v.outputTokens} cost=${usageRef.v.totalCostUsd.toFixed(6)} willRetry=${willRetry}`);
+        `agent:end turns=${turnIdx.v} in=${usage.inputTokens} out=${usage.outputTokens} cost=${usage.totalCostUsd.toFixed(6)} willRetry=${willRetry}`);
       agentLog('INFO', sessionId, JSON.stringify({
         event: 'agent_end', turns: turnIdx.v,
-        inputTokens: usageRef.v.inputTokens, outputTokens: usageRef.v.outputTokens,
-        costUsd: usageRef.v.totalCostUsd, willRetry,
+        inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
+        costUsd: usage.totalCostUsd, willRetry,
         stopReason: assistant?.stopReason,
       }));
       if (willRetry) break;
 
-      if (!errorAssistant && (usageRef.v.inputTokens === 0 && usageRef.v.outputTokens === 0) && !hasAssistantText(assistant)) {
+      const hasModelUsage = event.messages.some(message => message.role === 'assistant'
+        && (message.usage?.input || message.usage?.output));
+      if (!errorRef.v && !hasModelUsage && !extractText(assistant?.content).trim()) {
         const message = 'AI service returned no usable response. Check model service connectivity and provider logs.';
-        errorRef.v = { stopReason: 'error', errorMessage: message } as any;
+        errorRef.v = { stopReason: 'error', errorMessage: message };
       }
       break;
     }

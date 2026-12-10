@@ -48,10 +48,13 @@ Runner 從 Agent 配置來源載入提示與 Skills；使用者 cwd 裡的同名
 
 ## 委派與檔案控制
 
-- direct Session 的委派工具使用短效 HMAC capability，綁定使用者、Agent、Session、父 Run 與期限。Orchestrator 檢查來源仍有效、delegation 已啟用及 allowedTargets。
+- 受管 direct Session 的委派工具使用中央簽發的短效 capability，綁定使用者、來源 alias、Session、父 Run 與期限。Runner 的 `ORCHESTRATOR_URL` 須指回同一中央入口；入口檢查父工作仍有效、該 alias 已啟用 delegation 及 `allowedTargets`。
 - delegated Session 的標準工具限完成交接與受管前景 subagent。共用服務密鑰仍有上述執行邊界限制。
 - 檔案 API 與 link_file 從驗證身分決定使用者根目錄，檢查相對路徑、各層符號連結與檔案存在。
 - 跨主機檔案參照要求相同 storageDomainId；儲存使用者受 Session grant 或 storageGrant 簽章保護。授權範圍為使用者檔案根目錄。
+- 外部下載是獨立的單檔 bearer 票證，不是上述使用者授權或 JWT。票證使用專用金鑰驗證及加密，綁定使用者、fileId、檔案 SHA-256 與期限。取得連結者在到期前能讀取該版本，故應限可信接收方、使用 HTTPS，並在代理與外掛日誌遮蔽票證。
+- 匿名外部 Card 必須明確登錄 `a2a.auth: "none"`。無論直聊或委派，Card 與 RPC 都不接收平台服務密鑰、會員標頭、Session／儲存／工具 grant 或委派 capability。標準附件仍可按需提供單檔短效網址，不授權檔案樹。平台不會替需要 OAuth 或自訂 API key 的獨立服務自動登入。
+- 共用儲存的輸入參照不是公開下載網址。工具要求對外發布時，Runner 以已配置的 Orchestrator 回呼、服務身分及限時單檔授權交換下載網址。單靠檔名、fileId 或模型提供的連結不足以簽發票證；對外只傳下載網址，不傳交換授權或服務憑證。
 - 上傳預設上限 10 MB，由 MAX_FILE_SIZE_MB 設定；類型由副檔名及內容檢查，拒絕執行檔／安裝檔。
 - 下載使用 Content-Disposition: attachment 與 X-Content-Type-Options: nosniff。委派 artifacts 最多 8 個完成檔案，來源計算 SHA-256 驗證交付內容。
 
@@ -66,4 +69,4 @@ Runner 從 Agent 配置來源載入提示與 Skills；使用者 cwd 裡的同名
 | CORS | Orchestrator 使用 cors() 允許來源，未配置來源白名單 |
 | WebSocket | /api/ws 以 API key 檢查連線；token 只用於計數，未驗簽。通道目前只提供連線確認與 ping／pong |
 
-**目前沒有跨使用者的 Agent shell 隔離。** cwd 與檔案 API 的歸屬檢查不能限制 bash、程式或絕對路徑操作；整份 SMB、共用執行帳號及服務憑證仍屬同一信任範圍。`npm run audit:files` 會用假使用者做實際探測，跨使用者讀取成立時以退出碼 2 標記未通過。涉及互不信任使用者時，必須另提供每位使用者的檔案可見範圍與執行隔離；目前不可宣稱為強隔離的多租戶環境。檔案與日誌包含對話或工具資料，保存方式見[檔案管理](ARCHITECTURE.md#檔案管理)及[日誌管理](ARCHITECTURE.md#日誌管理)。
+**目前沒有跨使用者的 Agent shell 隔離。** cwd 與檔案 API 的歸屬檢查不能限制 bash、程式或絕對路徑操作；整份 SMB、共用執行帳號及服務憑證仍屬同一信任範圍。檔案流程測試檢查使用者歸屬，不驗證作業系統層級的執行隔離。涉及互不信任使用者時，必須另提供每位使用者的檔案可見範圍與執行隔離；目前不可宣稱為強隔離的多租戶環境。檔案與日誌包含對話或工具資料，保存方式見[檔案管理](ARCHITECTURE.md#檔案管理)及[日誌管理](ARCHITECTURE.md#日誌管理)。

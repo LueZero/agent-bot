@@ -14,12 +14,13 @@ import { readNodePolicy } from '../orchestrator/execution-policy.js';
 import { abortTimeoutMs, failureMessage, restrictPolicy, policyRevision, timeoutSignal } from '../utils/execution-policy.js';
 import { Role, TaskState } from '@a2a-js/sdk';
 import type { SendMessageRequest } from '@a2a-js/sdk';
-import { ClientFactory, DefaultAgentCardResolver, RestTransportFactory } from '@a2a-js/sdk/client';
 import { withA2AExtensions } from '@a2a-js/sdk/client';
-import { fetchAgentCard, pinnedCard, type ResolvedAgentCard } from './card.js';
+import { createPeerClient, fetchAgentCard, type ResolvedAgentCard } from './card.js';
 
 import { SHARED_FILES_EXTENSION, issueStorageGrant } from '../files/shared-storage.js';
 import { SESSION_EXTENSION, sessionBindingFromCard } from './session-client.js';
+import { sendStandardMessage, validateStandardCard } from './standard-message.js';
+import { supportsSecurity } from './standard-output.js';
 
 const DELEGATION_EXTENSION = 'urn:iotbot:delegation:v1';
 const DELEGATION_EVENTS_EXTENSION = 'urn:iotbot:delegation-events:v1';
@@ -61,7 +62,8 @@ export class A2AClient {
     const deadlineAt = Math.min(req.deadlineAt ?? Infinity, Date.now() + (req.timeoutMs ?? policy.delegationTimeoutMs), Date.now() + Math.min(policy.runTimeoutMs, policy.delegationTimeoutMs));
     const lifetime = timeoutSignal(deadlineAt - Date.now(), externalSignal, 'TIMEOUT');
     const signal = lifetime.signal;
-    const userId = req.forwardedUserId ?? this.sessionStore?.get(req.fromSessionId)?.userId ?? `a2a:${req.fromAgentId}`;
+    const authenticatedUser = req.forwardedUserId ?? this.sessionStore?.get(req.fromSessionId)?.userId;
+    const userId = authenticatedUser ?? `a2a:${req.fromAgentId}`;
     const request = { ...req, executionPolicy: policy, toAgentId: agentId, childSessionId: sessionId, runId, traceId, deadlineAt, forwardedUserId: userId };
     const result: A2AResult = {
       callId: runId, runId, childSessionId: sessionId,
@@ -72,20 +74,18 @@ export class A2AClient {
       ...event, delegatedTo: agentId, delegationCallId: runId, runId, childSessionId: sessionId, traceId,
     });
     let sharedTarget = false;
+    let standardCompleted = false;
     let paths: string[] = [];
     let remoteArtifacts: DelegationArtifact[] | undefined;
     let undelivered: string[] | undefined;
-    let artifactEndpoint: string | undefined;
     let skipRunPersistence = false;
+    let dispatchStarted = false;
     try {
       signal.throwIfAborted();
       if (deadlineAt <= Date.now()) throw new StreamFailure('TIMEOUT', 'Delegation deadline has expired');
       if (!isValidSessionId(sessionId)) throw new StreamFailure('INVALID_SESSION', 'Invalid child session ID');
       if (!RUN_ID_PATTERN.test(runId)) throw new StreamFailure('INVALID_RUN', 'Invalid run ID');
-      if (req.remoteForwarded && !agent?.endpoint) {
-        throw new StreamFailure('TARGET_NOT_LOCAL', `Agent "${agentId}" is not local to the receiving orchestrator`);
-      }
-      if (this.sessionStore && !req.remoteForwarded) {
+      if (this.sessionStore) {
         const source = this.sessionStore.getByAgent(req.fromSessionId, req.fromAgentId);
         if (!source || source.mode !== 'direct' || source.userId !== userId || isSessionClosed(source)) {
           skipRunPersistence = true;
@@ -95,6 +95,7 @@ export class A2AClient {
       const existing = this.sessionStore?.getByAgent(sessionId, agentId);
       const endpoint = existing?.agentEndpoint ?? agent?.endpoint;
       const remoteCardUrl = existing?.a2aCleanup?.cardUrl ?? existing?.a2aCardUrl ?? (endpoint ? undefined : agent?.a2a?.cardUrl);
+      const publicPeer = existing?.a2aPublicPeer === true || agent?.a2a?.auth === 'none';
       if (existing && isSessionClosed(existing)) {
         skipRunPersistence = true;
         throw new StreamFailure('SESSION_CLOSED', 'The delegated session is archived or being deleted');
@@ -105,7 +106,7 @@ export class A2AClient {
           sessionId, userId, agentId, mode: 'delegated', storageUserId: req.storageBinding?.storageUserId ?? userId,
           parentSessionId: req.fromSessionId, parentAgentId: req.parentAgentId ?? req.fromAgentId,
           ...(remoteCardUrl ? { a2aCardUrl: remoteCardUrl } : { agentEndpoint: endpoint }),
-          ...(req.originOrchestrator ? { originOrchestrator: req.originOrchestrator } : {}),
+          ...(publicPeer ? { a2aPublicPeer: true } : {}),
         });
       } else {
         await this.sessionStore?.touch?.(sessionId, agentId);
@@ -120,20 +121,42 @@ export class A2AClient {
       if (request.resolvedAttachments?.length && !request.fileRefs?.length) throw new StreamFailure('ATTACHMENT_UNSUPPORTED', 'Raw attachment paths require validated shared file references');
       const connection = timeoutSignal(policy.connectTimeoutMs, signal);
       let target: ResolvedAgentCard;
-      try { target = await fetchAgentCard(cardUrl, connection.signal, { 'X-Forwarded-User': userId }); }
+      const serviceHeaders: Record<string, string> = publicPeer ? {} : { 'X-A2A-Secret': A2A_SHARED_SECRET, 'X-Forwarded-User': userId };
+      try { target = await fetchAgentCard(cardUrl, connection.signal, serviceHeaders); }
       finally { connection.dispose(); }
-      const profile = target.card.capabilities?.extensions.find(item => item.uri === DELEGATION_EXTENSION);
+      const profile = publicPeer ? undefined : target.card.capabilities?.extensions.find(item => item.uri === DELEGATION_EXTENSION);
       const shared = target.card.capabilities?.extensions.find(item => item.uri === SHARED_FILES_EXTENSION);
-      sharedTarget = shared?.params?.storageDomainId === STORAGE_DOMAIN_ID;
-      if ((request.fileRefs?.length || request.resolvedAttachments?.length) && !sharedTarget) {
-        throw new StreamFailure('ATTACHMENT_UNSUPPORTED', 'Target does not support the same shared storage domain');
+      sharedTarget = Boolean(profile) && shared?.params?.storageDomainId === STORAGE_DOMAIN_ID;
+      const portable = Boolean(request.fileRefs?.length && !sharedTarget);
+      const delegationProfile = Boolean(profile) && !portable;
+      if (delegationProfile && !target.card.capabilities?.streaming)
+        throw new StreamFailure('TARGET_INCOMPATIBLE', 'Platform delegation requires A2A streaming for its progress and handoff events');
+      if (portable && profile && shared) throw new StreamFailure('ATTACHMENT_UNSUPPORTED', 'Platform Runner requires a matching shared storage domain for file inputs');
+      if (existing?.a2aCleanup && !delegationProfile)
+        throw new StreamFailure('TARGET_INCOMPATIBLE', 'Previously bound delegated lifecycle is unavailable');
+      if (existing?.standardPeer && delegationProfile)
+        throw new StreamFailure('TARGET_INCOMPATIBLE', 'Previously standard Agent changed its delegation profile');
+      if (!delegationProfile) {
+        validateStandardCard(target.card, publicPeer);
+        if (!profile) await this.sessionStore?.markStandardPeer?.(sessionId, agentId);
+      } else {
+        if (target.card.capabilities?.extensions.some(extension => extension.required))
+          throw new StreamFailure('TARGET_INCOMPATIBLE', 'Delegation cannot satisfy the required A2A extension');
+        if (!supportsSecurity(target.card, target.card.securityRequirements, false))
+          throw new StreamFailure('TARGET_INCOMPATIBLE', 'No supported credential for this Agent Card');
+      }
+      let inputs = request.fileRefs ?? [];
+      const owner = request.storageBinding?.storageUserId ?? authenticatedUser;
+      if (sharedTarget && inputs.length) {
+        if (!this.fileService || !owner) throw new StreamFailure('ATTACHMENT_UNSUPPORTED', 'Shared attachment authorization is unavailable');
+        inputs = this.fileService.authorizeToolInputs(inputs, owner, deadlineAt);
       }
       const targetId = typeof profile?.params?.agentId === 'string' ? profile.params.agentId : agentId;
       const lifecycle = target.card.capabilities?.extensions.find(item => item.uri === SESSION_EXTENSION);
-      if (remoteCardUrl && profile && (existing?.a2aCleanup || lifecycle?.params?.delegatedDeletion === true)) {
+      if (!portable && remoteCardUrl && profile && (existing?.a2aCleanup || lifecycle?.params?.delegatedDeletion === true)) {
         const binding = sessionBindingFromCard(target, sessionId, 'delegated');
         if (binding.agentId !== targetId) throw new StreamFailure('TARGET_INCOMPATIBLE', 'Delegation and lifecycle identities differ');
-        if (existing?.a2aCleanup && ['managementUrl', 'interfaceUrl', 'agentId'].some(key =>
+        if (existing?.a2aCleanup && ['managementUrl', 'interfaceUrl', 'agentId', 'storageDomainId'].some(key =>
           binding[key as keyof typeof binding] !== existing.a2aCleanup![key as keyof typeof binding])) {
           throw new StreamFailure('TARGET_INCOMPATIBLE', 'Delegated lifecycle binding changed');
         }
@@ -142,14 +165,37 @@ export class A2AClient {
       if (this.sessionStore && (!this.sessionStore.getByAgent(sessionId, agentId) || isSessionClosed(this.sessionStore.getByAgent(sessionId, agentId)!))) {
         throw new StreamFailure('SESSION_CLOSED', 'Delegation was deleted before dispatch');
       }
-      const outgoing = { ...request, toAgentId: targetId, remoteForwarded: true,
-        storageBinding: request.storageBinding ?? { storageDomainId: STORAGE_DOMAIN_ID, storageUserId: userId } };
-      ({ paths, remoteArtifacts, undelivered } = await this.streamRemote(
-        { card: target }, outgoing, userId, signal, policy.connectTimeoutMs, result, send, Boolean(profile),
-      ));
+      let prompt = request.prompt;
+      for (const file of [...(request.resolvedAttachments ?? [])].sort((a, b) => b.containerPath.length - a.containerPath.length)) {
+        if (file.containerPath) {
+          prompt = prompt.replaceAll(file.containerPath, () => file.originalName)
+            .replaceAll(file.containerPath.replaceAll('\\', '/'), () => file.originalName);
+        }
+      }
+      if (delegationProfile) {
+        const outgoing = { ...request, prompt, fileRefs: inputs, toAgentId: targetId,
+          storageBinding: request.storageBinding ?? { storageDomainId: STORAGE_DOMAIN_ID, storageUserId: userId } };
+        dispatchStarted = true;
+        ({ paths, remoteArtifacts, undelivered } = await this.dispatchManaged(target, outgoing, serviceHeaders, signal, result, send));
+      } else {
+        const peerContext = existing?.standardPeerContext;
+        if (peerContext && peerContext.interfaceUrl !== target.interfaceUrl)
+          throw new StreamFailure('TARGET_INCOMPATIBLE', 'Previously bound standard delegation endpoint changed');
+        dispatchStarted = true;
+        const standard = await sendStandardMessage(target, {
+          messageId: nanoid(), contextId: peerContext?.contextId, prompt, fileRefs: inputs, files: this.fileService, owner, deadlineAt, signal,
+          headers: serviceHeaders, anonymous: publicPeer, cancelTimeoutMs: abortTimeoutMs(policy),
+          progress: delta => send({ type: 'text_delta', delta }),
+        });
+        if (!profile && standard.contextId && !peerContext)
+          await this.sessionStore?.markStandardPeer?.(sessionId, agentId, { interfaceUrl: target.interfaceUrl, contextId: standard.contextId });
+        if (standard.artifacts.length) result.artifacts = standard.artifacts;
+        result.result = standard.text + artifactHandoff(request, standard.artifacts);
+        standardCompleted = Boolean(result.result.trim());
+      }
       signal.throwIfAborted();
       if (!sharedTarget && (paths.length || remoteArtifacts?.length)) {
-        // Peers without the matching shared-storage capability cannot return portable files.
+        // Platform path manifests are only meaningful inside the negotiated shared-storage domain.
         const names = [...paths, ...(remoteArtifacts ?? []).map(item => item.originalName)];
         undelivered = [...(undelivered ?? []), ...names].slice(0, 20);
         const text = remoteArtifacts ? (result.result ?? '').split('\n\n[Delivered artifacts]\n')[0] : result.result ?? '';
@@ -160,7 +206,7 @@ export class A2AClient {
       if (undelivered?.length) result.undeliveredFiles = undelivered;
       if (paths.length || remoteArtifacts?.length) {
         if (!this.fileService) throw new StreamFailure('ARTIFACT_FAILED', 'Artifact storage is unavailable');
-        result.artifacts = await receiveArtifacts(this.fileService, { ...request, storageBinding: request.storageBinding ?? { storageDomainId: STORAGE_DOMAIN_ID, storageUserId: userId } }, artifactEndpoint ?? '', paths, remoteArtifacts, signal);
+        result.artifacts = await receiveArtifacts(this.fileService, { ...request, storageBinding: request.storageBinding ?? { storageDomainId: STORAGE_DOMAIN_ID, storageUserId: userId } }, '', paths, remoteArtifacts, signal);
         const text = remoteArtifacts ? (result.result ?? '').split('\n\n[Delivered artifacts]\n')[0] : result.result ?? '';
         result.result = rewriteArtifactCards(text, request, result.artifacts) + artifactHandoff(request, result.artifacts);
       }
@@ -188,8 +234,8 @@ export class A2AClient {
       }
     }
     send(result.status === 'done'
-      ? { type: 'delegation_end', result: result.result, artifacts: result.artifacts, undeliveredFiles: result.undeliveredFiles }
-      : { type: 'delegation_error', code: result.errorCode, message: result.errorMessage });
+      ? { type: 'delegation_end', result: result.result, artifacts: result.artifacts, undeliveredFiles: result.undeliveredFiles, ...(standardCompleted ? { standardCompleted: true } : {}) }
+      : { type: 'delegation_error', code: result.errorCode, message: result.errorMessage, ...(!dispatchStarted ? { notDispatched: true } : {}) });
     return result;
   }
 
@@ -207,7 +253,9 @@ export class A2AClient {
       }
       if (event.type === 'text_delta' && typeof event.delta === 'string') parts.push(event.delta);
       if (event.type === 'done') result.usage = event.usage as TokenUsage | undefined;
-      if (event.type === 'delegation_end' && !parts.length && typeof event.result === 'string') parts.push(event.result);
+      if (event.type === 'delegation_end' && typeof event.result === 'string' && !parts.length) {
+        parts.push(event.result);
+      }
       if (event.type === 'delegation_end' && Array.isArray(event.artifacts)) remoteArtifacts = event.artifacts as DelegationArtifact[];
       if (event.type === 'delegation_end' && Array.isArray(event.undeliveredFiles)) {
         undelivered = event.undeliveredFiles.filter((item): item is string => typeof item === 'string').slice(0, 20);
@@ -234,50 +282,23 @@ export class A2AClient {
     return { paths, remoteArtifacts, undelivered };
   }
 
-  private async streamRemote(
-    target: { cardUrl: string } | { card: ResolvedAgentCard },
+  private async dispatchManaged(
+    target: ResolvedAgentCard,
     request: A2ARequest,
-    userId: string,
+    headers: Record<string, string>,
     signal: AbortSignal,
-    connectTimeoutMs: number,
     result: A2AResult,
     send: SendEvent,
-    delegationProfile = true,
   ): Promise<{ paths: string[]; remoteArtifacts?: DelegationArtifact[]; undelivered?: string[] }> {
-    const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit) => {
-      const connection = timeoutSignal(connectTimeoutMs, signal);
-      try {
-        const headers = new Headers(init?.headers);
-        headers.set('X-A2A-Secret', A2A_SHARED_SECRET);
-        headers.set('X-Forwarded-User', userId);
-        return await globalThis.fetch(input, { ...init, headers, redirect: 'error', signal: connection.signal });
-      } finally {
-        connection.dispose();
-      }
-    };
-    let client: Awaited<ReturnType<ClientFactory['createFromUrl']>>;
-    if ('cardUrl' in target) {
-      const cardAddress = new URL(target.cardUrl);
-      client = await new ClientFactory({
-        transports: [new RestTransportFactory()],
-        preferredTransports: ['HTTP+JSON'],
-        cardResolver: new DefaultAgentCardResolver({ fetchImpl }),
-      }).createFromUrl(`${cardAddress.origin}/`, `${cardAddress.pathname}${cardAddress.search}`);
-    } else {
-      // The Card was validated by fetchAgentCard; pin its interface so the SDK cannot be steered elsewhere.
-      client = await new ClientFactory({
-        transports: [new RestTransportFactory({ fetchImpl: (input, init) => globalThis.fetch(input, { ...init, redirect: 'error' }) })],
-        preferredTransports: ['HTTP+JSON'],
-      }).createFromAgentCard(pinnedCard(target.card.card.name || request.toAgentId, target.card.interfaceUrl));
-    }
-
-    const shared = 'card' in target ? target.card.card.capabilities?.extensions.find(item => item.uri === SHARED_FILES_EXTENSION) : undefined;
-    const sharedMetadata = delegationProfile && shared?.params?.storageDomainId === STORAGE_DOMAIN_ID && request.storageBinding
+    const client = await createPeerClient(target);
+    const shared = target.card.capabilities?.extensions.find(item => item.uri === SHARED_FILES_EXTENSION);
+    const sharedMetadata = shared?.params?.storageDomainId === STORAGE_DOMAIN_ID && request.storageBinding
       ? { [SHARED_FILES_EXTENSION]: { inputs: request.fileRefs ?? [], storageGrant: issueStorageGrant(
         request.storageBinding, request.childSessionId!, request.toAgentId, ORCHESTRATOR_BASE_URL,
         request.deadlineAt ?? Date.now() + 120_000, A2A_SHARED_SECRET,
       ) } } : {};
-    const { resolvedAttachments: _localAttachments, storageBinding: _binding, fileRefs: _refs, ...delegationEnvelope } = request;
+    const { resolvedAttachments: _localAttachments, storageBinding: _binding, fileRefs: _refs,
+      filePaths: _paths, shareFileIds: _ids, ...delegationEnvelope } = request;
     const messageRequest: SendMessageRequest = {
       tenant: '',
       metadata: {},
@@ -292,10 +313,8 @@ export class A2AClient {
           filename: '',
           mediaType: 'text/plain',
         }],
-        metadata: delegationProfile
-          ? { ...sharedMetadata, [DELEGATION_EXTENSION]: { ...delegationEnvelope, childSessionId: request.childSessionId, depth: 1 } }
-          : {},
-        extensions: delegationProfile ? [DELEGATION_EXTENSION] : [],
+        metadata: { ...sharedMetadata, [DELEGATION_EXTENSION]: { ...delegationEnvelope, childSessionId: request.childSessionId, depth: 1 } },
+        extensions: [DELEGATION_EXTENSION],
         referenceTaskIds: [],
       },
       configuration: {
@@ -304,19 +323,13 @@ export class A2AClient {
         returnImmediately: false,
       },
     };
-    const headers: Record<string, string> = {
-      'X-A2A-Secret': A2A_SHARED_SECRET,
-      'X-A2A-Origin': ORCHESTRATOR_BASE_URL,
-      'X-Forwarded-User': userId,
-    };
-    if (delegationProfile) withA2AExtensions(DELEGATION_EXTENSION, DELEGATION_EVENTS_EXTENSION)(headers);
+    withA2AExtensions(DELEGATION_EXTENSION, DELEGATION_EVENTS_EXTENSION)(headers);
     let taskId: string | undefined;
     let terminal = false;
     let streamedText = false;
     const textOf = (parts: Array<{ content?: { $case: string; value?: unknown } }> | undefined) =>
       (parts ?? []).map(part => part.content?.$case === 'text' ? String(part.content.value ?? '') : '').join('');
-    const clientStream = client.sendMessageStream(messageRequest, { signal, serviceParameters: headers });
-    // Translates both the Agent Bot event profile and plain A2A Task/Artifact/Message updates into delegation events.
+    const options = { signal, serviceParameters: headers };
     const frames = async function* () {
       const frame = (event: Record<string, unknown>) => `data: ${JSON.stringify(event)}\n\n`;
       const finish = function* (state: TaskState | undefined, message: string) {
@@ -333,32 +346,25 @@ export class A2AClient {
             code: state === TaskState.TASK_STATE_CANCELED ? 'CANCELLED' : codedError?.[1] ?? 'REMOTE_ERROR',
             message: codedError ? text.slice(codedError[0].length) : text,
           });
-        } else if ([TaskState.TASK_STATE_INPUT_REQUIRED, TaskState.TASK_STATE_AUTH_REQUIRED].includes(state)) {
-          // A one-level delegation cannot answer follow-up questions from the remote agent.
+        } else if (state === TaskState.TASK_STATE_INPUT_REQUIRED || state === TaskState.TASK_STATE_AUTH_REQUIRED) {
           terminal = true;
-          yield frame({ type: 'delegation_error', code: 'TARGET_INPUT_REQUIRED', message: message || 'Remote agent requires further input' });
+          const auth = state === TaskState.TASK_STATE_AUTH_REQUIRED;
+          yield frame({ type: 'delegation_error', code: auth ? 'TARGET_AUTH_REQUIRED' : 'TARGET_INPUT_REQUIRED',
+            message: message || (auth ? 'Remote agent requires authentication' : 'Remote agent requires further input') });
         }
       };
-      for await (const item of clientStream) {
+      for await (const item of client.sendMessageStream(messageRequest, options)) {
         const payload = item.payload;
         if (payload?.$case === 'message') {
           const text = textOf(payload.value.parts);
           if (text) { streamedText = true; yield frame({ type: 'text_delta', delta: text }); }
           yield* finish(TaskState.TASK_STATE_COMPLETED, text);
-          continue;
+          return;
         }
         if (payload?.$case === 'task') {
           taskId = payload.value.id;
-          if (!delegationProfile) {
-            const text = (payload.value.artifacts ?? []).map(artifact => textOf(artifact.parts)).join('');
-            if (text) { streamedText = true; yield frame({ type: 'text_delta', delta: text }); }
-          }
           yield* finish(payload.value.status?.state, textOf(payload.value.status?.message?.parts));
-          continue;
-        }
-        if (payload?.$case === 'artifactUpdate' && !delegationProfile) {
-          const text = textOf(payload.value.artifact?.parts);
-          if (text) { streamedText = true; yield frame({ type: 'text_delta', delta: text }); }
+          if (terminal) return;
           continue;
         }
         if (payload?.$case !== 'statusUpdate') continue;
@@ -373,12 +379,13 @@ export class A2AClient {
           }
         }
         yield* finish(payload.value.status?.state, textOf(payload.value.status?.message?.parts));
+        if (terminal) return;
       }
     };
     try {
       return await this.readStream(Readable.from(frames()), result, send, 'delegation_end');
     } catch (error) {
-      if (signal.aborted && taskId) {
+      if (signal.aborted && taskId && !terminal) {
         try {
           await client.cancelTask(
             { tenant: '', id: taskId, metadata: {} },

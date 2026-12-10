@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { once } from 'node:events';
 
-test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, and delete remote contexts', async t => {
+test('one Orchestrator chats through a standalone Runner Card, replays Runs and authorizes managed delegation', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-bot-direct-e2e-'));
   process.env.SESSION_ROOT = path.join(root, 'owner');
   process.env.SESSIONS_DIR = path.join(root, 'runner');
@@ -21,11 +21,13 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
   const { buildSessionsRouter, removeSessionTree } = await import('../src/routes/sessions.ts');
   const { buildMessagesRouter } = await import('../src/routes/messages.ts');
   const { SessionStore } = await import('../src/session/session-store.ts');
-  const { directA2AClient, sessionManagement, resolveSessionBinding, sessionGrant, managedOwnerId, SESSION_EXTENSION } = await import('../src/a2a/session-client.ts');
+  const { directA2AClient, sessionManagement } = await import('../src/a2a/session-client.ts');
+  const { verifyDelegationCapability } = await import('../src/orchestrator/delegation-capability.ts');
+  const { startPromptExecution } = await import('../container/runner/src/services/prompt-execution.service.ts');
+  const { makeDelegateAgentTool } = await import('../container/runner/src/tools/delegate.ts');
+  const { makeListAgentsTool } = await import('../container/runner/src/tools/list-agents.ts');
   const { readNodePolicy } = await import('../src/orchestrator/execution-policy.ts');
   const { FileService } = await import('../src/files/file-service.ts');
-  const files = new FileService();
-  const selected = await files.saveFile({ uploadedBy: 'alice', originalName: 'direct-input.txt', buffer: Buffer.from('shared direct input') });
   const servers = [];
   t.after(async () => {
     for (const server of servers.reverse()) {
@@ -40,6 +42,20 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
     await once(server, 'listening');
     return `http://127.0.0.1:${server.address().port}`;
   };
+  const { DOWNLOAD_PATH, externalDownloadRouter } = await import('../src/files/external-download.ts');
+  const publisher = express();
+  const publisherUrl = await listen(publisher);
+  const files = new FileService();
+  publisher.use(DOWNLOAD_PATH, externalDownloadRouter(files.downloads));
+  const { buildFilesRouter } = await import('../src/routes/files.ts');
+  const { authMiddleware } = await import('../src/middleware/auth.ts');
+  publisher.use('/api/files', express.json(), authMiddleware, buildFilesRouter(files));
+  const runnerConfig = await import('../container/runner/src/config.ts');
+  const oldCallback = runnerConfig.ORCHESTRATOR_URL;
+  runnerConfig.setOrchestratorUrl(publisherUrl);
+  t.after(() => runnerConfig.setOrchestratorUrl(oldCallback));
+  const { getAttachmentDownloadUrl } = await import('../container/runner/src/input-attachments.ts');
+  const selected = await files.saveFile({ uploadedBy: 'alice', originalName: 'direct-input.txt', buffer: Buffer.from('shared direct input') });
   const runtimeSessions = new Map();
   const fixtureCard = { title: 'Worker report', lines: ['  Original output  '], link: { label: 'Open', url: 'https://example.invalid/report' },
     review: { fields: [{ label: 'Period', value: '2026-11' }] } };
@@ -47,8 +63,9 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
   const heldPrompts = new Map();
   const promptWaiters = new Map();
   const abortCalls = [];
-  let delegationGateway;
+  let managedGrant;
   let delegationAttempt;
+  let directory;
   let releaseSlow;
   let slowStarted;
   const started = new Promise(resolve => { slowStarted = resolve; });
@@ -80,12 +97,23 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
     finish?.();
     res.json({ stopped: Boolean(finish) });
   });
-  runnerApp.post('/sessions/:id/prompt/stream', async (req, res) => {
+  runnerApp.post('/sessions/:id/prompt/stream', async (req, res, next) => {
+    if ([...heldPrompts.keys()].some(key => key.startsWith(`${req.params.id}:`)))
+      return res.status(409).json({ code: 'SESSION_BUSY', error: 'Session is busy' });
     if (req.body.message === 'hello') {
-      assert.equal(runtimeSessions.get(req.params.id).storageBinding.storageUserId, 'alice');
-      assert.equal(req.body.verifiedAccount, 'alice-login');
-      assert.deepEqual(req.body.attachments[0].fileRef, selected.fileRef);
-      assert.equal(await fs.readFile(req.body.attachments[0].containerPath, 'utf8'), 'shared direct input');
+      try {
+        assert.equal(req.get('x-delegation-capability'), undefined, 'managed Sessions without catalog opt-in get no capability');
+        assert.equal(runtimeSessions.get(req.params.id).storageBinding.storageUserId, 'alice');
+        assert.equal(req.body.verifiedAccount, 'alice-login');
+        const { toolGrant, ...ref } = req.body.attachments[0].fileRef;
+        assert.deepEqual(ref, selected.fileRef);
+        assert.equal(typeof toolGrant, 'string');
+        const link = new URL(await getAttachmentDownloadUrl(req.body.attachments, selected.fileId));
+        assert.equal(link.origin, process.env.ORCHESTRATOR_BASE_URL);
+        assert.equal(link.pathname, DOWNLOAD_PATH);
+        assert.equal(await (await fetch(publisherUrl + link.pathname + link.search)).text(), 'shared direct input');
+        assert.equal(await fs.readFile(req.body.attachments[0].containerPath, 'utf8'), 'shared direct input');
+      } catch (error) { return next(error); }
     }
     if (req.body.message === 'no-account') assert.equal(req.body.verifiedAccount, undefined);
     promptCounts.set(req.body.message, (promptCounts.get(req.body.message) ?? 0) + 1);
@@ -93,19 +121,52 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
     res.write(`data: ${JSON.stringify({ type: 'session_start', runId: req.body.runId, policy: readNodePolicy() })}\n\n`);
     if (req.body.message === 'hello') {
       res.write(`data: ${JSON.stringify({ type: 'tool_end', toolName: 'report', toolCallId: 'report-1',
-        result: 'done', presentations: [fixtureCard] })}\n\n`);
+        result: [{ type: 'text', text: 'report\ncomplete' }], presentations: [fixtureCard] })}\n\n`);
     }
     res.write(`data: ${JSON.stringify({ type: 'text_delta', delta: `reply:${req.body.message}` })}\n\n`);
     if (req.body.message === 'delegate') {
-      const response = await fetch(`${delegationGateway}/a2a/delegations/stream`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-Delegation-Capability': req.get('x-delegation-capability') ?? '' },
-        body: JSON.stringify({
-          fromAgentId: 'remote-agent', fromSessionId: req.params.id, toAgentId: 'worker',
-          prompt: 'delegated work', runId: 'child-run', parentRunId: req.body.runId,
-        }),
-      });
-      delegationAttempt = { status: response.status, output: await response.text() };
+      managedGrant = req.get('x-delegation-capability');
+      try {
+        const claims = verifyDelegationCapability(managedGrant);
+        assert.equal(claims.sessionId, req.params.id);
+        assert.equal(claims.agentId, 'remote-alias');
+        assert.equal(claims.userId, 'alice');
+        assert.equal(claims.userAccount, 'alice-login');
+        assert.equal(claims.runId, req.body.runId);
+        assert.equal(claims.deadlineAt, req.body.deadlineAt);
+        assert.equal(req.get('x-forwarded-user'), runtimeSessions.get(req.params.id).userId);
+        assert.match(req.get('x-forwarded-user'), /^a2a-/);
+        const grantHeaders = { 'Content-Type': 'application/json', 'X-Delegation-Capability': managedGrant };
+        const alias = catalog.get(claims.agentId);
+        for (const change of [{ delegation: { enabled: false } }, { a2a: { ...alias.a2a, auth: 'none' } },
+          { a2a: { cardUrl: cardUrl + '?replacement' } }]) {
+          catalog.set(claims.agentId, { ...alias, ...change });
+          try { assert.equal((await fetch(`${publisherUrl}/a2a/agents`, { headers: grantHeaders })).status, 403); }
+          finally { catalog.set(claims.agentId, alias); }
+        }
+        for (const [override, expected] of [
+          [{ fromAgentId: 'remote-alias' }, 'CAPABILITY_INVALID'], [{ fromSessionId: 'unrelated' }, 'CAPABILITY_INVALID'],
+          [{ parentRunId: 'different' }, 'CAPABILITY_INVALID'], [{ parentAgentId: 'different' }, 'CAPABILITY_INVALID'],
+          [{ toAgentId: 'unlisted' }, 'TARGET_NOT_ALLOWED'],
+        ]) {
+          const denied = await fetch(`${publisherUrl}/a2a/delegations/stream`, { method: 'POST', headers: grantHeaders,
+            body: JSON.stringify({ fromAgentId: 'remote-agent', fromSessionId: req.params.id, toAgentId: 'worker',
+              prompt: 'not dispatched', runId: 'refused', parentRunId: req.body.runId, ...override }) });
+          assert.equal(denied.status, 403);
+          assert.equal((await denied.json()).code, expected);
+        }
+        const execution = await startPromptExecution(req.params.id, req.body);
+        try {
+          directory = await makeListAgentsTool(req.params.id, () => managedGrant).execute('discover', {});
+          delegationAttempt = await makeDelegateAgentTool(req.params.id, () => managedGrant).execute('delegate', {
+            toAgentId: 'worker', prompt: 'delegated work', filePaths: [selected.relativePath],
+          });
+        } finally { await execution.finish(); }
+      } catch (error) {
+        // The streaming response is already open; surface fixture failures instead of hanging the test.
+        res.end(`data: ${JSON.stringify({ type: 'error', message: String(error) })}\n\n`);
+        return;
+      }
     }
     const finish = () => {
       heldPrompts.delete(`${req.params.id}:${req.body.runId}`);
@@ -133,35 +194,20 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
     runner(req, res, next);
   });
 
-  const targetRegistry = {
-    getA2A: id => id === 'remote-agent' ? { id, endpoint: runnerUrl } : undefined,
-    get: id => id === 'remote-agent' ? { id, endpoint: runnerUrl } : undefined,
-    listA2A: () => [{ id: 'remote-agent', endpoint: runnerUrl }],
-  };
-  const targetApp = express();
-  targetApp.use(express.json());
-  let pendingDeletion = false;
-  targetApp.use((req, res, next) => {
-    if (pendingDeletion && req.method === 'DELETE') return res.status(202).json({ status: 'deleting' });
-    next();
-  });
-  targetApp.use('/a2a', buildA2ARouter({}, targetRegistry));
-  // No legacy remote Session or message API exists: any accidental fallback fails.
-  const targetUrl = await listen(targetApp);
-  const cardUrl = `${targetUrl}/a2a/agents/remote-agent/.well-known/agent-card.json`;
+  const cardUrl = `${runnerUrl}/.well-known/agent-card.json`;
+  const catalog = new Map([['remote-alias', { id: 'remote-alias', name: 'Remote alias', a2a: { cardUrl } }]]);
   const ownerRegistry = {
-    get: id => id === 'remote-alias'
-      ? { id, name: 'Remote alias', a2a: { cardUrl } } : undefined,
+    get: id => catalog.get(id), getA2A: id => catalog.get(id), listA2A: () => [...catalog.values()],
   };
   let store = new SessionStore();
   await store.init();
-  const ownerApp = express();
+  const ownerApp = publisher;
   ownerApp.use(express.json());
   ownerApp.use((req, _res, next) => { const userId = req.get('x-test-user') ?? 'alice'; req.auth = { userId, username: req.get('x-no-account') ? undefined : `${userId}-login`, roles: ['user'] }; next(); });
   ownerApp._agentRegistry = ownerRegistry;
   ownerApp.use('/api/sessions', (req, res, next) => buildSessionsRouter(store)(req, res, next));
   ownerApp.use('/api/messages', (req, res, next) => buildMessagesRouter(store, files)(req, res, next));
-  const ownerUrl = await listen(ownerApp);
+  const ownerUrl = publisherUrl;
   const request = (url, body, extra = {}) => fetch(`${ownerUrl}${url}`, {
     method: 'POST', headers: { 'Content-Type': 'application/json', ...extra },
     body: JSON.stringify(body),
@@ -170,7 +216,7 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
   assert.equal(create.status, 201, await create.clone().text());
   const session = await create.json();
   assert.equal(session.status, 'active');
-  assert.equal(session.a2a.managementUrl, `${targetUrl}/a2a/agents/remote-agent/session/v1`);
+  assert.equal(session.a2a.managementUrl, `${runnerUrl}/a2a/session/v1`);
   assert.equal(runtimeSessions.size, 1);
   assert.equal(session.a2a.observationVersion, 1);
   const observed = await fetch(`${ownerUrl}/api/sessions/${session.sessionId}/runtime?agentId=remote-alias`);
@@ -193,6 +239,13 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
   assert.match(output, /"type":"done"/);
   const recorded = await store.readRun(session.sessionId, 'stable-run');
   assert.ok(recorded.taskId);
+  const publicRun = await (await fetch(`${ownerUrl}/api/sessions/${session.sessionId}/runs/stable-run`)).json();
+  assert.deepEqual(publicRun.fileRefs, [selected.fileRef], 'run inspection does not expose download tickets');
+  const exchangeUrl = `${publisherUrl}/api/files/${selected.fileId}/tool-download`;
+  const proofBody = JSON.stringify({ grant: recorded.fileRefs[0].toolGrant });
+  assert.equal((await fetch(exchangeUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: proofBody })).status, 401);
+  assert.equal((await fetch(exchangeUrl, { method: 'POST', headers: { 'Content-Type': 'application/json',
+    'X-A2A-Secret': process.env.A2A_SHARED_SECRET, 'X-Forwarded-User': 'bob' }, body: proofBody })).status, 403);
   assert.equal(recorded.status, 'done');
   assert.equal(store.get(session.sessionId).turnCount, 1);
   assert.equal(store.get(session.sessionId).tokenUsage.inputTokens, 7);
@@ -213,8 +266,10 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
   assert.equal(store.get(session.sessionId).turnCount, 1, 'Run replay must not increment usage');
   assert.equal(promptCounts.get('hello'), 1);
   const history = await (await fetch(`${ownerUrl}/api/sessions/${session.sessionId}/messages`)).json();
-  assert.deepEqual(history.map(entry => entry.content), ['hello', 'done', 'reply:hello']);
-  assert.deepEqual(history.find(entry => entry.role === 'toolResult')?.blocks.find(block => block.type === 'toolPresentation')?.card, fixtureCard);
+  assert.deepEqual(history.map(entry => entry.content), ['hello', 'report\ncomplete', 'reply:hello']);
+  const reportResult = history.find(entry => entry.role === 'toolResult');
+  assert.equal(reportResult?.blocks.find(block => block.type === 'text')?.text, 'report\ncomplete');
+  assert.deepEqual(reportResult?.blocks.find(block => block.type === 'toolPresentation')?.card, fixtureCard);
   await directA2AClient(store).send(store.get(session.sessionId), 'legacy', 'legacy-run', Date.now() + 5000, readNodePolicy(), () => {});
   const legacyReplay = await request('/api/messages/send', { sessionId: session.sessionId, message: 'legacy', runId: 'legacy-run' });
   assert.match(await legacyReplay.text(), /reply:legacy/);
@@ -268,6 +323,10 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
     sessionId: bobSession.sessionId, runId: 'bob-active-run', message: 'hold-bob',
   }, { 'x-test-user': 'bob' });
   await Promise.all([aliceStarted, bobStarted]);
+  const busy = await request('/api/messages/send', { sessionId: session.sessionId, message: 'another turn', runId: 'busy-test' });
+  const busyEvents = (await busy.text()).split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
+  assert.equal(busyEvents.at(-1)?.code, 'SESSION_BUSY');
+  assert.equal((await store.readRun(session.sessionId, 'busy-test')).errorCode, 'SESSION_BUSY');
   const cancelPayload = { sessionId: session.sessionId, runId: 'alice-cancel-run' };
   assert.equal((await request('/api/messages/abort', cancelPayload, { 'x-test-user': 'bob' })).status, 404);
   const cancelled = await request('/api/messages/abort', cancelPayload);
@@ -282,14 +341,14 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
   })).status, 200);
 
   const active = store.get(session.sessionId);
-  pendingDeletion = true;
+  pendingRunnerDeletion = true;
   const deleted = await fetch(`${ownerUrl}/api/sessions/${session.sessionId}`, { method: 'DELETE' });
   assert.equal(deleted.status, 202, await deleted.clone().text());
   assert.equal(store.get(session.sessionId).status, 'deleting');
   store = new SessionStore();
   await store.init();
   assert.equal(store.get(session.sessionId).status, 'deleting', '202 must retain the durable binding across restart');
-  pendingDeletion = false;
+  pendingRunnerDeletion = false;
   assert.deepEqual(await removeSessionTree(store, undefined, session.sessionId, 'alice'), []);
   assert.equal(store.get(session.sessionId), undefined);
   assert.equal(runtimeSessions.size, 0);
@@ -299,11 +358,9 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
   assert.equal((await afterDelete.json()).status, 'deleted');
   assert.deepEqual(await removeSessionTree(store, undefined, session.sessionId, 'alice'), []);
 
-  // The target Gateway's hidden direct index admits one delegation and owns its child cleanup.
+  // The central alias opts in to delegation. The Runner has a different identity and never owns a central index.
   const { A2AClient } = await import('../src/a2a/client.ts');
   const { InMemoryTaskStore } = await import('@a2a-js/sdk/server');
-  const { AgentCard, Role } = await import('@a2a-js/sdk');
-  const { ClientFactory, RestTransportFactory } = await import('@a2a-js/sdk/client');
   const workerApp = express();
   workerApp.use(express.json());
   workerApp.post('/sessions', (req, res) => {
@@ -313,7 +370,10 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
   let nestedAttempt;
   workerApp.post('/sessions/:id/prompt/stream', async (req, res) => {
     assert.equal(req.get('x-delegation-capability'), undefined, 'delegated Runner must not receive another delegation capability');
-    const nested = await fetch(`${delegationGateway}/a2a/delegations/stream`, {
+    assert.equal(req.get('x-forwarded-user'), 'alice');
+    assert.equal(req.body.verifiedAccount, 'alice-login');
+    assert.equal(await fs.readFile(req.body.attachments[0].containerPath, 'utf8'), 'shared direct input');
+    const nested = await fetch(`${ownerUrl}/a2a/delegations/stream`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-A2A-Secret': process.env.A2A_SHARED_SECRET },
       body: JSON.stringify({
@@ -325,6 +385,7 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
     res.type('text/event-stream').end([
       { type: 'tool_end', toolName: 'report', presentations: [fixtureCard] },
       { type: 'text_delta', delta: 'child result' },
+      { type: 'tool_end', toolName: 'delegate_status', details: { delegateStatus: { status: 'success', artifacts: [] } } },
       { type: 'done' },
     ].map(event => `data: ${JSON.stringify(event)}\n\n`).join(''));
   });
@@ -333,68 +394,31 @@ test('Web remote direct Sessions use A2A across a gateway, persist/replay Runs, 
   const workerUrl = await listen(workerApp);
   workerApp.get('/.well-known/agent-card.json', (_req, res) => res.json(buildRunnerA2ACardJson(workerUrl, 'worker')));
   workerApp.use('/a2a', buildRunnerA2ARouter(new InMemoryTaskStore(), workerUrl, 'worker'));
-  const managedRegistry = {
-    get: id => id === 'worker' ? { id, endpoint: workerUrl }
-      : id === 'remote-agent' ? { id, endpoint: runnerUrl, delegation: { enabled: true, allowedTargets: ['worker'] } } : undefined,
-    getA2A(id) { return this.get(id); },
-    listA2A() { return [this.get('remote-agent'), this.get('worker')]; },
-  };
-  const targetStore = new SessionStore();
-  await targetStore.init();
-  const managedApp = express();
-  managedApp.use(express.json());
-  managedApp.use('/a2a', buildA2ARouter(new A2AClient(managedRegistry, targetStore), managedRegistry, targetStore));
-  delegationGateway = await listen(managedApp);
-  const managedCardUrl = `${delegationGateway}/a2a/agents/remote-agent/.well-known/agent-card.json`;
-  const binding = await resolveSessionBinding({ id: 'remote-alias', a2a: { cardUrl: managedCardUrl } }, 'managed-parent', AbortSignal.timeout(5000));
-  const managedSession = { sessionId: binding.contextId, userId: 'alice', agentId: 'remote-alias', a2a: binding };
-  const invalidCreate = await sessionManagement(managedSession, 'create', 'PUT', '', { mode: 'delegated' });
-  assert.equal(invalidCreate.status, 400);
-  assert.equal(targetStore.get(binding.contextId), undefined, 'invalid create must not leave a shadow index');
-  assert.equal((await sessionManagement(managedSession, 'create', 'PUT', '', { mode: 'direct' })).status, 200);
-  const shadow = targetStore.get(binding.contextId);
-  assert.equal(shadow.executionContext, true);
-  assert.equal(shadow.mode, 'direct');
-  assert.equal(shadow.userId, managedOwnerId(process.env.ORCHESTRATOR_BASE_URL, 'alice'));
-  assert.equal(targetStore.listByUser(shadow.userId).length, 0);
-  const card = AgentCard.fromJSON(await (await fetch(managedCardUrl, { headers: { 'X-A2A-Secret': process.env.A2A_SHARED_SECRET } })).json());
-  const client = await new ClientFactory({ transports: [new RestTransportFactory()], preferredTransports: ['HTTP+JSON'] }).createFromAgentCard(card);
-  for await (const _event of client.sendMessageStream({
-    tenant: '', metadata: {},
-    message: {
-      messageId: 'managed-run', contextId: binding.contextId, taskId: '', role: Role.ROLE_USER,
-      parts: [{ content: { $case: 'text', value: 'delegate' }, metadata: {}, filename: '', mediaType: 'text/plain' }],
-      metadata: { [SESSION_EXTENSION]: { operationId: 'managed-run', deadlineAt: Date.now() + 20000, executionPolicy: readNodePolicy() } },
-      extensions: [SESSION_EXTENSION], referenceTaskIds: [],
-    },
-    configuration: { acceptedOutputModes: ['text/plain'], returnImmediately: false, taskPushNotificationConfig: undefined },
-  }, {
-    signal: AbortSignal.timeout(25000),
-    serviceParameters: {
-      'X-A2A-Secret': process.env.A2A_SHARED_SECRET,
-      'X-Agent-Bot-Grant': sessionGrant(binding, 'alice', 'send'),
-      'A2A-Extensions': SESSION_EXTENSION,
-    },
-  })) { /* Drain the actual SDK Task stream. */ }
-  assert.equal(delegationAttempt.status, 200, delegationAttempt.output);
-  assert.match(delegationAttempt.output, /child result/);
-  const delegatedResult = delegationAttempt.output.split('\n')
-    .filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)))
-    .find(event => event.type === 'tool_end' && event.toolName === 'report');
-  assert.deepEqual(delegatedResult?.presentations, [fixtureCard]);
-  assert.equal(nestedAttempt, 403);
-  assert.equal(targetStore.getTree(binding.contextId).length, 2);
-  pendingRunnerDeletion = true;
-  assert.equal((await sessionManagement(managedSession, 'delete', 'DELETE')).status, 202);
-  assert.equal(targetStore.get(binding.contextId).status, 'deleting');
-  assert.equal(targetStore.pendingDeletions().length, 0, 'target housekeeping must not bypass the pending Runner Extension deletion');
-  pendingRunnerDeletion = false;
-  const managedDelete = await sessionManagement(managedSession, 'delete', 'DELETE');
+  catalog.set('worker', { id: 'worker', name: 'Worker', endpoint: workerUrl });
+  catalog.get('remote-alias').delegation = { enabled: true, allowedTargets: ['worker'], maxParallel: 1 };
+  ownerApp.use('/a2a', buildA2ARouter(new A2AClient(ownerRegistry, store, files), ownerRegistry, store, files));
+  const managed = await (await request('/api/sessions', { agentId: 'remote-alias' })).json();
+  assert.equal(managed.a2a.delegationEnabled, true);
+  const managedOutput = await (await request('/api/messages/send', { sessionId: managed.sessionId, message: 'delegate', runId: 'managed-run' })).text();
+  assert.match(managedOutput, /"type":"done"/, managedOutput);
+  assert.deepEqual(directory.details.agents.map(item => item.id), ['worker']);
+  assert.match(delegationAttempt.content[0].text, /child result/);
+  assert.deepEqual(delegationAttempt.details.presentations, [fixtureCard]);
+  assert.equal(nestedAttempt, 401);
+  const tree = store.getTree(managed.sessionId);
+  assert.equal(tree.length, 2);
+  const child = tree.find(record => record.mode === 'delegated');
+  assert.equal(child.parentAgentId, 'remote-alias');
+  assert.equal(child.parentSessionId, managed.sessionId);
+  assert.equal(child.userId, 'alice');
+  assert.equal(runtimeSessions.get(child.sessionId).parentAgentId, 'remote-alias');
+  assert.equal((await fetch(`${ownerUrl}/a2a/agents`, { headers: { 'X-Delegation-Capability': managedGrant } })).status, 403,
+    'a completed parent Run cannot use its former capability');
+  const managedDelete = await fetch(`${ownerUrl}/api/sessions/${managed.sessionId}`, { method: 'DELETE' });
   assert.equal(managedDelete.status, 200, await managedDelete.clone().text());
-  assert.equal(targetStore.getTree(binding.contextId).length, 0);
+  assert.equal(store.getTree(managed.sessionId).length, 0);
   assert.equal(runtimeSessions.size, 0);
-  assert.equal((await sessionManagement(managedSession, 'create', 'PUT', '', { mode: 'direct' })).status, 409);
-  assert.equal(targetStore.get(binding.contextId), undefined, 'late create must not resurrect the Gateway admission index');
+  assert.equal((await sessionManagement(managed, 'create', 'PUT', '', { mode: 'direct' })).status, 409);
 });
 
 test('browser reattaches an A2A stream using event IDs without replaying visible deltas', async t => {

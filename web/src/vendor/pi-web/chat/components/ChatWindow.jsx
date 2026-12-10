@@ -1,7 +1,8 @@
+import { useSessionControls } from "../../../../components/bot/pi-chat/runtime";
 import { platformFetch as fetch } from "../../../../components/bot/pi-chat/transport";
 import { NativeA } from "../../../../components/bot/pi-chat/Media";
-import { NativeArtifacts } from "../../../../components/bot/pi-chat/NativeArtifact";
 import { ToolResultCards, ToolResultReviewContext } from "../../../../components/bot/pi-chat/ToolResultCards";
+import { NativeArtifacts } from "../../../../components/bot/pi-chat/NativeArtifact";
 "use client";
 import { registerAbortHandler } from "../hooks/useKeyboardShortcuts";
 import { isHiddenRelation, SIDE_BOUNDARY_MESSAGE_TYPE } from "../lib/session-family";
@@ -214,6 +215,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     const hasStreamingContent = useStreamingSelector(streamingStore, selectHasStreamingContent);
     const getStreamingMessage = useCallback(() => streamingStore.getState().streamingMessage, [streamingStore]);
     const sessionBusy = agentRunning || bashRunning;
+    const controls = useSessionControls(session?.id ?? sessionIdRef.current);
     // The new session starts with the forked message in its composer, ready to send again or change.
     const forkFromMessage = useCallback((entryId, message) => {
         void handleFork(entryId, { value: getUserMessageText(message), images: getUserMessageDraftImages(message) });
@@ -277,8 +279,8 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     // Register the abort handler for the global Esc shortcut
     useEffect(() => {
         if (!panel)
-            registerAbortHandler(sessionBusy ? handleAbort : null);
-    }, [panel, sessionBusy, handleAbort]);
+            registerAbortHandler(sessionBusy && controls.abort ? handleAbort : null);
+    }, [panel, sessionBusy, controls.abort, handleAbort]);
     // --- Lazy-load historical messages ---
     // Only render the last N messages initially. When the user scrolls to the
     // top, load another page while keeping the scroll position stable.
@@ -771,7 +773,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
     const currentThinkingLevelMap = displayModelValue
         ? (modelThinkingLevelMaps[`${displayModelValue.provider}:${displayModelValue.modelId}`] ?? null)
         : null;
-    const chatInputElement = ((session?.platformReadOnly ? null : <ChatInput ref={chatInputRef} onSend={handleSend} onAbort={handleAbort} onSideChat={undefined} onSteer={agentRunning ? handleSteer : undefined} onFollowUp={agentRunning ? handleFollowUp : undefined} onPromptWithStreamingBehavior={agentRunning ? handlePromptWithStreamingBehavior : undefined} isStreaming={sessionBusy} model={displayModelValue} isAutoModelSelection={isAutoModelSelection} modelNames={modelNames} modelList={modelList} modelError={modelError} missingCwd={missingCwd} onForkMissingCwd={canForkMissingCwd ? openForkPicker : undefined} modelScopeWarnings={modelScopeWarnings} allModelList={allModelList} onLoadAllModels={isModelScopeActive ? loadAllModels : undefined} onModelChange={undefined} modelSwitching={modelSwitching} defaultModel={defaultModel} onSetDefaultModel={undefined} onCompact={session || isNew ? handleCompact : undefined} onAbortCompaction={handleAbortCompaction} isCompacting={isCompacting} compactError={compactError} onDismissCompactError={dismissCompactError} compactResult={compactResult} toolPreset={toolPreset} onToolPresetChange={undefined} thinkingLevel={thinkingLevel} isAutoThinkingSelection={isAutoThinkingSelection} onThinkingLevelChange={undefined} availableThinkingLevels={availableThinkingLevels} thinkingLevelMap={currentThinkingLevelMap} savedDefaultThinkingLevel={savedDefaultThinkingLevel} onSetDefaultThinkingLevel={undefined} retryInfo={retryInfo} queuedMessages={queuedMessages} inputHistory={inputHistory} onRecallQueue={undefined} slashCommands={slashCommands} slashCommandsLoading={slashCommandsLoading} onLoadSlashCommands={loadSlashCommands} onGetArgumentCompletions={requestArgumentCompletions} extensionUiOpen={Boolean(extensionDialog || extensionCustomUi)} onBuiltinCommand={handleBuiltinSlashCommand} soundEnabled={soundEnabled} onSoundToggle={onSoundToggle} onAudioUnlock={unlockAudio} draftKey={session?.id ?? newSessionDraftKey ?? undefined} cwd={session?.cwd ?? newSessionCwd} onAttachFiles={onAttachFiles}/>));
+    const chatInputElement = ((session?.platformReadOnly ? null : <ChatInput ref={chatInputRef} onSend={controls.prompt && !sessionBusy ? handleSend : undefined} onAbort={controls.abort ? handleAbort : undefined} onSideChat={undefined} onSteer={agentRunning && controls.steer ? handleSteer : undefined} onFollowUp={agentRunning && controls.followUp ? handleFollowUp : undefined} onPromptWithStreamingBehavior={agentRunning ? handlePromptWithStreamingBehavior : undefined} isStreaming={sessionBusy} model={displayModelValue} isAutoModelSelection={isAutoModelSelection} modelNames={modelNames} modelList={modelList} modelError={modelError} missingCwd={missingCwd} onForkMissingCwd={canForkMissingCwd ? openForkPicker : undefined} modelScopeWarnings={modelScopeWarnings} allModelList={allModelList} onLoadAllModels={isModelScopeActive ? loadAllModels : undefined} onModelChange={undefined} modelSwitching={modelSwitching} defaultModel={defaultModel} onSetDefaultModel={undefined} onCompact={controls.compact && !sessionBusy ? handleCompact : undefined} onAbortCompaction={controls.abort ? handleAbortCompaction : undefined} isCompacting={isCompacting} compactError={compactError} onDismissCompactError={dismissCompactError} compactResult={compactResult} toolPreset={toolPreset} onToolPresetChange={undefined} thinkingLevel={thinkingLevel} isAutoThinkingSelection={isAutoThinkingSelection} onThinkingLevelChange={undefined} availableThinkingLevels={availableThinkingLevels} thinkingLevelMap={currentThinkingLevelMap} savedDefaultThinkingLevel={savedDefaultThinkingLevel} onSetDefaultThinkingLevel={undefined} retryInfo={retryInfo} queuedMessages={queuedMessages} inputHistory={inputHistory} onRecallQueue={undefined} slashCommands={slashCommands} slashCommandsLoading={slashCommandsLoading} onLoadSlashCommands={loadSlashCommands} onGetArgumentCompletions={requestArgumentCompletions} extensionUiOpen={Boolean(extensionDialog || extensionCustomUi)} onBuiltinCommand={handleBuiltinSlashCommand} soundEnabled={soundEnabled} onSoundToggle={onSoundToggle} onAudioUnlock={unlockAudio} draftKey={session?.id ?? newSessionDraftKey ?? undefined} cwd={session?.cwd ?? newSessionCwd} onAttachFiles={onAttachFiles}/>));
     if (loading) {
         return (<div className="flex h-full items-center justify-center text-text-muted">
          {t("chat.loadingSession")}
@@ -899,7 +901,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                         showTimestamp = options.showTimestamp;
                     // A prompt sent during the run: its entry id, for New session only (#1746).
                     const liveEntryId = entryIds[idx] === undefined ? liveUserEntryIds.get(messages[idx]) : undefined;
-                    const view = (<MessageView key={`${keyPrefix}-view-${messageKey}`} message={msg} toolResults={toolResultsMap} toolClocks={toolClocks} modelNames={modelNames} cwd={messageCwd} onOpenFile={onOpenFile} onOpenSubagent={onOpenSubagent} entryId={entryIds[idx]} searchBlock={entryIds[idx] === pendingSearchScroll?.entryId ? searchBlock : undefined} onFork={undefined} forkEntryId={liveEntryId} forking={forkingEntryId === (entryIds[idx] ?? liveEntryId)} onEditContent={undefined} onCancelEdit={cancelEdit} isEditing={editEntryId === entryIds[idx]} showTimestamp={showTimestamp} prevTimestamp={idx > 0 ? messages[idx - 1].timestamp : undefined} sessionId={session?.id ?? sessionIdRef.current ?? undefined} writtenFiles={options.writtenFiles} turnDurationMs={options.turnDurationMs} onCompact={options.recoverTruncation ? handleCompact : undefined} isCompacting={options.recoverTruncation ? isCompacting : undefined} compactError={options.recoverTruncation ? compactError : undefined}/>);
+                    const view = (<MessageView key={`${keyPrefix}-view-${messageKey}`} message={msg} toolResults={toolResultsMap} toolClocks={toolClocks} modelNames={modelNames} cwd={messageCwd} onOpenFile={onOpenFile} onOpenSubagent={onOpenSubagent} entryId={entryIds[idx]} searchBlock={entryIds[idx] === pendingSearchScroll?.entryId ? searchBlock : undefined} onFork={undefined} forkEntryId={liveEntryId} forking={forkingEntryId === (entryIds[idx] ?? liveEntryId)} onEditContent={undefined} onCancelEdit={cancelEdit} isEditing={editEntryId === entryIds[idx]} showTimestamp={showTimestamp} prevTimestamp={idx > 0 ? messages[idx - 1].timestamp : undefined} sessionId={session?.id ?? sessionIdRef.current ?? undefined} writtenFiles={options.writtenFiles} turnDurationMs={options.turnDurationMs} onCompact={options.recoverTruncation && controls.compact && !sessionBusy ? handleCompact : undefined} isCompacting={options.recoverTruncation ? isCompacting : undefined} compactError={options.recoverTruncation ? compactError : undefined}/>);
                     const noticeLines = notices.length > 0 ? <TranscriptNoticeLines key={`${keyPrefix}-notices-${messageKey}`} notices={notices}/> : null;
                     // One shape with or without notices, so lines arriving on a reload do not remount the view.
                     if (!isVisible || currentRefIdx === undefined)
@@ -1046,9 +1048,7 @@ export function ChatWindow({ session, searchTarget, onSearchTargetHandled, initi
                   {hasMore && (<div ref={setSentinel} className="py-3 text-center text-xs text-text-muted">
                        {t("chat.loadEarlier")}
                     </div>)}
-                  <ToolResultReviewContext.Provider value={session?.platformReadOnly ? null : { disabled: sessionBusy || isStreaming || isCompacting, send: handleSend }}>
-                    <div ref={attachTranscriptRows} className="transcript-rows">{rendered.slice(startIndex)}</div>
-                  </ToolResultReviewContext.Provider>
+                  <ToolResultReviewContext.Provider value={session?.platformReadOnly ? null : { disabled: !controls.prompt || sessionBusy || isStreaming || isCompacting, send: handleSend }}><div ref={attachTranscriptRows} className="transcript-rows">{rendered.slice(startIndex)}</div></ToolResultReviewContext.Provider>
                 </>);
             })()}
             {isStreaming && hasStreamingContent && (<StreamingReply store={streamingStore} onCommit={updatePromptAnchor} toolResults={toolResultsMap} modelNames={modelNames} cwd={messageCwd} onOpenFile={onOpenFile} onOpenSubagent={onOpenSubagent}/>)}

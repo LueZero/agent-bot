@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from 'react';
 import { openMessageStream } from '../../../lib/message-stream';
 import { getStorage, STORAGE_KEYS } from '../../../lib/storage';
 import { parseExecutionBudgets, type ClientExecutionBudgets } from '../../../lib/api';
@@ -16,6 +17,7 @@ interface Run {
     timer?: ReturnType<typeof setTimeout>;
     polling?: boolean;
     retryDelay?: number;
+    streamError?: string;
     budgets?: ClientExecutionBudgets;
     ended?: boolean;
     journalKey: string;
@@ -23,10 +25,27 @@ interface Run {
 const runs = new Map<string, Run>(), subscribers = new Map<string, Set<Listener>>();
 const key = (user: string, id: string) => user + ':' + id;
 const journalKey = (user: string, id: string) => 'pi-chat:run:' + user + ':' + id;
-const statuses = new Map<string, { state: string; id: string }>();
+const controlNames = ['prompt', 'abort', 'steer', 'followUp', 'compact'] as const;
+type Controls = Record<typeof controlNames[number], boolean>;
+const unavailable: Controls = { prompt: false, abort: false, steer: false, followUp: false, compact: false };
+const newSessionControls = { ...unavailable, prompt: true };
+const statuses = new Map<string, { state: string; id: string; controls: Controls }>();
 const statusListeners = new Set<() => void>();
 export function subscribeRuntimeStatus(listener: () => void) { statusListeners.add(listener); return () => { statusListeners.delete(listener); }; }
 export function runtimeStatus(user: string, id: string | null) { return id ? statuses.get(key(user, id)) ?? null : null; }
+export function useSessionControls(id?: string) {
+    const user = workspaceContext().userId;
+    return useSyncExternalStore(subscribeRuntimeStatus, () => id ? runtimeStatus(user, id)?.controls ?? unavailable : newSessionControls);
+}
+export function updateRuntimeStatus(context: WorkspaceContext, record: Row, snapshot: Row) {
+    const statusKey = key(context.userId, record.id), previous = statuses.get(statusKey);
+    if (previous && previous.state === snapshot.state && controlNames.every(name => previous.controls[name] === (snapshot.controls?.[name] === true))) return;
+    const controls = { ...unavailable };
+    for (const name of controlNames) controls[name] = snapshot.controls?.[name] === true;
+    statuses.set(statusKey, { state: snapshot.state, id: record.id, controls });
+    if (statuses.size > 256) statuses.delete(statuses.keys().next().value!);
+    for (const listener of statusListeners) listener();
+}
 const emptyUsage = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
 function emit(run: Run, event: Row) { for (const listener of subscribers.get(key(run.context.userId, run.record.id)) ?? [])
     listener(event); }
@@ -45,6 +64,9 @@ function accept(run: Run, event: Row) {
             index = Number(msg.content.length);
             run.blocks.set(id, index);
             msg.content.push(kind === 'thinking' ? { type: kind, thinking: '' } : { type: kind, text: '' });
+            // A standard Card may emit text_delta without Pi's preceding text_start.
+            if (type.endsWith('_delta')) emit(run, { type: 'message_update', message: structuredClone(msg),
+                assistantMessageEvent: { type: `${kind}_start`, contentIndex: index, partial: structuredClone(msg) } });
         }
         const field = kind === 'thinking' ? 'thinking' : 'text', block = msg.content[index];
         if (type.endsWith('_delta'))
@@ -64,7 +86,8 @@ function accept(run: Run, event: Row) {
         const content = Array.isArray(event.result) ? event.result : [{ type: 'text', text: String(event.result ?? '') }];
         emit(run, { type: 'tool_execution_end', toolCallId: event.toolCallId, toolName: event.toolName, result: { content, details: event.details }, isError: event.isError === true });
         const cards = Array.isArray(event.presentations) ? event.presentations.slice(0, 8).map(card => ({ type: 'toolPresentation', card })) : [];
-        emit(run, { type: 'message_end', message: { role: 'toolResult', toolCallId: event.toolCallId, toolName: event.toolName, content: [...content, ...cards], isError: event.isError === true, timestamp: Date.now() } });
+        const files = Array.isArray(event.fileArtifacts) ? event.fileArtifacts.map(card => ({ type: 'fileArtifact', card })) : [];
+        emit(run, { type: 'message_end', message: { role: 'toolResult', toolCallId: event.toolCallId, toolName: event.toolName, content: [...content, ...cards, ...files], isError: event.isError === true, timestamp: Date.now() } });
     }
     else if (type.startsWith('compaction_'))
         emit(run, event);
@@ -72,8 +95,11 @@ function accept(run: Run, event: Row) {
         emit(run, { type: 'auto_retry_start', attempt: event.attempt, maxAttempts: event.maxAttempts, errorMessage: event.message, delayMs: event.delayMs });
     else if (type === 'model_retry_end')
         emit(run, { type: 'auto_retry_end', success: event.success, finalError: event.finalError });
-    else if (type === 'error')
-        emit(run, { type: 'prompt_error', errorMessage: event.message ?? event.errorMessage ?? 'Agent request failed' });
+    else if (type === 'error' && event.code !== 'STOP_UNCONFIRMED'
+        && event.stopConfirmed !== false && event.recoverable !== true) {
+        const detail = event.message ?? event.errorMessage;
+        if (typeof detail === 'string') run.streamError = detail;
+    }
 }
 function retireRun(run: Run) {
     run.ended = true;
@@ -89,7 +115,7 @@ function settleRun(run: Run, data: Row) {
     run.status = data.status;
     endMessage(run);
     if (data.status === 'error' && data.errorCode !== 'CANCELLED')
-        emit(run, { type: 'prompt_error', errorMessage: data.errorMessage ?? data.errorCode ?? 'Agent failed' });
+        emit(run, { type: 'prompt_error', errorMessage: data.errorMessage ?? run.streamError ?? data.errorCode ?? 'Agent failed' });
     const aborted = data.errorCode === 'CANCELLED';
     emit(run, { type: 'agent_end' });
     emit(run, { type: 'prompt_done', aborted });
@@ -121,7 +147,7 @@ async function finishFromStatus(run: Run) {
             if (idle || replaced || [401, 403, 404, 410].includes(snapshotResponse.status)) {
                 const reason = idle ? '已確認此對話目前閒置，但查不到上一筆執行結果。'
                     : replaced ? '此對話已有另一筆工作，查不到上一筆執行結果。' : '此對話已不存在或目前無法存取，無法確認執行結果。';
-                settleRun(run, { status: 'error', errorMessage: reason });
+                settleRun(run, { status: 'error', errorMessage: idle ? run.streamError ?? reason : reason });
                 if (workspaceContext().userId === run.context.userId) {
                     run.context.notify(reason);
                     if (replaced) observeRun(run.context, run.record, snapshot);
@@ -168,12 +194,7 @@ export async function runtimeSnapshot(context: WorkspaceContext, record: Row, si
     });
     if (workspaceContext().userId !== context.userId) throw new DOMException('Workspace changed', 'AbortError');
     observeRun(context, record, value);
-    const statusKey = key(context.userId, record.id);
-    if (statuses.get(statusKey)?.state !== value.state) {
-        statuses.set(statusKey, { state: value.state, id: record.id });
-        if (statuses.size > 256) statuses.delete(statuses.keys().next().value!);
-        for (const listener of statusListeners) listener();
-    }
+    updateRuntimeStatus(context, record, value);
     return value;
 }
 function savedRunId(context: WorkspaceContext, record: Row): string | undefined {
@@ -244,6 +265,10 @@ export async function startRun(context: WorkspaceContext, record: Row, text: str
             throw new ApiError(data.error ?? 'Agent refused request', response.status, data.code);
         }
         emit(run, { type: 'agent_start' });
+        // An idle snapshot cannot tell us which controls this active Run supports.
+        void coreJson(runtimePath(record), { signal: AbortSignal.timeout(budgets.controlTimeoutMs) }, run.token).then(snapshot => {
+            if (runs.get(name) === run && workspaceContext().userId === context.userId) updateRuntimeStatus(context, record, snapshot);
+        }).catch(() => {});
         void pump(run, response, budgets.controlTimeoutMs);
         return run;
     }

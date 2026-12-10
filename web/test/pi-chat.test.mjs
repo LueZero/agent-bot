@@ -15,7 +15,7 @@ postcss.parse(await readFile('src/vendor/pi-web/chat/chat.css','utf8')).walkRule
 });
 
 const script = (await build({
-  stdin: { contents: 'import React from "react"; import { createRoot } from "react-dom/client"; import ChatPage from "./src/pages/bot/ChatPage"; import { platformFetch } from "./src/components/bot/pi-chat/transport"; import { configureWorkspace,workspaceContext } from "./src/components/bot/pi-chat/context"; import { setChatStorageScope } from "./src/components/bot/pi-chat/storage"; import { getDraft,setDraft } from "./src/vendor/pi-web/chat/lib/draft-store"; import {setSessionViewSnapshot,getSessionViewSnapshot} from "./src/vendor/pi-web/chat/lib/session-view-cache"; window.testViews={setSessionViewSnapshot,getSessionViewSnapshot}; window.testDrafts={getDraft,setDraft};window.testScope=(userId)=>{configureWorkspace({...workspaceContext(),userId});setChatStorageScope(userId)}; window.testPlatformFetch = platformFetch; createRoot(document.getElementById("root")).render(<ChatPage/>);', resolveDir: process.cwd(), loader: 'tsx' },
+  stdin: { contents: 'import React from "react"; import { createRoot } from "react-dom/client"; import ChatPage from "./src/pages/bot/ChatPage"; import { platformFetch, PlatformEventSource } from "./src/components/bot/pi-chat/transport"; import { configureWorkspace,workspaceContext } from "./src/components/bot/pi-chat/context"; import { setChatStorageScope } from "./src/components/bot/pi-chat/storage"; import { getDraft,setDraft } from "./src/vendor/pi-web/chat/lib/draft-store"; import {setSessionViewSnapshot,getSessionViewSnapshot} from "./src/vendor/pi-web/chat/lib/session-view-cache"; window.testViews={setSessionViewSnapshot,getSessionViewSnapshot}; window.testDrafts={getDraft,setDraft};window.testScope=(userId)=>{configureWorkspace({...workspaceContext(),userId});setChatStorageScope(userId)}; window.testPlatformFetch = platformFetch; window.testPlatformEvents = PlatformEventSource; createRoot(document.getElementById("root")).render(<ChatPage/>);', resolveDir: process.cwd(), loader: 'tsx' },
   bundle: true, write: false, outdir: '.test-output', platform: 'browser', format: 'iife', jsx: 'automatic', target: 'es2022',
   loader: { '.css': 'empty', '.woff2': 'empty', '.woff': 'empty' }, define: { 'process.env.NODE_ENV': '"production"' }, logLevel: 'silent',
   plugins: [{ name: 'platform-contexts', setup(build) {
@@ -30,7 +30,7 @@ async function until(check, description) { const end = Date.now() + 5000; while 
 function json(value, status = 200) { return new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } }); }
 const insightFixture=sessionId=>({id:'insight-1',sessionId,userId:'alice',title:'如何整理團隊知識與代理人協作流程',summary:'將對話整理成可重複使用的工作方式，保留資料來源與實際執行結果。',agentsInvolved:['main','worker'],turnCount:4,a2aCount:1,inputTokens:1200,outputTokens:300,userPrompts:[{text:'請依據檔案整理重點並說明來源。'}],suggestedPrompts:[{text:'整理成三項行動與交付檔案。',why:'指定產出形式有助於後續工作。'}],qaPatterns:[{situation:'任務需要多位代理人處理',approach:'由父對話彙整委派結果並保留檔案參照。'}],tags:['工作流程','代理人協作'],isPartial:false,status:'draft',score:80,helpfulVotes:0,createdAt:'2026-11-30T00:00:00Z',updatedAt:'2026-11-30T00:00:00Z'});
 async function mount(t, options = {}) {
-  const calls = [], errors = [], blobs=[], flags = {version:1,revision:0,sessions:{},projects:{}}, names={}, previews={}, sessions=[], history = options.savedHistory ?? [
+  const calls = [], errors = [], blobs=[], flags = {version:1,revision:0,sessions:{},projects:{}}, names={}, previews={}, sessions=[...(options.savedSessions ?? [])], history = options.savedHistory ?? [
     { id: 'user-1', role: 'user', content: '歷史問題', timestamp: '2026-11-30T00:00:00Z' },
     { id: 'assistant-1', role: 'assistant', content: options.history ?? '原版工作區歷史回答', timestamp: '2026-11-30T00:00:01Z' },
   ];
@@ -40,6 +40,9 @@ async function mount(t, options = {}) {
   let finishPresentation;
   const runtime=(sessionId='session-1',agentId='main')=>options.unreachableChild&&sessionId==='child-1'
     ? {version:1,sessionId,agentId,availability:'unavailable',state:'unknown',loaded:false,activeRun:null,readOnly:true,controls:{}}
+    : options.standardPeer && agentId === 'peer' ? { version:1,sessionId,agentId,availability:'available',state:activeRunId?'running':'idle',loaded:false,model:null,
+      activeRun:activeRunId?{runId:activeRunId,kind:'prompt'}:null,capabilities:{resolved:false,tools:[]},queues:{supported:false},
+      controls:{prompt:!activeRunId,compact:false,abort:false,steer:false,followUp:false} }
     : ({version:1,sessionId,agentId,observedAt:Date.now(),availability:'available',state:options.unknown?'unknown':stopped?'idle':activeRunId?'running':'idle',loaded:true,
     activeRun:activeRunId&&!stopped?{runId:activeRunId,kind:'prompt',deadlineAt:Date.now()+60000}:null,
     model:{id:'actual-model',name:'實際模型',provider:'test',contextWindow:4096},thinkingLevel:'off',
@@ -84,11 +87,11 @@ async function mount(t, options = {}) {
     if(path.endsWith('/runtime'))return json(runtime(path.split('/')[3],url.searchParams.get('agentId')));
     if(path==='/api/messages/steer'||path==='/api/messages/follow-up'){queue[path.endsWith('steer')?'steering':'followUp'].push(JSON.parse(init.body).message);return json({ok:true})}
     if(path==='/api/voice/tickets')return json({ticket:'voice-test-ticket',expiresAt:Date.now()+30000});
-    if (path === '/api/agents') return json([{ id: 'main', name: '主要代理人', contextWindow: 32000 },...(options.withChild?[{id:'worker',name:'工作代理人',contextWindow:4096}]:[])]);
+    if (path === '/api/agents') return json([{ id: 'main', name: '主要代理人', contextWindow: 32000 },...(options.withChild?[{id:'worker',name:'工作代理人',contextWindow:4096}]:[]),...(options.standardPeer?[{id:'peer',name:'A2A Peer',model:'catalog-label'}]:[])]);
     if (path === '/api/sessions'&&init.method!=='POST'&&options.empty) return json(sessions.filter(row=>!deleted.has(row.id)));
     if (path.endsWith('/prompts')) return json([{ source: 'prompt', name: 'review', description: '檢查' }]);
     if (path.endsWith('/skills')) return json([{ source: 'skill', name: 'report', description: '產生報表' }]);
-    if (path === '/api/sessions'&&init.method==='POST'){const created={id:'session-new',agentId:'main',mode:'direct',createdAt:'2026-11-30T00:00:04Z'};sessions.push(created);return json(created,201)}
+    if (path === '/api/sessions'&&init.method==='POST'){const created={id:'session-new',agentId:JSON.parse(init.body).agentId,mode:'direct',createdAt:'2026-11-30T00:00:04Z'};sessions.push(created);return json(created,201)}
     if (path === '/api/sessions/session-1'&&init.method==='DELETE'){
       if(options.deleteFailure)return json({error:'Unable to persist Session deletion state',code:'TOMBSTONE_UNAVAILABLE'},500);
       deleted.add('session-1');deleted.add('child-1');
@@ -122,12 +125,39 @@ async function mount(t, options = {}) {
     if (path === '/api/messages/compact') return new Response([{ type: 'compaction_start' }, { type: 'compaction_end', tokensBefore: 2000, tokensAfter: 500, summary: '保留任務摘要' }, { type: 'done' }].map(event => 'data: ' + JSON.stringify(event) + '\n\n').join(''), { headers: { 'Content-Type': 'text/event-stream' } });
     if (path === '/api/messages/send') {
       const body = JSON.parse(init.body);
+      if (options.standardPeer && body.agentId === 'peer') {
+        activeRunId = body.runId;
+        history.push({ id: body.runId+'-user', role:'user', content:body.message });
+        return new Response(new ReadableStream({ start(controller) {
+          let sequence=0;
+          const emit = event => controller.enqueue(new TextEncoder().encode(`id: ${sequence++}\ndata: ${JSON.stringify(event)}\n\n`));
+          emit({type:'session_start'}); emit({type:'text_delta',delta:'Peer '}); emit({type:'text_delta',delta:'answer'});
+          w.finishPeer = () => {
+            activeRunId=null; history.push({id:body.runId+'-assistant',role:'assistant',content:'Peer answer'});
+            emit({type:'done'}); controller.close();
+          };
+        } }), {headers:{'Content-Type':'text/event-stream','X-A2A-Session':'1'}});
+      }
       if (options.rejectAttachment) return json({ code: 'FILE_NOT_FOUND', error: '執行端找不到指定附件' }, 404);
+      if (options.runError) {
+        activeRunId = body.runId;
+        const event = options.runError === 'unconfirmed'
+          ? { type: 'error', code: 'STOP_UNCONFIRMED', stopConfirmed: false, message: 'not confirmed yet' }
+          : { type: 'error', code: 'MODEL_ERROR', message: 'model refused' };
+        return new Response(`data: ${JSON.stringify(event)}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } });
+      }
       if(options.hold)activeRunId=body.runId;
       history.push({ id: 'user-2', role: 'user', content: body.message, timestamp: '2026-11-30T00:00:02Z' });
       if (options.presentations) history.push({
         id: 'tool-result', role: 'toolResult', toolCallId: 'report-1', toolName: 'report', content: 'done',
         timestamp: '2026-11-30T00:00:02Z', blocks: options.presentations.map((card, contentIndex) => ({ type: 'toolPresentation', card, contentIndex })),
+      });
+      const fileTool = options.directFile ? 'link_file' : 'delegate_agent';
+      const fileResult = options.directFile ? '```file-card\n' + JSON.stringify(options.fileArtifact) + '\n```' : 'Worker completed';
+      if (options.fileArtifact) history.push({
+        id: 'verified-file', role: 'toolResult', toolCallId: 'file-1', toolName: fileTool, content: fileResult,
+        timestamp: '2026-11-30T00:00:02Z', blocks: options.directFile ? [{ type: 'text', text: fileResult, contentIndex: 0 }]
+          : [{ type: 'fileArtifact', card: options.fileArtifact, contentIndex: 0 }],
       });
       history.push({ id: 'assistant-2', role: 'assistant', content: '新的串流回答', timestamp: '2026-11-30T00:00:03Z' });
       if (options.hold) return new Response(new ReadableStream({ start(controller) {
@@ -136,6 +166,11 @@ async function mount(t, options = {}) {
         init.signal?.addEventListener('abort', () => controller.error(new DOMException('Aborted', 'AbortError')), { once: true });
       } }), { headers: { 'Content-Type': 'text/event-stream' } });
       const events = [{ type: 'text_start', blockId: 'answer' }, { type: 'text_delta', blockId: 'answer', delta: '新的串流回答' }, { type: 'text_end', blockId: 'answer' }, { type: 'done' }];
+      if (options.fileArtifact) events.unshift(
+        { type: 'tool_start', toolCallId: 'file-1', toolName: fileTool },
+        { type: 'tool_end', toolCallId: 'file-1', toolName: fileTool, result: [{ type: 'text', text: fileResult }],
+          ...(options.directFile ? {} : { fileArtifacts: [options.fileArtifact] }) },
+      );
       if (options.presentations) return new Response(new ReadableStream({ start(controller) {
         const emit = event => controller.enqueue(new TextEncoder().encode('data: '+JSON.stringify(event)+'\n\n'));
         emit({ type: 'tool_start', toolCallId: 'report-1', toolName: 'report' });
@@ -146,7 +181,12 @@ async function mount(t, options = {}) {
     }
     if (path === '/api/messages/abort') {stopped=true;return json({ stopped: true })}
     if (options.savedRun && path.endsWith('/runs/' + options.savedRun)) return json({error:'Run not found'}, 404);
-    if (path.includes('/runs/')) return json({ status: (options.hold||options.serverRunning)&&!stopped?'running':stopped?'error':'done', ...(stopped?{errorCode:'CANCELLED'}:{}) });
+    if (options.runError && path.includes('/runs/')) {
+      if (!w.testConfirmRun) return json({ status: options.runError === 'unconfirmed' ? 'cancelling' : 'running' });
+      activeRunId = null;
+      return json(options.runError === 'unconfirmed' ? { status: 'error', errorCode: 'CANCELLED' } : { status: 'error', errorCode: 'MODEL_ERROR' });
+    }
+    if (path.includes('/runs/')) return json({ status: (options.hold||options.serverRunning||options.standardPeer&&activeRunId)&&!stopped?'running':stopped?'error':'done', ...(stopped?{errorCode:'CANCELLED'}:{}) });
     if (path === '/api/files/upload') {
       if (options.failUpload) return json({ error: '儲存服務無法寫入' }, 503);
       const file = init.body.get('file');
@@ -158,7 +198,7 @@ async function mount(t, options = {}) {
   t.after(() => w.close());
   w.eval(script);
   await until(() => options.empty ? w.document.querySelector('.new-session-brand-name')?.textContent==='Agent Bot' : w.document.body.textContent.includes(options.entry?.includes('child-1')?'委派結果':'歷史問題'), 'history').catch(error=>{throw Error(error.message+'\n'+errors.join('\n')+'\nDOM: '+w.document.body.textContent.slice(0,2500)+'\nCalls: '+calls.map(call=>call.path).join(','))});
-  return { w, calls, errors,blobs, history, finishPresentation: () => finishPresentation() };
+  return { w, calls, errors,blobs, history, sessions, finishPresentation: () => finishPresentation() };
 }
 async function type(f, text) {
   const input = f.w.document.querySelector('.chat-input-textarea'); assert.ok(input);
@@ -256,6 +296,32 @@ test('Runner attachment rejection restores the draft without polling or resendin
   assert.equal(f.calls.some(c=>c.path.includes('/runs/')||c.path==='/api/messages/abort'),false);
 });
 
+test('stream errors settle once from the original Run status, not from the SSE frame', async t => {
+  for (const runError of ['unconfirmed', 'model']) {
+    const f = await mount(t, { runError, trackTimeouts: true });
+    const id = 'bWFpbg.session-1';
+    const journal = 'pi-chat:run:alice:' + id;
+    const events = [];
+    const source = new f.w.testPlatformEvents(`/pi-native-api/agent/${id}/events`);
+    t.after(() => source.close());
+    source.onmessage = event => events.push(JSON.parse(event.data));
+    await until(() => events.some(event => event.type === 'connected'), 'bridge event subscription');
+    await send(f, '等待 Run 最終結果');
+    await until(() => f.w.testTimeouts.some(timer => timer.delay === 2000), 'Run remains under observation');
+    assert.ok(f.w.localStorage.getItem(journal));
+    assert.equal(events.some(event => ['prompt_error', 'prompt_done'].includes(event.type)), false);
+    f.w.testConfirmRun = true;
+    f.w.testTimeouts.findLast(timer => timer.delay === 2000).run();
+    await until(() => events.some(event => event.type === 'prompt_done'), 'confirmed terminal event');
+    assert.equal(f.w.localStorage.getItem(journal), null);
+    assert.deepEqual(events.filter(event => event.type === 'prompt_error').map(event => event.errorMessage),
+      runError === 'model' ? ['model refused'] : []);
+    assert.equal(events.find(event => event.type === 'prompt_done').aborted, runError === 'unconfirmed');
+    assert.equal(f.calls.filter(call => call.path === '/api/messages/send').length, 1);
+    assert.equal(new Set(f.calls.filter(call => call.path.includes('/runs/')).map(call => call.path)).size, 1);
+  }
+});
+
 test('actual tools, schemas and pending user controls come from the runtime snapshot', async t => {
   const f = await mount(t, { serverRunning: true });
   const command = body => f.w.testPlatformFetch('/pi-native-api/agent/bWFpbg.session-1', { method: 'POST', body: JSON.stringify(body) }).then(response => response.json());
@@ -264,6 +330,40 @@ test('actual tools, schemas and pending user controls come from the runtime snap
   const current = await command({ type: 'get_state' }); assert.deepEqual(JSON.parse(JSON.stringify(current.data.queuedMessages)), { steering: ['補充測試資訊'], followUp: [] });
   assert.equal(current.data.model.id, 'actual-model'); assert.equal(current.data.queueSnapshotAvailable, true);
   assert.equal(f.calls.filter(call => call.path === '/api/messages/send').length, 0); assert.deepEqual(f.errors, []);
+});
+
+test('selecting an ordinary Card allows direct turns without offering managed Run controls', async t => {
+  const f = await mount(t, { standardPeer:true });
+  const doc = f.w.document, selector = doc.querySelector('select[aria-label="選擇代理人"]');
+  selector.value = 'peer'; selector.dispatchEvent(new f.w.Event('change',{bubbles:true}));
+  await until(() => doc.querySelector('.new-session-brand-name'), 'new peer conversation');
+  const unsupported = '[title="停止 Agent"], [aria-label="引導"], [aria-label="後續訊息"], [aria-label="壓縮上下文"]';
+  assert.equal(doc.querySelector(unsupported), null);
+  await send(f, 'Read @plot.png please');
+  await until(() => doc.body.textContent.includes('Peer answer'), 'plain text deltas rendered');
+  assert.equal(doc.querySelector(unsupported), null);
+  assert.equal(doc.querySelector('button[aria-label="傳送"]')?.disabled ?? true, true);
+  const submitted = () => f.calls.filter(c=>c.path==='/api/messages/send').map(c=>c.body);
+  assert.deepEqual(f.calls.filter(c=>c.path==='/api/sessions'&&c.init.method==='POST').map(c=>c.body), [{agentId:'peer'}]);
+  assert.equal(submitted()[0].agentId, 'peer'); assert.equal(submitted()[0].fileRefs[0].relativePath,'plot.png');
+  await send(f, 'Draft for the next turn');
+  f.w.dispatchEvent(new f.w.KeyboardEvent('keydown', {key:'Escape',bubbles:true,cancelable:true}));
+  assert.equal(doc.querySelector('.chat-input-textarea').value,'Draft for the next turn');
+  assert.equal(submitted().length,1);
+  f.w.finishPeer();
+  await until(() => doc.querySelector('button[aria-label="傳送"]') && f.w.localStorage.getItem('pi-chat:run:alice:cGVlcg.session-new')===null, 'peer idle');
+  const state = await f.w.testPlatformFetch('/pi-native-api/agent/cGVlcg.session-new', {method:'POST',body:JSON.stringify({type:'get_state'})}).then(r=>r.json());
+  assert.equal(state.data.model,null); assert.equal(state.data.platformRuntime.controls.prompt,true);
+  await send(f, '/compact please');
+  await until(() => doc.body.textContent.includes('此對話目前不支援壓縮。'), 'typed command rejected');
+  assert.equal(doc.querySelector('.chat-input-textarea').value, '/compact please');
+  await send(f, 'Second');
+  await until(() => submitted().length===2, 'next peer turn');
+  assert.equal(submitted()[0].sessionId, submitted()[1].sessionId);
+  assert.equal(f.calls.some(c=>/^\/api\/messages\/(compact|steer|follow-up|abort)$/.test(c.path)), false);
+  f.w.finishPeer();
+  await until(() => f.w.localStorage.getItem('pi-chat:run:alice:cGVlcg.session-new')===null, 'second peer turn ended');
+  assert.deepEqual(f.errors, []);
 });
 
 test('unknown runtime blocks new work and displays its unconfirmed state', async t => {
@@ -345,6 +445,24 @@ test('ordinary tool result cards render once during streaming, after the answer,
   assert.equal([...f.calls, ...reloaded.calls].some(call => call.path.startsWith('/api/action-cards')), false);
   assert.deepEqual([...f.errors, ...reloaded.errors, ...child.errors], []);
 });
+
+for (const directFile of [false, true]) {
+  test(`${directFile ? 'direct link_file' : 'delegated'} file cards render after delivery and reload without an assistant copy`, async t => {
+    const f = await mount(t, { directFile, fileArtifact: { name: 'Worker plot.png', relativePath: 'plot.png', mimeType: 'image/png', sizeBytes: 10, downloadPath: '/api/files/f_verified' } });
+    await send(f, '請產生圖片');
+    const selector = '[aria-label="工具產出檔案"] .pi-artifact';
+    await until(() => f.w.document.querySelector(selector), 'file from the tool event');
+    const reloaded = await mount(t, { savedHistory: [...f.history] });
+    await until(() => reloaded.w.document.querySelector(selector), 'restored file from history');
+    for (const instance of [f, reloaded]) {
+      const cards = instance.w.document.querySelectorAll(selector);
+      assert.equal(cards.length, 1);
+      assert.match(cards[0].textContent, /Worker plot\.png/);
+      await until(() => instance.calls.some(call => call.path === '/api/files/path/plot.png'), 'preview downloads the verified path');
+      assert.deepEqual(instance.errors, []);
+    }
+  });
+}
 
 test('native components render inside the existing ChatPage and submit exactly one existing Run request', async t => {
   const f = await mount(t); await send(f, '測試原版輸入框');
@@ -936,6 +1054,32 @@ test('the original new-session workflow creates a platform session before prompt
   assert.ok(created>=0&&created<sent);assert.equal(f.calls[sent].body.sessionId,'session-new');assert.deepEqual(f.errors,[]);
 });
 
+test('a newly created peer conversation keeps a URL that opens its history in a fresh tab', async t => {
+  const first = await mount(t, { standardPeer: true });
+  const select = first.w.document.querySelector('[aria-label="選擇代理人"]');
+  select.value = 'peer'; select.dispatchEvent(new first.w.Event('change', { bubbles: true }));
+  await until(() => first.w.document.querySelector('.new-session-brand-name'), 'new peer workspace');
+  const historyLength = first.w.history.length;
+  await send(first, 'First peer turn');
+  await until(() => first.w.document.body.textContent.includes('Peer answer'), 'peer reply');
+  first.w.finishPeer();
+  await until(() => first.w.localStorage.getItem('pi-chat:run:alice:cGVlcg.session-new') === null, 'peer run settled');
+  await type(first, 'Unsent draft');
+  const address = new URL(first.w.location.href);
+  assert.equal(address.searchParams.get('agent'), 'peer');
+  assert.equal(address.searchParams.get('session'), 'cGVlcg.session-new');
+  assert.equal(address.searchParams.has('cwd'), false);
+  assert.equal(first.w.history.length, historyLength, 'promotion replaces the composer entry');
+
+  const fresh = await mount(t, { standardPeer: true, entry: address.pathname + address.search,
+    savedSessions: first.sessions, savedHistory: first.history });
+  assert.equal(fresh.w.document.querySelector('[aria-label="選擇代理人"]').value, 'peer');
+  assert.ok(fresh.w.document.body.textContent.includes('Peer answer'));
+  assert.ok(fresh.calls.some(call => call.path === '/api/sessions/session-new/messages'));
+  assert.ok(!fresh.calls.some(call => call.path === '/api/messages/send' || call.path === '/api/sessions' && call.init.method === 'POST'));
+  assert.deepEqual(fresh.errors, []);
+});
+
 test('new-session drafts in memory and stored drafts are isolated by signed-in user',async t=>{
   const f=await mount(t),key='new:initial:/workspace',{getDraft,setDraft}=f.w.testDrafts;
   setDraft(key,{value:'Alice private draft',images:[]});setDraft('saved-draft',{value:'Alice stored draft',images:[]});
@@ -992,6 +1136,7 @@ test('session deletion from the overflow menu requires confirmation and calls th
   await until(()=>f.calls.some(call=>call.path==='/api/sessions/session-1'&&call.init.method==='DELETE'),'platform deletion');
   await until(()=>!f.w.document.querySelector('.session-tree-more-action'),'deleted row removed');
   const request=f.calls.find(call=>call.init.method==='DELETE');assert.equal(request.init.headers.Authorization,'Bearer test-user-token');
+  const after = new URLSearchParams(f.w.location.search);assert.equal(after.get('agent'),'main');assert.equal(after.get('cwd'),'/workspace');assert.equal(after.has('session'),false);
   assert.equal(f.calls.filter(call=>call.path.includes('/files')&&call.init.method==='DELETE').length,0);
   assert.deepEqual(f.errors,[]);
 });

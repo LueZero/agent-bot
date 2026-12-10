@@ -6,6 +6,11 @@ export class StreamFailure extends Error {
   }
 }
 
+export function isUnconfirmedRunEvent(event: Record<string, unknown>): boolean {
+  return event.type === 'error'
+    && (event.code === 'STOP_UNCONFIRMED' || event.stopConfirmed === false || event.recoverable === true);
+}
+
 /** A closed HTTP body is not proof that an agent completed its work. */
 export async function consumeSSE(
   body: AsyncIterable<Buffer | string>,

@@ -5,7 +5,7 @@
 ## 本篇重點
 
 - 委派是**前景、同步等待結果**的互動：父 Run 會等子工作結束；沒有「送出後不管」的假非同步。
-- 協作只有一層：direct Session 委派給其他 Agent，被委派者不能再往下委派（見 [子代理人與委派](08-sub-agents.md)）。
+- 平台受控委派只有一層：direct Session 派給 delegated Session，後者不能再次委派。平台無法限制獨立服務的內部執行方式（見 [子代理人與委派](08-sub-agents.md)）。
 - 背景工作有兩種：排程（`TaskScheduler`）與 direct Session 明確要求的背景 subagent，各有自己的生命週期。
 
 ## 教材對照
@@ -21,12 +21,12 @@
 
 ### 委派流程
 
-1. 使用者在 direct Session 提出需求。範例協調者 `main` 先用 `list_agents` 取得已登錄且允許委派的目標，再依描述選擇；查詢結果不代表服務健康。
+1. 使用者在 direct Session 提出需求。啟用委派的代理人先用 `list_agents` 取得已登錄且允許委派的目標，再依描述選擇；查詢結果不代表服務健康。
 2. 呼叫 `delegate_agent`（單一目標），或在任務可拆成彼此獨立、分屬不同 Agent 時呼叫 `delegate_parallel`。
 3. Orchestrator 檢查委派憑證與准入（`409 DELEGATION_IN_PROGRESS`、`429 DELEGATION_LIMIT`），建立或沿用子 Session；合併本輪附件與 filePaths，相同儲存域的本機／跨主機目標皆使用授權參照。
 4. Orchestrator A2A Client 取得目標 Agent Card（本機為 `{endpoint}/.well-known/agent-card.json`，跨主機為 Catalog 的 `a2a.cardUrl`），以 A2A SDK 直接呼叫 Card 宣告的 A2A Server。
-5. 支援平台委派擴充的目標以 delegated 模式執行（A2A `contextId` 即子 Session ID），進度與工具事件轉為 SSE 回傳；標準外部目標則只保證 Task 級互通。
-6. 子 Agent 以 `delegate_status` 交接結果；artifacts 使用共用使用者根目錄相對路徑，來源直接驗證並回傳參照。
+5. 受管目標以 delegated 模式執行（A2A `contextId` 即子 Session ID），進度與工具事件轉為 SSE 回傳。獨立目標收到標準 Message，依 Card 宣告的格式接收附件。
+6. 同域受管目標以 `delegate_status` 回報共用檔案相對路徑，來源驗證後交付；獨立目標可用回覆的 `Message.parts` 或 `Task.artifacts[].parts` 回傳檔案，由來源驗證後匯入。
 7. 父 Agent 整理結果回覆使用者。
 
 ### 平行委派的規則

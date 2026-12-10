@@ -6,7 +6,7 @@
 
 章節主題借鏡 Alejandro Balderas 的 [claude-code-from-source/book](https://github.com/alejandrobalderas/claude-code-from-source/tree/a6d5e452a8e0dd925c22c407c84611b1994562eb/book)。2026-11-27 核對的教材版本為 `a6d5e452a8e0dd925c22c407c84611b1994562eb`。教材描述 Claude Code 的設計，本系列以它作為比較與思考來源，不表示兩套產品的 API、能力或實作相同。
 
-本平台固定使用 `@earendil-works/pi-coding-agent`、`pi-agent-core`、`pi-ai` **0.79.10**，搭配獨立插件 `pi-subagents` **0.34.0**。SDK 判讀以已安裝版本的程式、型別與[官方 SDK 文件](https://github.com/earendil-works/pi/blob/v0.79.10/packages/coding-agent/docs/sdk.md)為準；實際依賴見 [Runner package.json](../../container/runner/package.json)。
+本平台固定使用 `@earendil-works/pi-coding-agent`、`pi-agent-core`、`pi-ai` **1.9.0**（Node.js **≥22.19.0**），搭配獨立插件 `pi-subagents` **0.34.0**。SDK 判讀以已安裝版本的程式、型別與[官方 SDK 文件](https://github.com/earendil-works/pi/blob/v1.9.0/packages/coding-agent/docs/sdk.md)為準；實際依賴見 [Runner package.json](../../container/runner/package.json)。
 
 | 標示 | 意思 |
 |---|---|
@@ -47,8 +47,8 @@
 | [12 擴充](12-extensibility.md) | Skills、hooks、配置來源 | ResourceLoader／extension 已實作；通用 hooks 與配置信任快照待設計 |
 | [13 UI](13-terminal-ui.md) | 增量呈現、更新成本與生命週期 | 採 [Web UI](13-web-interface.md)；長對話效能量測待補 |
 | [14 輸入互動](14-input-interaction.md) | 輸入到動作、焦點及狀態 | 訊息與停止已實作；通用工具核准互動待設計 |
-| [15 MCP](15-mcp.md) | 外部工具協定與連線管理 | 平台 MCP client 待設計；與 A2A 分工不同 |
-| [16 遠端](16-remote.md) | 遠端生命週期、重連與識別 | 採 A2A＋Session v1；外部發現與異質節點驗收待補 |
+| [15 MCP](15-mcp.md) | 外部工具協定與連線管理 | SDK 內建 MCP；Runner 停用，平台授權流程待設計 |
+| [16 遠端](16-remote.md) | 遠端生命週期、重連與識別 | 標準 A2A 直聊／委派，受管 Runner 可再提供 Session v1 |
 | [17 效能](17-performance.md) | 啟動、token、快取與容量 | Context／usage 已實作；整體效能基準待補 |
 | [18 採用與後續](18-epilogue.md) | 取捨、可移植原則與後續驗收 | 記錄已採用方式與待設計項目 |
 

@@ -8,8 +8,14 @@
  * active branch when the provider still reports a context overflow.
  */
 import { isContextOverflow } from '@earendil-works/pi-ai';
+import { estimateTokens } from '@earendil-works/pi-coding-agent';
 
 export const CONTEXT_OVERFLOW_ROLLBACK_LABEL = 'context-overflow-rolled-back';
+
+/** Pi 1.8 transcripts include system/tool updates; these are already counted in fixed overhead. */
+export function estimateConversationTokens(messages: readonly Parameters<typeof estimateTokens>[0][]): number {
+  return messages.reduce((total, message) => total + (message.role === 'system' ? 0 : estimateTokens(message)), 0);
+}
 
 // CJK, Hangul, Kana and full-width forms are roughly one token per character for the
 // supported local tokenizers; other text uses Pi's chars/4 heuristic.

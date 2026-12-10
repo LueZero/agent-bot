@@ -39,7 +39,7 @@
 
 - 所有期限來自 `agents/runtime-policy.json`（見 [模型 API](04-api-layer.md)）。委派期限取 `delegationTimeoutMs`、呼叫者指定值與父 Run 剩餘時間的最小值，並預留取消時間。
 - 取消綁定特定 `runId`；遲到的取消不會停到下一個 Run。
-- 取消傳到本機附件處理、Session 建立與 prompt 請求；A2A 取消對應 Task，遠端 direct 另經 Session v1 管理指定 operation。跨主機附件以共用儲存參照處理；取消不刪除共用檔案。
+- 取消傳到本機附件處理、Session 建立與 prompt 請求。受管遠端 direct 經 Session v1 管理指定 operation，標準 direct 不提供停止控制。取消不刪除附件，也不代表遠端副作用已回滾。
 - 已送出 prompt 後取消，等待停止確認的時間為 `cancelGraceMs` 加每一跳 1 秒（預設單跳約 5 秒）。
 - Runner 在時限內確認停止回 `200`，未確認回 `202`；刪除 Session 時若 Run 停不下來回 `409 STOP_UNCONFIRMED` 並保留歷史。
 - 取消不是外部副作用的回滾保證。

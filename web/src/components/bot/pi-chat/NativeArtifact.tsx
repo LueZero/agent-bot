@@ -1,5 +1,4 @@
-import { useContext } from 'react';
-import { FileCardContext, PlatformMarkdownCode, PlatformMarkdownImage, type PlatformFileCard } from './markdown';
+import { PlatformMarkdownCode, PlatformMarkdownImage, type PlatformFileCard } from './markdown';
 import { downloadNative } from './transport';
 export function NativeArtifact({ card }: {
     card: PlatformFileCard;
@@ -8,5 +7,20 @@ export function NativeArtifacts({ content }: {
     content?: {
         type: string;
         text?: string;
+        card?: unknown;
     }[];
-}) { useContext(FileCardContext); const text = (content ?? []).filter(b => b.type === 'text').map(b => b.text ?? '').join('\n'), cards = [...text.matchAll(/```file-card\s*\n([\s\S]*?)\n```/g)].map(match => match[1]); return cards.length ? <div aria-label="工具產出檔案">{cards.slice(0, 16).map((card, i) => <PlatformMarkdownCode key={i}>{card}</PlatformMarkdownCode>)}</div> : null; }
+}) {
+    const cards = new Map<string, string>();
+    const add = (card: unknown, json: string) => {
+        if (card && typeof card === 'object' && 'relativePath' in card
+            && typeof card.relativePath === 'string' && !cards.has(card.relativePath)) cards.set(card.relativePath, json);
+    };
+    for (const block of content ?? []) {
+        if (block.type === 'fileArtifact') add(block.card, JSON.stringify(block.card));
+    }
+    const text = (content ?? []).filter(b => b.type === 'text').map(b => b.text ?? '').join('\n');
+    for (const [, json] of text.matchAll(/```file-card\s*\n([\s\S]*?)\n```/g)) {
+        try { add(JSON.parse(json), json); } catch { /* Ignore incomplete legacy cards. */ }
+    }
+    return cards.size ? <div aria-label="工具產出檔案">{[...cards].slice(0, 16).map(([path, card]) => <PlatformMarkdownCode key={path}>{card}</PlatformMarkdownCode>)}</div> : null;
+}

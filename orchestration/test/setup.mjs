@@ -14,3 +14,4 @@ if (!process.env.FILE_ROOT) {
   fs.writeFileSync(path.join(process.env.FILE_ROOT, '.agent-storage.json'), JSON.stringify({ storageDomainId: process.env.STORAGE_DOMAIN_ID ?? 'shared-main', version: 1 }));
 }
 process.env.SESSION_ROOT ??= path.join(process.env.LOGS_DIR, 'sessions');
+process.env.SESSIONS_DIR ??= path.join(process.env.LOGS_DIR, 'runner-sessions');

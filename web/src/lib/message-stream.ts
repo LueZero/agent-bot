@@ -1,4 +1,4 @@
-/** Reattaches only Session-profile streams; local/legacy requests keep their existing disconnect semantics. */
+/** Reattach to a replayable central Run, never directly to the peer. Local Prompt SSE is not replayed. */
 export async function openMessageStream(url: string, init: RequestInit): Promise<Response> {
   const first = await fetch(url, init)
   if (!first.ok || first.headers.get('X-A2A-Session') !== '1' || !first.body) return first

@@ -3,6 +3,8 @@ import test from 'node:test';
 import express from 'express';
 import { once } from 'node:events';
 
+process.env.A2A_SHARED_SECRET ??= 'session-grant-contract-fixture';
+
 test('Session discovery rejects untrusted endpoints and incompatible authentication before dispatch', async t => {
   const { resolveSessionBinding, SESSION_EXTENSION } = await import('../src/a2a/session-client.ts');
   let interfaceUrl;
@@ -41,14 +43,15 @@ test('Session discovery rejects untrusted endpoints and incompatible authenticat
   await assert.rejects(resolveSessionBinding(agent, 'context', AbortSignal.timeout(3000)), /authentication scheme is not supported/);
 });
 
-test('Session grants bind the issuer, subject, agent, context, operation scope and expiry', async () => {
-  const { sessionGrant, verifySessionGrant, managedOwnerId } = await import('../src/a2a/session-client.ts');
+test('the Runner validates the managed grant signed by the central Orchestrator', async () => {
+  const { sessionGrant } = await import('../src/a2a/session-client.ts');
+  const { verifyGrant } = await import('../container/runner/src/a2a/sessions.ts');
   const binding = { agentId: 'target', contextId: 'context' };
   const token = sessionGrant(binding, 'alice', 'delete');
-  assert.equal(verifySessionGrant(token, 'target', 'context', 'delete').subject, 'alice');
-  assert.throws(() => verifySessionGrant(token, 'different', 'context', 'delete'), /does not authorize/);
-  assert.throws(() => verifySessionGrant(token, 'target', 'other-context', 'delete'), /does not authorize/);
-  assert.throws(() => verifySessionGrant(token, 'target', 'context', 'send'), /does not authorize/);
-  assert.throws(() => verifySessionGrant(`${token}corrupted`, 'target'), /signature/);
-  assert.notEqual(managedOwnerId('https://one.example', 'alice'), managedOwnerId('https://two.example', 'alice'));
+  const grant = verifyGrant(token, 'target', 'delete');
+  assert.equal(grant.subject, 'alice');
+  assert.equal(grant.contextId, 'context');
+  assert.throws(() => verifyGrant(token, 'different', 'delete'), /SESSION_GRANT_INVALID/);
+  assert.throws(() => verifyGrant(token, 'target', 'send'), /SESSION_GRANT_INVALID/);
+  assert.throws(() => verifyGrant(`${token}corrupted`, 'target', 'delete'), /SESSION_GRANT_INVALID/);
 });

@@ -10,7 +10,7 @@ SDK 的 AgentSession 事件可供宿主建立自己的 UI；Pi 套件另含互�
 
 ## 本平台怎麼用
 
-Runner 將 SDK 事件轉為 HTTP SSE，`web` 處理文字增量、工具、委派、壓縮、重試與完成。遠端 direct 另以持久事件、序號與 `Last-Event-ID` 續接；本機斷線仍採取消語義。完整事件與前台位置保留在 [13-web-interface.md](13-web-interface.md)。
+Runner 將 SDK 事件轉為 HTTP SSE，`web` 處理文字增量、工具、委派、壓縮、重試與完成。受管 Session v1 direct 另以持久事件、序號與 `Last-Event-ID` 續接；標準 Card 不承諾遠端重播，本機 Prompt SSE 斷線仍採取消語義。完整事件與前台位置保留在 [13-web-interface.md](13-web-interface.md)。
 
 這一章屬**採不同方案，呈現原則部分實作**。有增量事件不代表已量測或解決長對話的重繪成本。
 

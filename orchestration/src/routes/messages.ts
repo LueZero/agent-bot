@@ -15,13 +15,13 @@ import { getUserAccount, getUserId } from '../middleware/auth.js';
 import { eventLog } from '../logger.js';
 import type { SessionStore } from '../session/session-store.js';
 import { sharedContainerPath, type FileService } from '../files/file-service.js';
-import type { SessionRecord } from '../types.js';
+import type { SessionRecord, TokenUsage } from '../types.js';
 import { rejectClosedSession } from './sessions.js';
 import { issueDelegationCapability } from '../orchestrator/delegation-capability.js';
 import { runnerAuthHeaders } from '../utils/runner-auth.js';
 import { nanoid } from 'nanoid';
 import type { Readable } from 'node:stream';
-import { consumeSSE, StreamFailure } from '../utils/sse.js';
+import { consumeSSE, isUnconfirmedRunEvent, StreamFailure } from '../utils/sse.js';
 import { failureCode, fetchWithHeaderTimeout, requestLifecycle, RUN_ID_PATTERN } from '../utils/request-lifecycle.js';
 import { withExecutionPolicy, requestPolicy, policyForRun } from '../orchestrator/execution-policy.js';
 import { abortTimeoutMs, heartbeatMs, restrictPolicy, policyRevision, clientBudgets } from '../utils/execution-policy.js';
@@ -37,7 +37,7 @@ function sessionBelongsTo(sessionUserId: string | undefined, requestUserId: stri
 const SendMessageSchema = z.object({
   sessionId: z.string().min(1),
   message: z.string().min(1),
-  attachmentIds: z.array(z.string()).optional(),
+  attachmentIds: z.array(z.string()).max(32).optional(),
   fileRefs: z.array(z.object({ storageDomainId: z.string(), relativePath: z.string().min(1) })).max(32).optional(),
   modelOverride: z.string().optional(),
   /** 如果指定的 agentId 是 participant，則路由到該 participant 的 endpoint */
@@ -106,13 +106,10 @@ async function pipeSSE(
             : evt;
           if (evt.type === 'done' || evt.type === 'error') terminal = enriched;
           else safeSend(`data: ${JSON.stringify(enriched)}\n\n`);
-          if (evt.type === 'done' && (evt as any).usage) {
-            sessionStore.updateUsage(sessionId, agentId ?? '', (evt as any).usage).catch(() => {});
-            // LLM 服務無回應時 runner 靜默回傳 in=0 out=0
-            // 偵測此狀況並補發 error 事件，讓前端顯示明確錯誤訊息
-            const usage = (evt as any).usage as { inputTokens?: number; outputTokens?: number };
-            if ((usage.inputTokens ?? 0) === 0 && (usage.outputTokens ?? 0) === 0) {
-              terminal = { type: 'error', code: 'LLM_UNAVAILABLE', message: 'AI 服務暫時無法連線，請稍後再試', sessionId };
+          if (evt.type === 'done') {
+            if (agentId && evt.usage && typeof evt.usage === 'object') {
+              await sessionStore.updateUsage(sessionId, agentId, evt.usage as Partial<TokenUsage>)
+                .catch(error => eventLog.error('session:usage', `${sessionId}/${agentId}: ${String(error)}`));
             }
             // 注入 context_usage 事件（讓前端顯示 context 用量進度條）
             // 從 AgentRegistry 取得該代理人的 contextWindow 設定
@@ -128,7 +125,7 @@ async function pipeSSE(
             }
           }
   });
-  if (terminal && recordedRunId) {
+  if (terminal && recordedRunId && !isUnconfirmedRunEvent(terminal)) {
     await sessionStore.finishRun?.(sessionId, recordedRunId, terminal.type === 'done'
       ? { status: 'done' }
       : { status: 'error', errorCode: String(terminal.code ?? 'MODEL_ERROR'), errorMessage: String(terminal.message ?? '') })
@@ -182,13 +179,18 @@ export function buildMessagesRouter(
         ...(attachmentIds ?? []).map(id => fileService.getMetadata(id, owner)),
         ...(fileRefs ?? []).map(ref => fileService.resolveReference(ref, owner)),
       ]);
-      attachments = [...new Map(records.map(record => [record.fileId, record])).values()].map(record => ({
-        fileId: record.fileId, fileRef: record.fileRef!, containerPath: sharedContainerPath(record.storagePath),
-        originalName: record.originalName, mimeType: record.mimeType,
-      }));
+      const distinct = [...new Map(records.map(record => [record.fileId, record])).values()];
+      if (distinct.length > 32) return res.status(400).json({ code: 'INVALID_FILE_REFS', error: 'Expected at most 32 distinct attachments' });
+      const refs = distinct.map(record => record.fileRef!);
+      const inputs = refs.length && !targetSession.a2a && kind === 'prompt' ? fileService.authorizeToolInputs(refs, owner, deadlineAt) : refs;
+      attachments = distinct.map((record, i) => ({ fileId: record.fileId, fileRef: inputs[i],
+        containerPath: sharedContainerPath(record.storagePath), originalName: record.originalName, mimeType: record.mimeType }));
     } catch (error: any) { return res.status(error.status ?? 400).json({ code: error.code ?? 'ATTACHMENT_FAILED', error: error.message, phase: 'admission' }); }
     if (targetSession.a2a) {
-      if (modelOverride || (attachments.length && targetSession.a2a.storageDomainId !== STORAGE_DOMAIN_ID)) {
+      if (targetSession.a2a.profile === 'standard' && kind === 'compaction') {
+        return res.status(422).json({ code: 'CONTROL_UNSUPPORTED', error: 'Standard A2A has no compaction operation' });
+      }
+      if (modelOverride || (attachments.length && targetSession.a2a.profile !== 'standard' && targetSession.a2a.storageDomainId !== STORAGE_DOMAIN_ID)) {
         return res.status(422).json({ code: 'A2A_INPUT_UNSUPPORTED', error: 'Target does not support this shared storage domain, or a model override was supplied' });
       }
       const lastEventId = req.get('last-event-id');
@@ -213,7 +215,9 @@ export function buildMessagesRouter(
         }, lastEventId === undefined ? -1 : Number(lastEventId), {
           kind: kind === 'compaction' ? 'compaction' : 'prompt',
           subscriberSignal: subscriber.signal,
+          files: fileService,
           fileRefs: attachments.map(file => file.fileRef),
+          authorizeToolInputs: refs => fileService.authorizeToolInputs(refs, targetSession.storageUserId ?? userId, deadlineAt),
           userAccount: getUserAccount(req),
           ...(parsed.data.customInstructions ? { customInstructions: parsed.data.customInstructions } : {}),
         });
@@ -360,6 +364,7 @@ export function buildMessagesRouter(
     }
 
     if (targetSession.a2a) {
+      if (targetSession.a2a.profile === 'standard') return res.status(422).json({ code: 'CONTROL_UNSUPPORTED', stopped: false, error: 'This agent has no managed Run stop operation' });
       try {
         const policy = await policyForRun(sessionStore, sessionId, runId);
         const result = await directA2AClient(sessionStore).cancel(targetSession, runId, abortTimeoutMs(policy));
@@ -408,6 +413,7 @@ export function buildMessagesRouter(
     if (rejectClosedSession(targetSession, res)) return;
 
     if (targetSession.a2a) {
+      if (targetSession.a2a.profile === 'standard') return res.status(422).json({ code: 'CONTROL_UNSUPPORTED', error: 'This agent has no managed Run steering or follow-up operation' });
       try {
         const policy = await policyForRun(sessionStore, sessionId, runId);
         const response = await sessionManagement(targetSession, 'send', 'POST', `/${action}`, { message, runId }, policy.connectTimeoutMs);

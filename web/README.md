@@ -2,7 +2,7 @@
 
 代理人對話與協作平台入口（React 19 + Vite + Tailwind CSS），整合登入、工作區、應用導覽及會員設定。
 
-聊天室使用原版 pi-web 的完整聊天工作區，直接整合既有代理人、對話與 SMB 檔案 API。來源、能力範圍與維護方式見 [聊天工作區整合](src/components/bot/pi-chat/README.md)。
+聊天室透過中央 Orchestrator 的代理人、對話與檔案 API 運作。使用者在同一目錄選取本機 Runner、遠端 Runner 或已登錄的獨立 A2A 代理人即可直聊；停止、引導與壓縮等操作只在對話支援時提供。瀏覽器不直接連遠端服務。來源與維護方式見 [聊天工作區整合](src/components/bot/pi-chat/README.md)。
 
 代理人選擇、對話分析與排程整合在聊天工具列；平台其他功能由左側選單開啟，顯示及帳號偏好由左下角設定管理。Session、委派與檔案的執行責任見協調者的 [ARCHITECTURE.md](../orchestration/docs/ARCHITECTURE.md)。
 

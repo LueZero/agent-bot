@@ -11,6 +11,7 @@
  *    server (context per parallel slot) remains an operator responsibility.
  */
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
+import type { ModelRuntime } from '@earendil-works/pi-coding-agent';
 
 export const DEFAULT_CONTEXT_WINDOW = 32_768;
 export const DEFAULT_MAX_TOKENS = 8_192;
@@ -100,24 +101,22 @@ export interface CapacityBackoffOptions {
   random?: () => number;
 }
 
-type StreamFn = (model: any, context: any, options?: any) => any;
+type StreamFn = ModelRuntime['streamSimple'];
 
 /**
- * Wraps an Agent streamFn. A shared-KV exhaustion error is delayed by a random
- * interval (so concurrent victims do not retry in lockstep) and re-labelled so
- * pi classifies it as a retryable overload instead of a terminal failure.
+ * Leaves Pi's auth-aware agent stream intact. Delay shared-KV exhaustion errors
+ * so concurrent requests do not retry in lockstep, and mark them as overloads.
  */
 export function withSharedContextBackoff(inner: StreamFn, options: CapacityBackoffOptions = {}): StreamFn {
   const minDelayMs = options.minDelayMs ?? 5_000;
   const maxDelayMs = options.maxDelayMs ?? 20_000;
   const random = options.random ?? Math.random;
-  return async (model, context, streamOptions) => {
-    const source = await inner(model, context, streamOptions);
+  return (model, context, streamOptions) => {
     const out = createAssistantMessageEventStream();
     void (async () => {
       let terminal = false;
       try {
-        for await (const event of source) {
+        for await (const event of inner(model, context, streamOptions)) {
           if (event.type === 'error' && SHARED_CONTEXT_EXHAUSTED.test(event.error?.errorMessage ?? '')) {
             await abortableSleep(minDelayMs + Math.floor(random() * (maxDelayMs - minDelayMs)), streamOptions?.signal);
             event.error.errorMessage = `${CAPACITY_RETRY_PREFIX} (${event.error.errorMessage})`;
@@ -132,11 +131,11 @@ export function withSharedContextBackoff(inner: StreamFn, options: CapacityBacko
             type: 'error',
             reason: 'error',
             error: {
-              role: 'assistant', content: [], api: model?.api, provider: model?.provider, model: model?.id,
+              role: 'assistant', content: [], api: model.api, provider: model.provider, model: model.id,
               usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
               stopReason: 'error', errorMessage: error instanceof Error ? error.message : String(error), timestamp: Date.now(),
             },
-          } as any);
+          });
         }
       } finally {
         out.end();

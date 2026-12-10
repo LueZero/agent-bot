@@ -14,8 +14,8 @@
 
 ## pi 框架提供什麼
 
-- `ToolDefinition`：名稱、描述、JSON schema、`execute`，以及 `executionMode`（例如 `sequential`）。
-- 內建工具：`bash`、`read`、`write`、`edit`、`grep`、`find`、`ls`，其中 `read`、`bash` 有個別輸出截斷。
+- `ToolDefinition`：名稱、描述、JSON schema、`execute`，以及 `executionMode`（例如 `sequential`）。Runner 從 `typebox` 匯入 `Type` 並傳給自訂工具工廠，不從 `pi-ai` 匯入。
+- 內建工具包括 `bash`、`powershell`、`read`、`write`、`edit`、`grep`、`find`、`ls`；工具仍受 Agent 白名單與容器已安裝程式限制。
 - `createAgentSession()` 的 `tools`（allowlist）、`excludeTools`、`noTools`、`customTools` 參數。
 
 ## 本平台怎麼用
@@ -39,7 +39,7 @@
 | direct | 未設定或 `false` | 無委派工具 |
 | delegated | 任意 | 只有 `delegate_status`；`agent.json.tools` 含 `subagent` 且未設 `allowSubagentWhenDelegated: false` 時保留受控 `subagent` |
 
-委派工具依上表由平台決定。
+委派工具依上表由平台決定。`agent.json.tools` 只接受確切名稱，不接受 Pi 的 `*` 比對或 `+`／`-` 修飾語法。
 
 程式位置：[`tools/loader.ts`](../../container/runner/src/tools/loader.ts)、[`agent-config.ts`](../../container/runner/src/agent-config.ts)、[`session-manager.ts`](../../container/runner/src/session-manager.ts)。
 
@@ -47,7 +47,7 @@
 
 - **格式共用，內容由工具決定。** Runner 驗證 `details.presentation` 後，將展示資料放進既有 `tool_end.presentations`。平台不判斷代理人或工具名稱，也不讓模型生成或轉抄卡片。[回傳格式與範例](../AGENT.md#自訂工具結果卡)
 - **委派回到父對話。** `delegate_agent` 和 `delegate_parallel` 收集子代理人已成功回傳的卡片，隨委派工具的最終結果帶回發起對話，每個工具結果最多八張。沿用既有委派權限；外部 A2A 只回傳純文字時，不會自動產生卡片。
-- **重新整理不重跑工具。** Web 即時顯示工具事件，重新整理從既有對話歷史讀取相同的 `toolPresentation` 區塊，不另建卡片儲存。
+- **重新整理不重跑工具。** Web 即時顯示工具事件，重新整理時從對話歷史讀取相同的 `toolPresentation` 區塊。指向外部服務的連結只提供導覽，操作授權由該服務判定。
 - **送交驗證沿用現有對話。** 選用的 `review.fields` 隨卡片保存。使用者點擊後，Web 把選定卡片的欄位附入原對話的下一輪，因此不依賴模型記得舊結果或從摘要找回資料。唯讀委派子對話只顯示欄位；從父對話送交時，沿用父代理人的工具和委派權限，不替使用者核准、不改工具權限。
 
 ### 檔案規則

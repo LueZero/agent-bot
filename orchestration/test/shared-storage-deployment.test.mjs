@@ -4,12 +4,14 @@ import test from 'node:test';
 import YAML from 'yaml';
 
 for (const name of ['docker-compose.yml', 'docker-compose-qas.yml', 'docker-compose-prod.yml']) {
-  test(`${name}: every Orchestrator and Runner uses the same mounted storage domain`, async () => {
+  test(`${name}: all Runners use the central callback and the same mounted storage domain`, async () => {
     const compose = YAML.parse(await fs.readFile(new URL('../' + name, import.meta.url), 'utf8'));
     let count = 0;
     for (const [id, service] of Object.entries(compose.services)) {
       if (id !== 'orchestrator' && !service.environment?.some(value => String(value).startsWith('AGENT_ID='))) continue;
       count++;
+      if (id !== 'orchestrator') assert.deepEqual(service.environment.filter(value => String(value).startsWith('ORCHESTRATOR_URL=')),
+        ['ORCHESTRATOR_URL=${ORCHESTRATOR_URL:-http://orchestrator:9999}'], id);
       assert.ok(service.environment.includes('FILE_ROOT=/agent-data'), id);
       assert.ok(service.environment.includes('STORAGE_DOMAIN_ID=${STORAGE_DOMAIN_ID:-shared-main}'), id);
       assert.ok(service.volumes.includes('${SMB_HOST_PATH:-./data/agent-data}:/agent-data'), id);

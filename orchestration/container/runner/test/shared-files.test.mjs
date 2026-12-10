@@ -19,7 +19,10 @@ test('link_file returns a portable card for a completed user file without copyin
   assert.deepEqual(await fs.readdir(user), ['report.txt']);
   assert.equal((await tool.execute('bad', { path: '../other/report.txt' })).details.isError, true);
   assert.equal((await makeLinkFileTool('another-user').execute('bad', { path: 'report.txt' })).details.isError, true);
-  assert.equal((await tool.execute('absent', { path: 'absent.txt' })).details.isError, true);
+  const prefixed = await tool.execute('prefixed', { path: 'link-user/report.txt' });
+  assert.equal(prefixed.details.isError, true);
+  assert.match(prefixed.content[0].text, /exact relativePath.*without prefixing the user directory/);
+  assert.ok(!prefixed.content[0].text.includes(user), 'A missing file must not advertise the absolute storage path');
 });
 
 test('remote mapped identity resolves references under the signed storage owner', async () => {

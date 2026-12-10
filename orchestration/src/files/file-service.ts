@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { FILE_ROOT, CONTAINER_FILE_ROOT, MAX_FILE_SIZE_BYTES, STORAGE_DOMAIN_ID } from '../config.js';
 import type { UploadedFile } from '../types.js';
 import { resolveUploadType } from './file-policy.js';
+import { ExternalDownloads } from './external-download.js';
 import {
   assertStorageRoot, fileIdForPath, pathForFileId, relativeFilePath, resolveStoragePath,
   storageUserRoot, safeUserId, listStorageFiles, writeStorageFile, validateFileRef, StorageError, resolveStoredFile,
@@ -17,8 +18,16 @@ export function sharedContainerPath(storagePath: string): string {
 /** The shared directory is authoritative. IDs encode user-relative paths, never a node-local index. */
 export class FileService {
   readonly ready: Promise<void>;
+  readonly downloads = new ExternalDownloads(this);
   constructor(readonly root = FILE_ROOT, readonly storageDomainId = STORAGE_DOMAIN_ID) {
     this.ready = assertStorageRoot(root, storageDomainId).then(() => undefined);
+  }
+  authorizeToolInputs(refs: FileReference[], owner: string, deadline: number) {
+    return refs.map(value => {
+      const ref = validateFileRef(value, this.storageDomainId);
+      const toolGrant = this.downloads.toolGrant(owner, fileIdForPath(ref.relativePath, this.storageDomainId), deadline);
+      return toolGrant ? { ...ref, toolGrant } : ref;
+    });
   }
   private record(userId: string, relativePath: string, size: number, modifiedAt: number): UploadedFile {
     return {
@@ -64,6 +73,27 @@ export class FileService {
     const buffer = await fs.readFile(absolute);
     record.mimeType = resolveUploadType(record.originalName, buffer);
     return { buffer, record };
+  }
+  async readForDownload(record: UploadedFile) {
+    const { containerPath, stat } = await resolveStoredFile(this.root, this.storageDomainId, record.uploadedBy, record.relativePath!);
+    const handle = await fs.open(containerPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    try {
+      const current = await handle.stat();
+      if (!current.isFile() || current.ino !== stat.ino || current.dev !== stat.dev)
+        throw new StorageError('FILE_CHANGED', 'Attachment changed during download', 409);
+      const { size } = current;
+      if (size > MAX_FILE_SIZE_BYTES) throw new StorageError('FILE_TOO_LARGE', 'Attachment exceeds the download limit', 413);
+      const bytes = Buffer.alloc(size + 1);
+      let used = 0;
+      while (used < bytes.length) {
+        const { bytesRead } = await handle.read(bytes, used, bytes.length - used, used);
+        if (!bytesRead) break;
+        used += bytesRead;
+      }
+      if (used !== size) throw new StorageError('FILE_CHANGED', 'Attachment changed during download', 409);
+      const buffer = bytes.subarray(0, used);
+      return { buffer, mimeType: resolveUploadType(record.originalName, buffer) };
+    } finally { await handle.close(); }
   }
   async listByUser(userId: string): Promise<UploadedFile[]> {
     await this.ready;

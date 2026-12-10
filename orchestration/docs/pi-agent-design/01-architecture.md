@@ -5,7 +5,7 @@
 ## 本篇重點
 
 - Orchestrator → Runner → pi `AgentSession` → 工具的主流程完整，支援多種模型 Provider 與跨 Agent 委派。
-- 使用者可選擇已登錄的 Agent 直接對話；遠端目標須支援 Session v1。協調者 `main` 是範例部署中的入口。
+- 使用者可選擇中央目錄中的本機 Runner、遠端 Runner 或相容的獨立 A2A 服務直接對話；三者也都能成為委派目標。受管 Session v1 是額外能力，不是標準直聊的必要條件。
 
 ## 教材對照
 
@@ -50,9 +50,9 @@ Runner（container/runner/src/，每個 Agent 一個容器）
 
 已做到的事：
 
-- 每個 Agent 有獨立容器與設定；核心可以支援 0..N 個 worker。
+- 每個受管 Agent 有獨立容器與設定；獨立 A2A 服務自行選擇執行環境。
 - `agent.json` 可選 `provider`、`model`、`baseUrl`，同時支援地端與雲端模型。
-- `agent.json` 設 `delegation.enabled: true` 的 Agent，在 direct Session 中載入 `list_agents`、`delegate_agent`；`maxParallel ≥ 2` 時另載入 `delegate_parallel`。實際使用仍需有效的父 Run capability，遠端 direct 經 Gateway 才有對應的當地准入索引。
+- `agent.json` 設 `delegation.enabled: true` 的 Runner，在 direct Session 中載入 `list_agents`、`delegate_agent`；`maxParallel ≥ 2` 時另載入 `delegate_parallel`。實際使用須通過中央 alias 政策並持有有效的父 Run capability；遠端 Runner 的 `ORCHESTRATOR_URL` 指回同一中央入口。
 - 平台受控委派的 Session 為 delegated：沒有上述三個工具，只能用本容器的前景 `subagent`（見 [子代理人與委派](08-sub-agents.md)）。
 - 目前 cwd 為 `/agent-data/<userId>`，所有 Agent／Session 共用已驗證使用者檔案樹。AGENTS.md／Skills／工具從 `/agent-config` 載入，程式依 Dockerfile 放置；使用者交付物直接寫入共用根目錄，再以 `link_file` 取得入口下載連結。平台不建立固定分類目錄，詳見[檔案管理](../ARCHITECTURE.md#檔案管理)。
 

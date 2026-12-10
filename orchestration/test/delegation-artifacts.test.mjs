@@ -51,7 +51,7 @@ test('local and cross-host SDK delegation read the same user files and return ou
         { type: 'done' },
       ].map(e => `data: ${JSON.stringify(e)}\n\n`).join(''));
     });
-    app.use('/a2a', buildA2ARouter(new A2AClient(registry, store, files), registry, store, files));
+    if (id === 'main') app.use('/a2a', buildA2ARouter(new A2AClient(registry, store, files), registry, store, files));
     app.use('/a2a/protocol', runnerAuth);
     const server = app.listen(0, '127.0.0.1'); await once(server, 'listening');
     const base = `http://127.0.0.1:${server.address().port}`;
@@ -61,7 +61,7 @@ test('local and cross-host SDK delegation read the same user files and return ou
     nodes.push({ id, files, targets, calls, creates, base, server });
   }
   const [source, target] = nodes;
-  const cardUrl = `${target.base}/a2a/agents/worker/.well-known/agent-card.json`;
+  const cardUrl = `${target.base}/.well-known/agent-card.json`;
   source.targets.set('worker', { id: 'worker', endpoint: target.base });
   source.targets.set('remote-worker', { id: 'remote-worker', a2a: { cardUrl } });
   const input = await source.files.saveFile({ uploadedBy: 'u1', originalName: 'input.txt', buffer: Buffer.from('original upload') });
@@ -82,6 +82,8 @@ test('local and cross-host SDK delegation read the same user files and return ou
     const delivered = await source.files.readFile(event.artifacts[0].fileId, 'u1');
     assert.equal(delivered.buffer.toString(), 'result from worker');
     assert.match(event.result, /\/api\/files\/f_/);
+    assert.match(event.result, /"relativePath":"worker-report\.txt"/);
+    assert.ok(!event.result.includes(event.artifacts[0].containerPath), 'The model-facing handoff must not advertise the container path');
     assert.doesNotMatch(event.result, /read_shared_file|\/api\/sessions\//);
     await source.files.releaseSessions(() => false);
     assert.equal((await source.files.readFile(event.artifacts[0].fileId, 'u1')).buffer.toString(), 'result from worker');

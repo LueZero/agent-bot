@@ -360,7 +360,7 @@ test('browser cannot forge a tool result', async t => {
   assert.equal(code, 1008);
 });
 
-test('selected local agent returns only its final turn and records the run', async t => {
+test('selected local agent returns only its final turn even with no reported token usage', async t => {
   const { runVoiceAgent } = await import('../src/voice/voice-agent-run.ts');
   const { readNodePolicy } = await import('../src/orchestrator/execution-policy.ts');
   const runner = createServer((req, res) => {
@@ -376,7 +376,7 @@ test('selected local agent returns only its final turn and records the run', asy
         { type: 'session_start', runId: request.runId, policy: readNodePolicy() },
         { type: 'turn_start' }, { type: 'text_delta', delta: 'intermediate' },
         { type: 'turn_start' }, { type: 'text_delta', delta: 'final result' },
-        { type: 'done', usage: { inputTokens: 2, outputTokens: 1 } },
+        { type: 'done', usage: { inputTokens: 0, outputTokens: 0 } },
       ];
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       for (const event of events) res.write(`data: ${JSON.stringify(event)}\n\n`);
@@ -397,7 +397,7 @@ test('selected local agent returns only its final turn and records the run', asy
   assert.equal(result.text, 'final result');
   assert.equal(records[0][1], result.runId);
   assert.equal(outcomes[0][2].status, 'done');
-  assert.equal(usage[0][2].outputTokens, 1);
+  assert.equal(usage[0][2].outputTokens, 0);
   await assert.rejects(runVoiceAgent(store, { sessionId: 'session', agentId: 'main', userId: 'bob' }, 'denied'), /對話不存在/);
 });
 

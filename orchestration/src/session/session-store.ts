@@ -149,10 +149,16 @@ export class SessionStore {
     await this._persist();
   }
 
-  async sealExecutionContext(sessionId: string, agentId: string, delegated = false): Promise<void> {
+  async markStandardPeer(sessionId: string, agentId: string, context?: SessionRecord['standardPeerContext']): Promise<void> {
     const record = this.getByAgent(sessionId, agentId);
-    if (!record || (delegated ? record.mode !== 'delegated' : !record.executionContext)) throw new Error('Remote execution context index is unavailable');
-    record.status = 'deleting';
+    if (!record || record.mode !== 'delegated' || record.a2aCleanup || this.wasDeleted(sessionId) || isSessionClosed(record)) {
+      throw new Error('Cannot bind this delegated Session to a standard peer');
+    }
+    if (context && record.standardPeerContext && (context.interfaceUrl !== record.standardPeerContext.interfaceUrl
+        || context.contextId !== record.standardPeerContext.contextId)) throw new Error('Delegated peer context changed');
+    if (record.standardPeer && (!context || record.standardPeerContext)) return;
+    record.standardPeer = true;
+    if (context) record.standardPeerContext = context;
     await this._persist();
   }
 
@@ -249,11 +255,11 @@ export class SessionStore {
     agentId: string;
     agentEndpoint?: string;
     a2aCardUrl?: string;
+    a2aPublicPeer?: boolean;
     a2a?: SessionRecord['a2a'];
     status?: SessionRecord['status'];
     executionContext?: boolean;
     voiceContext?: boolean;
-    originOrchestrator?: string;
     mode?: SessionRecord['mode'];
     parentSessionId?: string;
     parentAgentId?: string;
@@ -278,10 +284,10 @@ export class SessionStore {
       tokenUsage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalCostUsd: 0 },
       agentEndpoint: params.agentEndpoint,
       a2aCardUrl: params.a2aCardUrl,
+      ...(params.a2aPublicPeer ? { a2aPublicPeer: true } : {}),
       a2a: params.a2a,
       executionContext: params.executionContext,
       voiceContext: params.voiceContext,
-      ...(params.originOrchestrator ? { originOrchestrator: params.originOrchestrator } : {}),
     };
     this.sessions.set(this._key(sessionId, params.agentId), record);
     await this._persist();
@@ -399,22 +405,12 @@ export class SessionStore {
     await this._persist();
   }
 
-  /** Marks a delegated child as used, so an idle-orphan purge never removes one that is still being delegated to. */
+  /** Record activity when a delegation reuses its child Session. */
   async touch(sessionId: string, agentId: string): Promise<void> {
     const record = this.sessions.get(this._key(sessionId, agentId));
     if (!record) return;
     record.lastActivityAt = Date.now();
     await this._persist();
-  }
-
-  /** Delegated records whose parent is not on this node and that have not been used since the cutoff. */
-  orphanedDelegations(cutoff: number): SessionRecord[] {
-    return [...this.sessions.values()].filter(record =>
-      record.mode === 'delegated'
-      && record.parentSessionId
-      && record.status !== 'deleting'
-      && !this.get(record.parentSessionId)
-      && record.lastActivityAt < cutoff);
   }
 
   /**

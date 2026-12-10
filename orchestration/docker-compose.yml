@@ -24,6 +24,7 @@ services:
       - AGENT_DIR=/agent-config
       - SESSIONS_DIR=/sessions
       - ORCHESTRATOR_URL=${ORCHESTRATOR_URL:-http://orchestrator:9999}
+      - ORCHESTRATOR_BASE_URL
       - A2A_SHARED_SECRET=${A2A_SHARED_SECRET:-}
       - RUNNER_LOGS_DIR=/logs/agents/main
       - RUNNER_LOG_FULL_PROVIDER_REQUESTS=${RUNNER_LOG_FULL_PROVIDER_REQUESTS:-false}

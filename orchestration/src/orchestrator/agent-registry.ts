@@ -29,8 +29,10 @@ export function catalogError(def: Record<string, unknown>): string | undefined {
   if ('remoteOrchestrator' in def || 'remoteAgentId' in def) {
     return 'remoteOrchestrator/remoteAgentId were removed; register the remote agent with a2a.cardUrl only';
   }
-  const a2a = def.a2a as { cardUrl?: unknown; skills?: unknown } | undefined;
+  const a2a = def.a2a as { cardUrl?: unknown; skills?: unknown; auth?: unknown } | undefined;
   const cardUrl = a2a?.cardUrl;
+  if (a2a?.auth !== undefined && (a2a.auth !== 'none' || !cardUrl))
+    return 'a2a.auth may only be "none" on an independent remote cardUrl';
   if (a2a?.skills !== undefined && !directorySkills.safeParse(a2a.skills).success) {
     return 'a2a.skills must contain id, name, description and optional arrays of non-empty strings for tags and examples';
   }

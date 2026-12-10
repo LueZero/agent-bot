@@ -2,27 +2,23 @@
  * Model Loader
  *
  * 負責：
- *   1. 建立 AuthStorage（載入 OAuth + 各 provider API key）
- *   2. 建立 ModelRegistry
- *   3. 依 agent.json 建立 Model 物件（雲端 / 地端兩條路）
+ *   建立 ModelRuntime（載入 OAuth + 各 provider API key），依 agent.json 選擇模型。
  *
  * ── 雲端模型（無 baseUrl）──────────────────────────────
  *   用 SDK getModel(provider, model)，provider / model 需在 SDK 登錄表內。
  *   apiKey 優先順序：agent.json apiKey > ENV_KEY_MAP > SDK 自動偵測 env var
  *
  * ── 地端模型（有 baseUrl）──────────────────────────────
- *   直接構造 Model<'openai-completions'> 物件（vLLM / Ollama / LM Studio）。
- *   provider 欄位是識別字串（如 'vllm'/'ollama'），不需在 SDK 登錄。
+ *   在 Session 的 ModelRuntime 註冊 OpenAI 相容端點（vLLM / Ollama / LM Studio）。
  *   apiKey: 'none' → 存入 'local-no-auth' placeholder，避免 SDK 找不到 auth。
  */
 import os from 'os';
 import path from 'path';
 import fs from 'fs/promises';
-import { getModel } from '@earendil-works/pi-ai';
-import { AuthStorage, ModelRegistry } from '@earendil-works/pi-coding-agent';
+import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import type { AgentConfig } from './agent-config.js';
 import { resolveApiKey } from './agent-config.js';
-import { AGENT_ID } from './config.js';
+import { AGENT_DIR, AGENT_ID } from './config.js';
 
 export const PI_AUTH_PATH = path.join(os.homedir(), '.pi', 'agent', 'auth.json');
 
@@ -38,18 +34,28 @@ const ENV_KEY_MAP: Record<string, string> = {
   mistral:    'MISTRAL_API_KEY',
 };
 
-export function buildAuthStorage(config: AgentConfig): AuthStorage {
-  const auth = AuthStorage.create(PI_AUTH_PATH);
+export async function buildModelRuntime(config: AgentConfig, agentDir = AGENT_DIR): Promise<ModelRuntime> {
+  const runtime = await ModelRuntime.create({ authPath: PI_AUTH_PATH, modelsPath: path.join(agentDir, 'models.json') });
+  if (config.baseUrl) {
+    runtime.registerProvider(config.provider, {
+      baseUrl: config.baseUrl,
+      api: 'openai-completions',
+      models: [{
+        ...localModelDefinition(config), name: config.model, input: ['text'],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      }],
+    });
+  }
   const key  = resolveApiKey(config.apiKey);
 
   if (key) {
     // agent.json 明確設定了 key（env:VAR 或直接值）
-    auth.setRuntimeApiKey(config.provider, key);
+    await runtime.setRuntimeApiKey(config.provider, key);
   } else if (config.baseUrl) {
     // 地端模型：apiKey 為 none / 未設定
     // 存入 placeholder，讓 SDK 不會嘗試讀取 env var 或 OAuth 而報錯
     // vLLM / Ollama 通常忽略 Authorization header 或接受任意值
-    auth.setRuntimeApiKey(config.provider, 'local-no-auth');
+    await runtime.setRuntimeApiKey(config.provider, 'local-no-auth');
   }
   // else：雲端 OAuth（github-copilot 等），auth.json 已有 token，不需額外設定
 
@@ -57,14 +63,10 @@ export function buildAuthStorage(config: AgentConfig): AuthStorage {
   for (const [provider, envVar] of Object.entries(ENV_KEY_MAP)) {
     if (provider === config.provider) continue; // 已處理，跳過
     const val = process.env[envVar];
-    if (val) auth.setRuntimeApiKey(provider, val);
+    if (val) await runtime.setRuntimeApiKey(provider, val);
   }
 
-  return auth;
-}
-
-export function buildModelRegistry(auth: AuthStorage): ModelRegistry {
-  return ModelRegistry.create(auth);
+  return runtime;
 }
 
 /** Model fields shared by the in-process session and pi-subagents child processes. */
@@ -153,40 +155,11 @@ export async function prepareSubagentChildRuntime(
   return childAgentDir;
 }
 
-export function loadModel(config: AgentConfig, registry?: ModelRegistry): ReturnType<typeof getModel> | undefined {
-  // ── 地端模型（baseUrl 存在）─────────────────────────────────────────────────
-  // 直接構造 Model<'openai-completions'>，不經過 SDK 模型登錄查詢
-  // 參考：https://github.com/earendil-works/pi/tree/main/packages/ai#custom-models
-  if (config.baseUrl) {
-    const customModel = {
-      ...localModelDefinition(config),
-      name:          config.model,
-      api:           'openai-completions' as const,
-      provider:      config.provider,
-      baseUrl:       config.baseUrl,
-      input:         ['text'] as Array<'text' | 'image'>,
-      cost:          { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    };
-    console.log(`[runner:${AGENT_ID}] model(local)=${config.provider}/${config.model} → ${config.baseUrl}`);
-    return customModel as any;
-  }
-
-  // ── 雲端模型（無 baseUrl）─────────────────────────────────────────────────
-  // 優先用 ModelRegistry.find()，它已套用 modifyModels（例如 Copilot Business 的
-  // proxy-ep → api.business.githubcopilot.com）。
-  // fallback 才用 SDK getModel()（個人版或未設定 OAuth 的情況）。
-  if (registry) {
-    const registryModel = registry.find(config.provider as any, config.model as any);
-    if (registryModel) {
-      console.log(`[runner:${AGENT_ID}] model(cloud)=${config.provider}/${config.model} → ${(registryModel as any).baseUrl ?? 'sdk-default'}`);
-      return registryModel as any;
-    }
-  }
-
-  const model = getModel(config.provider as any, config.model as any);
+export function loadModel(config: AgentConfig, runtime: ModelRuntime) {
+  const model = runtime.getModel(config.provider, config.model);
   if (!model) {
     throw new Error(`[model-loader] Unknown provider/model: ${config.provider}/${config.model}. Check agent.json provider and model fields.`);
   }
-  console.log(`[runner:${AGENT_ID}] model(cloud)=${config.provider}/${config.model}`);
+  console.log(`[runner:${AGENT_ID}] model(${config.baseUrl ? 'local' : 'cloud'})=${config.provider}/${config.model}`);
   return model;
 }

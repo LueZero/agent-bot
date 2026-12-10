@@ -116,14 +116,14 @@ test('delegation capabilities and child session trees enforce lifecycle boundari
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ agentId: 'agent/one', sessionId: childId }),
       });
-      assert.equal(createResponse.status, 403);
+      assert.equal(createResponse.status, 400);
     } finally {
       await new Promise(resolve => apiServer.close(resolve));
       await new Promise(resolve => historyServer.close(resolve));
     }
 
     // A local child whose Runner is briefly unreachable keeps the tree in "deleting" until a retry succeeds;
-    // a cross-host A2A child has no remote deletion yet and is removed locally only.
+    // a managed A2A child must confirm deletion through its own Card's Session interface.
     const localChildId = makeChildSessionId('cascade-parent', 'main');
     const remoteChildId = makeChildSessionId('cascade-parent', 'remote');
     let failRunner = true;
@@ -268,48 +268,25 @@ test('failed session creation removes the copy a slow runner may still create, b
   }
 });
 
-test('a trusted create that arrives after its compensating delete is refused instead of leaving an orphan', async () => {
-  const runnerCalls = [];
-  const runner = createServer((req, res) => { runnerCalls.push(`${req.method} ${req.url}`); res.end('{"status":"created"}'); });
-  await new Promise(resolve => runner.listen(0, '127.0.0.1', resolve));
-  const records = new Map();
-  const deleted = new Set();
-  const store = {
-    wasDeleted: id => deleted.has(id),
-    markDeleted: async id => { deleted.add(id); },
-    getAllBySessionId: id => (records.has(id) ? [records.get(id)] : []),
-    getTree: id => (records.has(id) ? [records.get(id)] : []),
-    create: async ({ sessionId, ...rest }) => { const record = { sessionId, ...rest }; records.set(sessionId, record); return record; },
-    delete: async id => { records.delete(id); },
-  };
+test('a service cannot allocate central Session IDs or tombstone another prospective conversation', async () => {
   const express = (await import('express')).default;
   const { buildSessionsRouter } = await import('../src/routes/sessions.ts');
   const app = express();
   app.use(express.json());
-  app.use((req, _res, next) => { req.auth = { userId: 'user-1', roles: req.get('x-role') === 'service' ? ['service'] : ['user'] }; next(); });
-  app._agentRegistry = { get: () => ({ id: 'main', endpoint: `http://127.0.0.1:${runner.address().port}` }) };
-  app.use('/api/sessions', buildSessionsRouter(store));
+  app.use((req, _res, next) => { req.auth = { userId: 'user-1', roles: ['service'] }; next(); });
+  let tombstoned = false;
+  app.use('/api/sessions', buildSessionsRouter({ getTree: () => [], markDeleted: () => { tombstoned = true; } }));
   const server = app.listen(0, '127.0.0.1');
   await new Promise(resolve => server.once('listening', resolve));
   const base = `http://127.0.0.1:${server.address().port}/api/sessions`;
-  const create = sessionId => fetch(base, {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Role': 'service' }, body: JSON.stringify({ agentId: 'main', sessionId }),
-  });
   try {
-    // An end user's 404 must not block anything; only a trusted Orchestrator's compensating delete does.
-    assert.equal((await fetch(`${base}/userDeleted01`, { method: 'DELETE' })).status, 404);
-    assert.equal((await create('userDeleted01')).status, 201);
-
-    assert.equal((await fetch(`${base}/lateCreate0001`, { method: 'DELETE', headers: { 'X-Role': 'service' } })).status, 404);
-    const late = await create('lateCreate0001');
-    assert.equal(late.status, 409);
-    assert.equal((await late.json()).code, 'SESSION_DELETED');
-    assert.equal(records.has('lateCreate0001'), false);
-    assert.deepEqual(runnerCalls, ['POST /sessions']);
+    assert.equal((await fetch(`${base}/unknownSession`, { method: 'DELETE' })).status, 404);
+    assert.equal(tombstoned, false);
+    const create = await fetch(base, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ agentId: 'main', sessionId: 'unknownSession' }) });
+    assert.equal(create.status, 400);
   } finally {
     await new Promise(resolve => server.close(resolve));
-    runner.closeAllConnections();
-    await new Promise(resolve => runner.close(resolve));
   }
 });
 
@@ -354,7 +331,12 @@ test('direct conversation Run records end with the outcome the target reported, 
   const { buildSessionsRouter } = await import('../src/routes/sessions.ts');
   const { readNodePolicy } = await import('../src/orchestrator/execution-policy.ts');
   const policy = readNodePolicy();
+  let runnerStatus = 'cancelling';
   const runner = createServer((req, res) => {
+    if (req.method === 'GET' && req.url.includes('/runs/')) {
+      const runId = req.url.split('/').at(-1);
+      return res.end(JSON.stringify({ runId, status: runnerStatus }));
+    }
     let body = '';
     req.on('data', chunk => { body += chunk; });
     req.on('end', () => {
@@ -362,8 +344,9 @@ test('direct conversation Run records end with the outcome the target reported, 
       const { runId } = JSON.parse(body);
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       res.write(`data: ${JSON.stringify({ type: 'session_start', sessionId: 'directRun0001', runId, policy })}\n\n`);
-      if (runId.startsWith('done')) res.write('data: {"type":"done"}\n\n');
+      if (runId.startsWith('done')) res.write('data: {"type":"text_delta","delta":"answer"}\n\ndata: {"type":"done","usage":{"inputTokens":0,"outputTokens":0}}\n\n');
       if (runId.startsWith('failed')) res.write('data: {"type":"error","code":"MODEL_ERROR","message":"model refused"}\n\n');
+      if (runId.startsWith('stop')) res.write('data: {"type":"error","code":"STOP_UNCONFIRMED","stopConfirmed":false}\n\n');
       res.end();
     });
   });
@@ -372,6 +355,7 @@ test('direct conversation Run records end with the outcome the target reported, 
   const store = new SessionStore();
   store.get = () => record;
   store.getByAgent = () => record;
+  store.updateUsage = async () => {};
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => { req.auth = { userId: 'u1', roles: ['user'] }; next(); });
@@ -382,7 +366,8 @@ test('direct conversation Run records end with the outcome the target reported, 
   const base = `http://127.0.0.1:${server.address().port}`;
   const post = (route, body) => fetch(`${base}${route}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   try {
-    await (await post('/api/messages/send', { sessionId: 'directRun0001', message: 'hi', runId: 'doneStream01' })).text();
+    const zeroUsage = await (await post('/api/messages/send', { sessionId: 'directRun0001', message: 'hi', runId: 'doneStream01' })).text();
+    assert.match(zeroUsage, /"type":"done"/);
     await (await post('/api/messages/send', { sessionId: 'directRun0001', message: 'hi', runId: 'failedStream1' })).text();
     await (await post('/api/messages/send', { sessionId: 'directRun0001', message: 'hi', runId: 'cutStream001' })).text();
     assert.equal((await post('/api/sessions/directRun0001/messages', { content: 'hi', runId: 'doneSync0001' })).status, 200);
@@ -395,6 +380,20 @@ test('direct conversation Run records end with the outcome the target reported, 
     assert.deepEqual(await status('failedSync01'), ['error', 'MODEL_ERROR']);
     // The stream broke and the stop was not confirmed: only the Runner knows the outcome.
     assert.deepEqual(await status('cutStream001'), ['running', undefined]);
+    const stopped = await (await post('/api/messages/send', { sessionId: 'directRun0001', message: 'hi', runId: 'stopStream01' })).text();
+    assert.match(stopped, /STOP_UNCONFIRMED/);
+    const stopSync = await post('/api/sessions/directRun0001/messages', { content: 'hi', runId: 'stopSync0001' });
+    assert.equal(stopSync.status, 502);
+    assert.equal((await stopSync.json()).stopConfirmed, false);
+    for (const runId of ['stopStream01', 'stopSync0001']) {
+      assert.deepEqual(await status(runId), ['running', undefined]);
+      const read = () => fetch(`${base}/api/sessions/directRun0001/runs/${runId}`).then(response => response.json());
+      runnerStatus = 'cancelling';
+      assert.equal((await read()).status, 'cancelling');
+      runnerStatus = 'cancelled';
+      assert.equal((await read()).errorCode, 'CANCELLED');
+      assert.deepEqual(await status(runId), ['error', 'CANCELLED']);
+    }
   } finally {
     await new Promise(resolve => server.close(resolve));
     runner.closeAllConnections();
@@ -482,90 +481,43 @@ test('run records nothing will finish any more are settled from the target, neve
   }
 });
 
-test('idle cross-host children are removed only when their source node confirms the parent is gone', async () => {
-  const sessionRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-orphan-purge-'));
+test('one coordinator retries managed deletion but deletes a standard child locally without contacting the peer', async () => {
+  const sessionRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'pi-deletion-retry-'));
   process.env.SESSION_ROOT ??= sessionRoot;
   const { SessionStore } = await import('../src/session/session-store.ts');
-  const { purgeOrphanedDelegations, retryPendingDeletions } = await import('../src/routes/sessions.ts');
-  const { ORCHESTRATOR_INSTANCE_ID } = await import('../src/orchestrator/session-liveness.ts');
+  const { removeSessionTree, retryPendingDeletions } = await import('../src/routes/sessions.ts');
   const deleted = [];
-  let runnerHealthy = true;
+  let runnerHealthy = false;
   const runner = createServer((req, res) => {
     if (req.method === 'DELETE') deleted.push(req.url);
     res.statusCode = runnerHealthy ? 200 : 503;
     res.end('{}');
   });
   await new Promise(resolve => runner.listen(0, '127.0.0.1', resolve));
-  // Source node: knows which parents still exist; one answer comes from "this" process (a loop-back).
-  const liveParents = new Set(['aliveParent01']);
-  const probes = [];
-  const source = createServer((req, res) => {
-    const match = req.url.match(/^\/a2a\/sessions\/([^/]+)\/liveness$/);
-    probes.push(match?.[1]);
-    const instanceId = match?.[1] === 'loopParent001' ? ORCHESTRATOR_INSTANCE_ID : 'source-node';
-    res.setHeader('Content-Type', 'application/json');
-    res.end(JSON.stringify({ instanceId, exists: liveParents.has(match?.[1]) }));
-  });
-  await new Promise(resolve => source.listen(0, '127.0.0.1', resolve));
-  const origin = `http://127.0.0.1:${source.address().port}`;
   const agentEndpoint = `http://127.0.0.1:${runner.address().port}`;
   const store = new SessionStore();
   await store.init();
-  const delegated = (sessionId, parentSessionId, originOrchestrator = origin) => store.create({
-    sessionId, userId: 'u1', agentId: 'worker', mode: 'delegated', parentSessionId, parentAgentId: 'main', agentEndpoint,
-    ...(originOrchestrator ? { originOrchestrator } : {}),
-  });
   try {
-    await store.create({ sessionId: 'localParent01', userId: 'u1', agentId: 'main' });
-    await delegated('localChild001', 'localParent01');
-    await delegated('remoteIdle001', 'goneParent001');
-    await delegated('remoteBusy001', 'goneParent002');
-    await delegated('remoteDown001', 'goneParent003');
-    await delegated('remoteLive001', 'aliveParent01');
-    await delegated('remoteLoop001', 'loopParent001');
-    await delegated('remoteLost001', 'lostParent001', 'http://127.0.0.1:1');
-    await delegated('legacyChild01', 'oldParent0001', null);
-    const idle = ['localChild001', 'remoteIdle001', 'remoteBusy001', 'remoteDown001', 'remoteLive001', 'remoteLoop001', 'remoteLost001', 'legacyChild01'];
-    for (const id of idle) store.getByAgent(id, 'worker').lastActivityAt = 0;
-    await store.recordRun('remoteIdle001', 'run-1', { status: 'done' });
-    // A delegation that reuses the child counts as activity.
-    await store.touch('remoteBusy001', 'worker');
-
-    runnerHealthy = false;
-    assert.equal(await purgeOrphanedDelegations(store, undefined), 0);
-    assert.ok(store.get('remoteIdle001'), 'a Runner that cannot confirm keeps the record for the next purge');
-    assert.equal(store.get('remoteIdle001').status, 'deleting');
-    assert.ok(!probes.includes('localParent01') && !probes.includes('goneParent002'), 'local and active children are never probed');
+    await store.create({ sessionId: 'localParent01', userId: 'u1', agentId: 'main', agentEndpoint });
+    await store.create({ sessionId: 'standardChild01', userId: 'u1', agentId: 'peer', mode: 'delegated',
+      parentSessionId: 'localParent01', parentAgentId: 'main', a2aCardUrl: 'http://127.0.0.1:1/not-a-managed-context' });
+    await store.markStandardPeer('standardChild01', 'peer');
+    await store.recordRun('standardChild01', 'run-1', { status: 'done' });
+    const failures = await removeSessionTree(store, undefined, 'localParent01', 'u1');
+    assert.equal(failures.length, 1);
+    assert.match(failures[0], /^main: HTTP 503/);
+    assert.equal(store.get('standardChild01').status, 'deleting');
 
     runnerHealthy = true;
     deleted.length = 0;
-    // Accepted deletions are finished by the retry loop once its backoff has elapsed, not re-selected by the purge.
-    assert.equal(await purgeOrphanedDelegations(store, undefined), 0);
     assert.equal(await retryPendingDeletions(store, undefined), 0, 'the backoff is respected');
-    assert.equal(await retryPendingDeletions(store, undefined, Date.now() + 6 * 60_000), 2);
-    assert.deepEqual(deleted.sort(), ['/sessions/remoteDown001', '/sessions/remoteIdle001']);
-    assert.equal(store.get('remoteIdle001'), undefined);
-    assert.equal(store.get('remoteDown001'), undefined);
-    await assert.rejects(store.readRun('remoteIdle001', 'run-1'), { code: 'ENOENT' });
-    assert.ok(store.get('remoteBusy001'));
-    assert.ok(store.get('localChild001'), 'a child of a local parent follows its parent, never the idle purge');
-    assert.ok(store.get('remoteLive001'), 'the source still has the parent');
-    assert.ok(store.get('remoteLoop001'), 'an answer from this same process is not trusted');
-    assert.ok(store.get('remoteLost001'), 'an unreachable source cannot confirm');
-    assert.ok(store.get('legacyChild01'), 'a child without a known source is kept');
-    for (const id of ['remoteLive001', 'remoteLoop001', 'remoteLost001', 'legacyChild01']) {
-      assert.equal(store.get(id).status, 'active');
-    }
-
-    // Once the source deletes the parent, the next pass removes the child.
-    liveParents.clear();
-    assert.equal(await purgeOrphanedDelegations(store, undefined), 1);
-    assert.equal(store.get('remoteLive001'), undefined);
+    assert.equal(await retryPendingDeletions(store, undefined, Date.now() + 6 * 60_000), 1);
+    assert.deepEqual(deleted, ['/sessions/localParent01']);
+    assert.equal(store.get('standardChild01'), undefined);
+    await assert.rejects(store.readRun('standardChild01', 'run-1'), { code: 'ENOENT' });
   } finally {
     runner.closeAllConnections();
     await new Promise(resolve => runner.close(resolve));
-    source.closeAllConnections();
-    await new Promise(resolve => source.close(resolve));
     const { SESSION_ROOT } = await import('../src/config.ts');
     for (const dir of new Set([sessionRoot, SESSION_ROOT])) {
       if (path.resolve(dir).startsWith(path.resolve(os.tmpdir()))) await fs.rm(dir, { recursive: true, force: true });

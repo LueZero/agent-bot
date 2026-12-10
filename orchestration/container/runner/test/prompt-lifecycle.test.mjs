@@ -33,6 +33,20 @@ test('custom tool factories read the current run account without caching it at l
   assert.equal((await current.execute()).details.account, undefined);
 });
 
+test('custom tool failures are reported in both prompt events and restored history', async () => {
+  const { handleEvent } = await import('../dist/controllers/prompt.controller.js');
+  const { projectSessionHistory } = await import('../dist/services/session-history.service.js');
+  const { emptyRunUsage } = await import('../dist/utils/content.js');
+  const result = { content: [{ type: 'text', text: 'File could not be linked' }], details: { isError: true } };
+  const events = [];
+  handleEvent({ type: 'tool_execution_end', toolCallId: 'file-1', isError: false, result },
+    'example', { v: 1 }, new Map([['file-1', 'link_file']]), emptyRunUsage(), {}, event => events.push(event));
+  assert.equal(events[0].isError, true);
+  const [restored] = projectSessionHistory([{ type: 'message', message: {
+    role: 'toolResult', toolCallId: 'file-1', toolName: 'link_file', isError: false, ...result,
+  } }], 'example');
+  assert.equal(restored.isError, true);});
+
 test('prompt cancellation is run-scoped, persisted, and releases only the completed run', async () => {
   const express = (await import('express')).default;
   const { sessions } = await import('../dist/session-manager.js');
@@ -200,7 +214,9 @@ test('delegated local subagents stay foreground and within their owning run budg
     name: 'subagent', label: 'test', description: 'test', parameters: { type: 'object' },
     execute: async (_id, params, signal) => {
       calls.push({ params, signal });
-      return { content: [{ type: 'text', text: 'done' }] };
+      return { content: [{ type: 'text', text: 'done' }], details: { totalChildUsage: {
+        input: params.task === 'invalid' ? Infinity : 2, output: 3, cacheRead: 4, cacheWrite: 5, cost: 0.01, turns: 1,
+      } } };
     },
   }, 'subagent-parent', 2);
   try {
@@ -208,13 +224,16 @@ test('delegated local subagents stay foreground and within their owning run budg
       assert.equal((await tool.execute('blocked', params)).isError, true);
     }
     const signal = new AbortController().signal;
-    await tool.execute('local-child', { agent: 'scout', task: 'read', timeoutMs: 60000 }, signal);
+    const result = await tool.execute('local-child', { agent: 'scout', task: 'read', timeoutMs: 60000 }, signal);
+    assert.deepEqual(result.usage, { input: 2, output: 3, cacheRead: 4, cacheWrite: 5, totalTokens: 14,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.01 } });
     assert.equal(calls.length, 1);
     assert.equal(calls[0].params.async, false);
     assert.equal(calls[0].params.artifacts, false);
     assert.equal(calls[0].signal, signal);
     assert.ok(calls[0].params.timeoutMs <= 5000);
     assert.match(calls[0].params.sessionDir, /local-run/);
+    assert.equal((await tool.execute('invalid-usage', { agent: 'scout', task: 'invalid' })).usage, undefined);
   } finally {
     await execution.finish();
   }

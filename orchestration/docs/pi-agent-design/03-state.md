@@ -6,7 +6,7 @@
 
 - Session、Run、排程、Agent 登錄表與 Runner 執行狀態已分開保存，重要資料都落地到 JSONL、JSON 或 PostgreSQL。
 - Session 索引與 Run 紀錄採「寫暫存檔再改名」的原子更新。
-- 刪除父 Session 會處理整棵子樹；跨主機 direct 與宣告 delegatedDeletion 能力的委派 child 都須確認遠端刪除；無法確認時保留 deleting 與清理記錄。一般使用者 Session 不會因閒置自動過期。
+- 刪除父 Session 會處理整棵子樹；受管 Session v1 的遠端刪除須經確認。一般 Card 的本地對話刪除不代表遠端資料清除。一般使用者 Session 不會因閒置自動過期。
 
 ## 教材對照
 
@@ -29,7 +29,6 @@
 | 遠端 direct 的 binding、Task 對應與 UI 歷史 | 入口 Orchestrator | Session 索引與持久 Run 事件 |
 | 模型對話歷史 | Runner `JsonlSessionManager` | 每個 Session 一個 JSONL |
 | A2A Task 與 context／operation journal | Runner | `/sessions/a2a/tasks`、`/sessions/a2a/contexts`（參考容器路徑） |
-| Gateway 准入／接收索引 | 目標 Orchestrator | 隱藏 execution context 或接收的 delegated child 記錄 |
 | 執行中的 `AgentSession` | Runner | 記憶體 `_sessions` Map |
 | Prompt 鎖與取消控制 | Runner | 記憶體 Set／Map |
 | 委派結果快取 | Orchestrator `A2AClient` | 記憶體，5 分鐘後清除 |
@@ -42,21 +41,19 @@
 ### Run 的持久化
 
 - 每次 prompt 或委派都有一個 `runId`，並帶 deadline。
-- Run 狀態寫到磁碟；Orchestrator 重啟後對帳遺留 Run。委派結果未交付者以 `INTERRUPTED` 結束；遠端 direct 以原 binding／operation 重新附著，傳輸未知不自動重做副作用。
+- Run 狀態寫到磁碟；Orchestrator 重啟後對帳遺留 Run。受管遠端 direct 可重新連到原 binding／operation；標準服務沒有這項保證，不重送結果不明的 Message。
 - 委派結果的記憶體快取只是加速用；重啟後改由 Session 的 Run API 查詢。
 
 ### 刪除規則
 
 - 刪除父 Session 時，連同所有子 Session 一起處理。
-- 流程：先把同一使用者的整棵樹標記為 `deleting` 並保存 tombstone → 本機目標請 Runner 刪除、跨主機 direct 以 Session v1 DELETE 刪除遠端 context → 全部確認後才清除索引與執行資料。
-- 跨主機委派 child 使用 Card 宣告的 `delegatedDeletion` 與固定刪除 binding；Runner 清理該主體的 Task，Gateway 連動清理接收索引及其子樹。不支援刪除或未確認時保留待清理紀錄，不視為完成。Gateway 的孤兒清理是額外補救流程。
-- 有任何一處未確認時回 `202 SESSION_DELETE_PENDING`，由背景定期重試。
+- 同一使用者的子樹先標記 `deleting` 並保存 tombstone。本機 Session 請 Runner 刪除；受管遠端 direct 請 Runner 以 Session v1 DELETE 清理 context。遠端委派 child 可使用 Card 宣告的 `delegatedDeletion` 與固定刪除 binding 清理該主體的 Task。
+- 應清理的端點未確認時回 `202 SESSION_DELETE_PENDING`，由背景定期重試。普通 Card direct 只清本地記錄；標準 A2A 不保證遠端 context 能被刪除。
 - Runner 刪除時若執行中的 Run 在 `cancelGraceMs` 內沒停下，回 `409 STOP_UNCONFIRMED` 並保留歷史，讓上層重試。
 
 ### 保留規則
 
 - Session 不會因閒置自動過期。
-- 經 Gateway 接收且父 Session 在其他主機的委派 child，閒置超過 `SESSION_MAX_AGE_DAYS`（預設 30 天），且來源主機明確回答父 Session 已不存在時，才清除孤兒。來源無法連線時保留；Runner 直接公開的 context 不由這份 Gateway 索引自動清理。
 
 目前共用儲存 cwd 為 `/agent-data/<userId>`，同一使用者的 Agent／Session 共用檔案樹，不另建每個 Session 的檔案目錄。Session 只關聯檔案參照，刪除對話不刪 NAS 檔案；JSONL、Task、operation journal 與 subagent 中間狀態保留於節點執行資料區。管理規則見 [ARCHITECTURE.md](../ARCHITECTURE.md#對話管理)。
 

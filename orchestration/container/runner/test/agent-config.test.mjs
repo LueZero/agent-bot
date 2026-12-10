@@ -25,14 +25,18 @@ test('Agent config accepts Card metadata and rejects duplicate or malformed publ
         name: 'Analysis',
         description: 'Analyze supplied technical information.',
         tags: ['analysis'],
-        inputModes: ['text/plain'],
-        outputModes: ['text/plain'],
+        inputModes: ['text/plain', 'text/csv'],
+        outputModes: ['application/pdf'],
       }],
     },
   });
   const config = await loadAgentConfig(valid);
   assert.equal(config.a2a.version, '1.2.3');
   assert.equal(config.a2a.skills[0].id, 'analysis');
+  const { buildRunnerA2ACardJson } = await import('../dist/a2a/server.js');
+  const card = buildRunnerA2ACardJson('https://runner.example', 'analysis', config);
+  assert.deepEqual(card.skills[0].inputModes, ['text/plain', 'text/csv']);
+  assert.deepEqual(card.skills[0].outputModes, ['application/pdf']);
 
   const duplicateIds = await writeConfig(t, {
     provider: 'test-provider',
@@ -54,9 +58,9 @@ test('Agent config accepts Card metadata and rejects duplicate or malformed publ
   const unsupportedModes = await writeConfig(t, {
     provider: 'test-provider',
     model: 'test-model',
-    a2a: { skills: [{ id: 'image', name: 'Image', description: 'Image input.', inputModes: ['image/png'] }] },
+    a2a: { skills: [{ id: 'image', name: 'Image', description: 'Image input.', inputModes: ['image/tiff'] }] },
   });
-  await assert.rejects(loadAgentConfig(unsupportedModes), /inputModes currently supports text\/plain only/);
+  await assert.rejects(loadAgentConfig(unsupportedModes), /inputModes must use supported MIME types/);
 
   const invalidCardUrl = await writeConfig(t, {
     provider: 'test-provider',
@@ -66,9 +70,10 @@ test('Agent config accepts Card metadata and rejects duplicate or malformed publ
   await assert.rejects(loadAgentConfig(invalidCardUrl), /a2a.cardUrl must be an absolute HTTP\(S\) URL/);
 });
 
-test('all enabled local agents in the bundled catalog publish their configured Card skills', async () => {
+test('all enabled bundled agents publish skills that accept the Runner attachment formats', async () => {
   const { loadAgentConfig } = await import('../dist/agent-config.js');
   const { buildRunnerA2ACardJson } = await import('../dist/a2a/server.js');
+  const { STANDARD_MODES } = await import('../dist/a2a/standard-files.js');
   const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
   const agentsDir = path.join(projectRoot, 'agents');
   let published = 0;
@@ -87,6 +92,9 @@ test('all enabled local agents in the bundled catalog publish their configured C
       config.a2a.skills.map(skill => skill.id),
       `${agentId} Card must expose configured skills`,
     );
+    for (const skill of card.skills) {
+      assert.deepEqual(new Set(skill.inputModes), new Set(STANDARD_MODES), `${agentId}/${skill.id} must accept attachments`);
+    }
     published++;
   }
   assert.ok(published > 0, 'expected enabled local agents in the bundled catalog');

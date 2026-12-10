@@ -3,7 +3,7 @@ import path from 'path';
 import { SessionManager as JsonlSessionManager } from '@earendil-works/pi-coding-agent';
 
 import { SESSIONS_DIR } from '../config.js';
-import { toolResultPresentations } from '../utils/tool-presentation.js';
+import { toolFileArtifacts, toolResultPresentations } from '../utils/tool-presentation.js';
 import type {
   HistoryContentBlock,
   HistoryRole,
@@ -75,8 +75,14 @@ export function projectSessionHistory(
     const entryId = String(entry.id ?? `${sessionId}-${sequence}`);
     const blocks = contentBlocks(message.content, entryId);
     const content = visibleText(blocks);
+    const isToolError = message.isError === true || message.details?.isError === true;
     if (role === 'toolResult') {
-      for (const card of toolResultPresentations(message.details, Boolean(message.isError || message.details?.isError))) {
+      if (!isToolError) {
+        for (const card of toolFileArtifacts(message.details)) {
+          blocks.push({ id: `${entryId}:${blocks.length}`, type: 'fileArtifact', card, contentIndex: blocks.length });
+        }
+      }
+      for (const card of toolResultPresentations(message.details, isToolError)) {
         blocks.push({ id: `${entryId}:${blocks.length}`, type: 'toolPresentation', card, contentIndex: blocks.length });
       }
     }
@@ -99,7 +105,7 @@ export function projectSessionHistory(
       ...(role === 'toolResult' ? {
         toolCallId: String(message.toolCallId ?? ''),
         toolName: String(message.toolName ?? ''),
-        isError: Boolean(message.isError),
+        isError: isToolError,
       } : {}),
     });
   }

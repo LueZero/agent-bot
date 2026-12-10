@@ -17,7 +17,7 @@ const snapshot = z.object({
   queues: z.object({ supported: z.boolean(), scope: z.literal('user'), steering: z.array(z.string()).max(256), followUp: z.array(z.string()).max(256) }),
 });
 
-function unavailable(availability: 'unavailable' | 'unsupported') {
+function emptyObservation(availability: 'unavailable' | 'unsupported' | 'available') {
   return { version: 1, observedAt: Date.now(), availability, state: 'unknown' as string, loaded: false, activeRun: null as z.infer<typeof run> | null,
     model: null, thinkingLevel: null, capabilities: { resolved: false, tools: [] }, queues: { supported: false, scope: 'user', steering: [], followUp: [] } };
 }
@@ -26,7 +26,7 @@ function unavailable(availability: 'unavailable' | 'unsupported') {
 export async function observeOwnedSession(store: SessionStore, session: SessionRecord) {
   const readOnly = session.mode !== 'direct' || !!session.legacySharedSession;
   const closed = isSessionClosed(session) || session.status === 'creating';
-  let value: z.infer<typeof snapshot> | ReturnType<typeof unavailable> = unavailable('unavailable');
+  let value: z.infer<typeof snapshot> | ReturnType<typeof emptyObservation> = emptyObservation('unavailable');
   let pending: Awaited<ReturnType<SessionStore['pendingSessionRuns']>> = [];
   const signal = AbortSignal.timeout(3000);
   if (!closed) try {
@@ -45,20 +45,24 @@ export async function observeOwnedSession(store: SessionStore, session: SessionR
         if (legacy.ok) {
           const info = await legacy.json() as { busy?: boolean; runId?: string; userId?: string };
           if (info.userId !== session.userId || typeof info.busy !== 'boolean') throw new Error('Invalid runtime identity');
-          value = unavailable('unsupported'); value.state = info.busy ? 'running' : 'idle'; value.loaded = true;
+          value = emptyObservation('unsupported'); value.state = info.busy ? 'running' : 'idle'; value.loaded = true;
           if (info.runId && run.shape.runId.safeParse(info.runId).success) value.activeRun = { runId: info.runId, kind: pending.find(item => item.runId === info.runId)?.kind === 'compaction' ? 'compaction' : 'prompt', deadlineAt: 0 };
         }
       }
+    } else if (session.a2a?.profile === 'standard') {
+      // Only our outstanding turn is observable, not the peer's model, tools or queues.
+      value = emptyObservation('available');
+      value.state = pending.length ? 'running' : 'idle';
     } else if (session.a2a?.observationVersion === 1) {
       const response = await sessionManagement(session, 'read', 'GET', '/runtime', undefined, 3000);
       if (response.ok) value = snapshot.parse(await response.json());
     } else if (session.a2a) {
       const response = await sessionManagement(session, 'read', 'GET', '', undefined, 3000);
       const context = await response.json() as { status?: string };
-      value = unavailable('unsupported');
+      value = emptyObservation('unsupported');
       if (response.ok && context.status === 'active' && !pending.length) value.state = 'idle';
     } else {
-      value = unavailable('unsupported');
+      value = emptyObservation('unsupported');
       // A delegated cleanup grant grants no read/control access. Its origin
       // ledger still records completion; do not label settled children busy forever.
       if (readOnly && !pending.length) value.state = 'idle';
@@ -77,7 +81,7 @@ export async function observeOwnedSession(store: SessionStore, session: SessionR
         if (!response.ok || !['succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted'].includes(result.status ?? '')) { value.state = 'unknown'; break; }
       }
     }
-  } catch { value = unavailable('unavailable'); }
+  } catch { value = emptyObservation('unavailable'); }
   if (value.state !== 'idle' && !value.activeRun && pending.length === 1) value.activeRun = {
     runId: pending[0].runId, kind: pending[0].kind === 'compaction' ? 'compaction' : 'prompt', deadlineAt: Number(pending[0].deadlineAt) || 0,
   };
@@ -85,9 +89,10 @@ export async function observeOwnedSession(store: SessionStore, session: SessionR
   if (value.state === 'running' && !value.activeRun) value.state = 'unknown';
   const writable = !readOnly && !closed && !isSessionClosed(session);
   const activePrompt = writable && value.state === 'running' && value.activeRun?.kind === 'prompt';
+  const managed = session.a2a?.profile !== 'standard';
   return { ...value, sessionId: session.sessionId, agentId: session.agentId, lifecycle: session.status, readOnly,
-    controls: { prompt: writable && value.state === 'idle', compact: writable && value.state === 'idle',
-      abort: writable && !!value.activeRun && value.state !== 'idle', steer: !!activePrompt, followUp: !!activePrompt, recall: false } };
+    controls: { prompt: writable && value.state === 'idle', compact: managed && writable && value.state === 'idle',
+      abort: managed && writable && !!value.activeRun && value.state !== 'idle', steer: managed && !!activePrompt, followUp: managed && !!activePrompt, recall: false } };
 }
 
 export function buildSessionObservationRouter(store: SessionStore) {

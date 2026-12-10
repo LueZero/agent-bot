@@ -10,8 +10,12 @@ const commit = 'ef517d7c86c6f2fbc66a901d6ff2f2215f905116';
 if (execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim() !== commit) throw Error('Expected pi-web v0.20.0 pinned source');
 const dest = path.resolve('src/vendor/pi-web/chat');
 const bridge = path.resolve('src/components/bot/pi-chat');
-if (JSON.parse(fs.readFileSync(path.resolve('../orchestration/node_modules/@earendil-works/pi-ai/package.json'), 'utf8')).version !== '0.79.10') throw Error('Expected Pi SDK JSON helper 0.79.10');
-const parser = fs.readFileSync(path.resolve('../orchestration/node_modules/@earendil-works/pi-ai/dist/utils/json-parse.js'), 'utf8');
+const orchestration = path.resolve(__dirname, '../../orchestration');
+const sdkName = '@earendil-works/pi-ai';
+const sdkVersion = JSON.parse(fs.readFileSync(path.join(orchestration, 'package.json'), 'utf8')).dependencies[sdkName];
+const sdkDirectory = path.join(orchestration, 'node_modules', sdkName);
+if (JSON.parse(fs.readFileSync(path.join(sdkDirectory, 'package.json'), 'utf8')).version !== sdkVersion) throw Error(`Expected Pi SDK JSON helper ${sdkVersion}`);
+const parser = fs.readFileSync(path.join(sdkDirectory, 'dist', 'utils', 'json-parse.js'), 'utf8');
 fs.mkdirSync(bridge, { recursive: true });
 fs.writeFileSync(path.join(bridge, 'json-parse.js'), '// MIT, Copyright (c) 2026 Earendil Inc. See THIRD_PARTY_NOTICES.md.\n' + parser.replace(/^\/\/# sourceMappingURL=.*$/m, ''));
 const seen = new Set(), files = [];
@@ -138,7 +142,7 @@ export function pruneWorkspaceSessionViews(ids: Set<string>) {
       .replace('[loadSessions, onSessionDeleted]', '[loadSessions, onSessionDeleted, showToast]');
     text=text.slice(0,deletionStart)+deletion+text.slice(deletionEnd);
   }
-  text = text.replaceAll('process.env.NEXT_PUBLIC_APP_VERSION', '"0.20.0"').replaceAll('process.env.NEXT_PUBLIC_PI_VERSION', '"0.79.10"');
+  text = text.replaceAll('process.env.NEXT_PUBLIC_APP_VERSION', '"0.20.0"').replaceAll('process.env.NEXT_PUBLIC_PI_VERSION', JSON.stringify(sdkVersion));
   if (rel === 'hooks/useTheme.ts') text = `export { useTheme, isDarkTheme } from "${relative(out, path.join(bridge, 'capabilities'))}";`;
   if (rel === 'hooks/useViewportHeight.ts') text = text.replace('const root = document.documentElement;', 'const root = document.querySelector(".pi-chat") ?? document.documentElement;');
   text = text.replace(/(["'])(next\/navigation|next\/image)\1/g, (_, q, name) => q + relative(out, path.join(bridge, name === 'next/navigation' ? 'navigation' : 'Media')) + q);
@@ -197,6 +201,7 @@ export function pruneWorkspaceSessionViews(ids: Set<string>) {
     compiled = compiled.replace(/\bwindow\.localStorage\b/g, 'localStorage').replace(/\bwindow\.sessionStorage\b/g, 'sessionStorage');
     compiled = `import { scopedLocalStorage as localStorage, scopedSessionStorage as sessionStorage } from "${relative(out, path.join(bridge, 'storage'))}";\n` + compiled;
   }
+  compiled = require('./pi-chat-controls.cjs')(rel, compiled);
   fs.mkdirSync(path.dirname(out), { recursive: true }); fs.writeFileSync(out, compiled);
   imports.forEach(importOne);
 }
@@ -263,6 +268,10 @@ function gateJsx(text, file, out) {
   return output;
 }
 for (const entry of ['components/AppShell.tsx', 'hooks/useI18n.tsx', 'lib/session-ui-state-shared.ts']) importOne(path.join(root, entry));
+// Preserve the platform sidebar's snapshot reuse and Retry-After handling on reimport.
+const gitRoot = execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
+const webPrefix = path.relative(gitRoot, process.cwd()).replaceAll('\\', '/');
+execFileSync('git', ['apply', '--whitespace=nowarn', ...(webPrefix ? [`--directory=${webPrefix}`] : []), path.join(__dirname, 'pi-chat-sidebar.patch')], { cwd: gitRoot, stdio: 'inherit' });
 // Scope original CSS to this route's component subtree. Keep platform navigation styles intact.
 const css = postcss.parse(['globals.css','sidebar.css','sidebar-menu.css','settings.css'].map(file => fs.readFileSync(path.join(root, 'app', file), 'utf8')).join('\n'));
 css.walkAtRules(rule => { if (['import', 'source', 'theme'].includes(rule.name)) rule.remove(); });

@@ -1,0 +1,118 @@
+diff --git a/src/vendor/pi-web/chat/components/SessionSidebar.jsx b/src/vendor/pi-web/chat/components/SessionSidebar.jsx
+index f2a0318..e32384f 100644
+--- a/src/vendor/pi-web/chat/components/SessionSidebar.jsx
++++ b/src/vendor/pi-web/chat/components/SessionSidebar.jsx
+@@ -59,7 +59,8 @@ function sessionListUrl(summary, force) {
+     return "/pi-native-api/sessions";
+ }
+ const LAST_CUSTOM_CWD_STORAGE_KEY = "pi-web:last-custom-cwd";
+-const RUNNING_SESSIONS_POLL_MS = 2500;
++const RUNNING_SESSIONS_POLL_MS = 10000;
++const RUNNING_SESSIONS_RATE_LIMIT_WAIT_MS = 30000;
+ const SESSION_DETAILS_HYDRATION_DELAY_MS = 750;
+ // How long the running poll leaves an unknown list version to the first summary (a cold disk).
+ const INITIAL_SUMMARY_WAIT_MS = 15000;
+@@ -653,17 +654,18 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
+     }, []);
+     // `alongside` runs in the same render as the new list, when it lands: the
+     // running poll's answer, so the two never show one state each.
+-    const loadSessions = useCallback(async (showLoading = false, force = false, summary = false, alongside) => {
++    const loadSessions = useCallback(async (showLoading = false, force = false, summary = false, alongside, snapshot) => {
+         const loadId = ++sessionLoadIdRef.current;
+         try {
+             if (showLoading)
+                 setLoading(true);
+-            const res = await fetch(sessionListUrl(summary, force), {
+-                cache: "no-store",
+-            });
+-            if (!res.ok)
+-                throw new Error(`HTTP ${res.status}`);
+-            const data = await res.json();
++            let data = snapshot;
++            if (!data) {
++                const res = await fetch(sessionListUrl(summary, force), { cache: "no-store" });
++                if (!res.ok)
++                    throw new Error(`HTTP ${res.status}`);
++                data = await res.json();
++            }
+             if (loadId !== sessionLoadIdRef.current)
+                 return false;
+             sessionListVersionRef.current = data.sessionListVersion;
+@@ -820,6 +822,7 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
+         let stopped = false;
+         let timer = null;
+         let controller = null;
++        let retryAt = 0;
+         const clearTimer = () => {
+             if (timer)
+                 clearTimeout(timer);
+@@ -829,14 +832,19 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
+             clearTimer();
+             if (stopped || document.visibilityState !== "visible")
+                 return;
+-            timer = setTimeout(() => void poll(), RUNNING_SESSIONS_POLL_MS);
++            timer = setTimeout(() => void poll(), Math.max(RUNNING_SESSIONS_POLL_MS, retryAt - Date.now()));
+         };
+         const poll = async () => {
+-            if (stopped || document.visibilityState !== "visible")
++            if (stopped || controller || document.visibilityState !== "visible")
++                return;
++            if (Date.now() < retryAt) {
++                schedule();
+                 return;
++            }
++            clearTimer();
+             const current = new AbortController();
+-            controller?.abort();
+             controller = current;
++            const listLoadId = sessionLoadIdRef.current;
+             // The debug panel's record of this poll (noteRunningPoll() in the finally): the request
+             // alone, up to its answer, without the session-list reload that may follow.
+             const startedAt = Date.now();
+@@ -849,6 +857,14 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
+                     signal: current.signal,
+                 });
+                 httpStatus = res.status;
++                if (stopped || controller !== current)
++                    return;
++                if (res.status === 429) {
++                    const retryAfter = res.headers.get("Retry-After") ?? "";
++                    const now = Date.now();
++                    const delay = /^\d+$/.test(retryAfter) ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - now;
++                    retryAt = now + (Number.isFinite(delay) ? Math.max(RUNNING_SESSIONS_POLL_MS, delay) : RUNNING_SESSIONS_RATE_LIMIT_WAIT_MS);
++                }
+                 if (!res.ok)
+                     return;
+                 outcome = "ok";
+@@ -876,14 +892,14 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
+                     setSubagentsActiveSessionIds((previous) => sameIdsOr(previous, data.subagentsActiveSessionIds ?? []));
+                 };
+                 // Pins and archive changed in another window: reload them.
+-                noteUiRevision(data.sessionUiStateRevision);
++                noteUiRevision(data.sessionUiStateRevision, data.sessionUiState);
+                 // The first summary may still be in flight (a cold disk): its version is
+                 // unknown, not stale, so a full scan must not supersede it.
+                 const summaryStartedAt = initialSummaryStartedAtRef.current;
+                 const summaryInFlight = summaryStartedAt !== null && Date.now() - summaryStartedAt < INITIAL_SUMMARY_WAIT_MS;
+-                if (!summaryInFlight && data.sessionListVersion !== sessionListVersionRef.current) {
+-                    // Reuse the invalidated cache; forcing a scan would change the version again.
+-                    await loadSessions(false, false, false, applyRunning);
++                if (!summaryInFlight && listLoadId === sessionLoadIdRef.current && data.sessionListVersion !== sessionListVersionRef.current) {
++                    // The platform bridge already sends the full list with this poll.
++                    await loadSessions(false, false, false, applyRunning, Array.isArray(data.sessions) ? data : undefined);
+                 }
+                 // No list to wait for, or its load failed or was overtaken.
+                 applyRunning();
+@@ -893,9 +909,10 @@ export function SessionSidebar({ selectedSessionId, onSelectSession, onSelectSid
+                 outcome = current.signal.aborted ? "aborted" : "error";
+             }
+             finally {
+-                if (controller === current)
++                if (controller === current) {
+                     controller = null;
+-                schedule();
++                    schedule();
++                }
+                 // Assignments only, after the next poll is scheduled: it cannot change how polling goes on.
+                 noteRunningPoll(startedAt, outcome, httpStatus, answeredAt);
+             }

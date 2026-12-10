@@ -93,6 +93,8 @@ direct 明確要求的背景任務：
 
 插件也可能使用系統暫存目錄管理背景程序，其清理依插件生命週期。背景工作不視為隨父 Run 結束而完成。
 
+`pi-subagents` 有回報前景 `totalChildUsage` 時，Runner 將已知的 Token 與總費用寫入 Pi SDK 的工具結果 `usage`，並在父 Prompt Run 計一次。不猜個別模型、Provider 或費用細項；沒回報、背景或管理操作不入帳。A2A 委派仍由自己的 Run 統計，不算進父 Run 的模型用量；上述用量也不代表父對話的 Context 佔用量。
+
 ## models.json
 
 子程序從 PI_CODING_AGENT_DIR 的 models.json 解析模型，並使用該目錄的 Agent 指令與資源。
@@ -101,10 +103,10 @@ direct 明確要求的背景任務：
 |---|---|
 | Agent 配置來源已有 models.json | 使用該來源，內容由配置者維護 |
 | 地端模型沒有 models.json | Runner 在本機暫存執行區產生模型配置與 pi-child 包裝程式，採父 Session 的有效上限 |
-| 已指定 PI_SUBAGENT_PI_BINARY | 使用管理者提供的啟動方式 |
+| 已指定 PI_SUBAGENT_PI_BINARY | 使用管理者提供的啟動方式；取代預設 CLI 時，管理者也必須傳入 `--no-mcp` |
 | 雲端模型 | 使用 SDK 與配置來源可解析的模型 |
 
-本機 overlay 可由 PI_SUBAGENT_CHILD_AGENT_DIR 指定；以來源資源連結及產生的模型檔提供子程序使用，與 NAS 使用者檔案樹分開。env:VAR 金鑰以環境變數參照寫入配置。實作見 [model-loader.ts](../container/runner/src/model-loader.ts)。
+本機 overlay 可由 PI_SUBAGENT_CHILD_AGENT_DIR 指定；以來源資源連結及產生的模型檔提供子程序使用，與 NAS 使用者檔案樹分開。env:VAR 金鑰以環境變數參照寫入配置。預設容器的 `pi` 啟動器傳入 `--no-mcp`，避免 CLI 在使用者 cwd 自行探索 MCP。實作見 [model-loader.ts](../container/runner/src/model-loader.ts) 與 [pi 啟動器](../container/runner/bin/pi)。
 
 ## 壓縮機制與子代理人
 

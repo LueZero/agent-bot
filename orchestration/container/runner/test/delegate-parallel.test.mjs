@@ -23,7 +23,12 @@ test('delegate_parallel fans out concurrently, aggregates results, and validates
   const releaseHeld = () => held.splice(0).forEach(release => release());
   const { requests } = await startA2aTestServer(t, async ({ envelope, publish, complete, fail }) => {
     if (envelope.toAgentId === 'gamma') {
-      fail('DELEGATION_LIMIT: limit reached');
+      publish([{ type: 'delegation_error', code: 'DELEGATION_LIMIT', message: 'limit reached', notDispatched: true }]);
+      complete();
+      return;
+    }
+    if (envelope.toAgentId === 'uncertain') {
+      fail('REMOTE_ERROR: contact lost after dispatch');
       return;
     }
 
@@ -79,7 +84,7 @@ test('delegate_parallel fans out concurrently, aggregates results, and validates
       assert.equal(request.capability, 'cap-token');
       assert.equal(envelope.fromAgentId, AGENT_ID);
       assert.equal(envelope.fromSessionId, sessionId);
-      assert.match(envelope.prompt, /\[Delegation handoff protocol\]/);
+      assert.match(envelope.prompt, /^task [AB]$/);
     }
     assert.match(text, /## alpha — completed\nresult from alpha/);
     // The success summary is kept even when the delegated run also streamed text.
@@ -95,14 +100,14 @@ test('delegate_parallel fans out concurrently, aggregates results, and validates
     ]);
     assert.ok(updates.some(update => update.includes('[alpha]') && update.includes('[beta]')));
 
-    // A pending confirmation blocks every delegation tool until the next user turn.
-    const blocked = await makeDelegateAgentTool(sessionId, capability)
-      .execute('call-2', { toAgentId: 'alpha', prompt: 'again' });
+    const singleTool = makeDelegateAgentTool(sessionId, capability);
+    const blocked = await singleTool.execute('call-2', { toAgentId: 'beta', prompt: 'again' });
     assert.equal(blocked.details.isError, true);
-    assert.ok(blocked.details.blockedByDelegateStatus);
-    assert.match(blocked.content[0].text, /including to alpha.*does not indicate whether the requested target is available/);
-    assert.match(blocked.content[0].text, /A new user turn clears this block/);
-    beginDelegationTurn(sessionId);
+    assert.deepEqual(blocked.details.blockedTargets, ['beta']);
+    assert.match(blocked.content[0].text, /beta needs approval/);
+    const blockedBatch = await run({ tasks: [{ toAgentId: 'alpha', prompt: 'A' }, { toAgentId: 'beta', prompt: 'B' }] });
+    assert.deepEqual(blockedBatch.details.blockedTargets, ['beta']);
+    assert.equal(requests.length, 2, 'a rejected batch must not partly dispatch');
 
     requests.length = 0;
     expectedConcurrent = 1;
@@ -114,9 +119,15 @@ test('delegate_parallel fans out concurrently, aggregates results, and validates
     });
     assert.match(partial.content[0].text, /## gamma — failed\nDelegation failed: DELEGATION_LIMIT/);
     assert.equal(partial.details.isError, false);
-    assert.equal(partial.details.requiresMainDecision, true);
+    assert.equal(partial.details.requiresMainDecision, false);
     assert.deepEqual(partial.details.presentations, [cardFor('alpha')]);
+    const uncertain = await singleTool.execute('failed', { toAgentId: 'uncertain', prompt: 'possible side effects' });
+    assert.equal(uncertain.details.requiresMainDecision, true);
+    assert.deepEqual((await singleTool.execute('duplicate', { toAgentId: 'uncertain', prompt: 'again' })).details.blockedTargets, ['uncertain']);
+    assert.deepEqual((await singleTool.execute('still-pending', { toAgentId: 'BETA', prompt: 'again' })).details.blockedTargets, ['BETA']);
+    assert.equal(requests.length, 3);
     beginDelegationTurn(sessionId);
+    assert.equal((await singleTool.execute('next-turn', { toAgentId: 'beta', prompt: 'confirmed' })).details.delegationStatus.status, 'needs_confirmation');
     const single = await makeDelegateAgentTool(sessionId, capability)
       .execute('single', { toAgentId: 'alpha', prompt: 'report once' });
     assert.deepEqual(single.details.presentations, [cardFor('alpha')]);
@@ -218,6 +229,7 @@ test('delegate_agent tells the caller which changed files were not delivered', a
     ]);
     complete('');
   });
+
   const { startPromptExecution } = await import('../dist/services/prompt-execution.service.js');
   const execution = await startPromptExecution(sessionId, { runId: 'undelivered-parent' });
   try {
@@ -228,4 +240,41 @@ test('delegate_agent tells the caller which changed files were not delivered', a
   } finally {
     await execution.finish();
   }
+});
+
+test('a standard A2A final reply completes delegation without a proprietary status tool', async t => {
+  const { makeDelegateAgentTool } = await import('../dist/tools/delegate.js');
+  const { startPromptExecution } = await import('../dist/services/prompt-execution.service.js');
+  const sessionId = 'public-card-parent';
+  await startA2aTestServer(t, async ({ publish, complete }) => {
+    publish([{ type: 'delegation_end', result: 'read the CSV', standardCompleted: true }]);
+    complete('');
+  });
+
+  const execution = await startPromptExecution(sessionId, { runId: 'public-card-run' });
+  try {
+    const outcome = await makeDelegateAgentTool(sessionId, () => 'cap-token').execute('ask', { toAgentId: 'partner', prompt: 'Read the attachment' });
+    assert.match(outcome.content[0].text, /read the CSV/);
+    assert.doesNotMatch(outcome.content[0].text, /needs confirmation|must submit a valid structured report/i);
+  } finally { await execution.finish(); }
+});
+
+test('a managed text-only reply requires confirmation without attributing it to the target', async t => {
+  const { makeDelegateAgentTool, beginDelegationTurn } = await import('../dist/tools/delegate.js');
+  const { startPromptExecution } = await import('../dist/services/prompt-execution.service.js');
+  const sessionId = 'missing-managed-handoff';
+  const { requests } = await startA2aTestServer(t, async ({ publish, complete }) => {
+    publish([{ type: 'text_delta', delta: 'My reply' }, { type: 'delegation_end', result: 'My reply' }]);
+    complete();
+  });
+  const active = await startPromptExecution(sessionId, { runId: 'missing-status' });
+  const call = () => makeDelegateAgentTool(sessionId, () => 'cap-token').execute('ask', { toAgentId: 'map', prompt: 'Review' });
+  try {
+    assert.equal((await call()).details.delegationStatus.status, 'needs_confirmation');
+    const blocked = await call();
+    assert.ok(blocked.details.blockedByDelegateStatus);
+    assert.match(blocked.content[0].text, /did not submit a valid delegation status/);
+    assert.doesNotMatch(blocked.content[0].text, /agent map reported needs_confirmation/i);
+    assert.equal(requests.length, 1, 'never rerun dispatched work on a missing handoff');
+  } finally { beginDelegationTurn(sessionId); await active.finish(); }
 });

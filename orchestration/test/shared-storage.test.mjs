@@ -6,6 +6,7 @@ import test from 'node:test';
 import { once } from 'node:events';
 import express from 'express';
 import { FileService } from '../src/files/file-service.ts';
+import { DOWNLOAD_PATH, ExternalDownloads } from '../src/files/external-download.ts';
 import { buildFilesRouter } from '../src/routes/files.ts';
 import { receiveArtifacts } from '../src/orchestrator/delegation-artifacts.ts';
 import { initializeStorageRoot, assertStorageRoot, storageUserRoot, resolveStoragePath, relativeFilePath,
@@ -26,6 +27,35 @@ test('storage is explicitly provisioned and a missing share is never recreated',
   await fs.unlink(path.join(root, '.agent-storage.json'));
   await assert.rejects(storageUserRoot(root, 'shared-main', 'u1'), { code: 'STORAGE_UNAVAILABLE' });
   await assert.rejects(fs.stat(path.join(root, 'u1')), { code: 'ENOENT' });
+});
+
+test('attachment publishing reuses the configured host and persists a local key without requiring a secret', async t => {
+  const { root, files } = await fixture(t);
+  const record = await files.saveFile({ uploadedBy: 'alice', originalName: 'report.txt', buffer: Buffer.from('known attachment') });
+  const sessionRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'attachment-key-test-'));
+  t.after(() => fs.rm(sessionRoot, { recursive: true, force: true }));
+  const create = () => new ExternalDownloads(files, sessionRoot, 'https://gateway.example.test/orchestration/');
+  const keyPath = path.join(sessionRoot, '.attachment-url-key');
+  for (const base of ['http://localhost:19000', 'http://127.0.0.1:19000', 'http://[::1]:19000']) {
+    assert.equal(new ExternalDownloads(files, sessionRoot, base).enabled, false);
+  }
+  await assert.rejects(fs.stat(keyPath), { code: 'ENOENT' });
+  const first = create();
+  const { url } = await first.issue(record, Date.now() + 60_000);
+  const link = new URL(url);
+  assert.equal(link.origin + link.pathname, `https://gateway.example.test/orchestration${DOWNLOAD_PATH}`);
+  assert.equal((await create().redeem(link.searchParams.get('ticket'))).buffer.toString(), 'known attachment');
+  const grant = first.toolGrant('alice', record.fileId, Date.now() + 60_000);
+  const issued = await first.issueForTool('alice', record.fileId, grant);
+  assert.equal((await first.redeem(new URL(issued.url).searchParams.get('ticket'))).buffer.toString(), 'known attachment');
+  for (const [owner, id, proof] of [
+    ['bob', record.fileId, grant], ['alice', fileIdForPath('different.txt'), grant], ['alice', record.fileId, undefined],
+    ['alice', record.fileId, first.toolGrant('alice', record.fileId, Date.now() - 1)],
+  ]) await assert.rejects(first.issueForTool(owner, id, proof), { code: 'TOOL_ATTACHMENT_DENIED' });
+  await assert.rejects(fs.stat(path.join(root, '.attachment-url-key')), { code: 'ENOENT' });
+  if (process.platform !== 'win32') assert.equal((await fs.stat(keyPath)).mode & 0o777, 0o600);
+  await fs.writeFile(keyPath, 'invalid key');
+  assert.throws(create, /Stored attachment URL key is invalid/);
 });
 
 test('user roots accept equivalent storage paths with different trailing separators', async t => {

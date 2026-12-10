@@ -52,10 +52,11 @@ USER node
 
 # 複製 container runner 程式碼
 COPY --chown=node:node runner/package*.json ./
-RUN --mount=type=cache,target=/root/.npm,uid=1000 \
-    npm install --ignore-scripts --include=dev
+RUN --mount=type=cache,target=/home/node/.npm,uid=1000 \
+    npm ci --ignore-scripts --include=dev
 
 COPY --chown=node:node runner/src ./src
+COPY --chmod=755 runner/bin/pi ./bin/pi
 COPY --chown=node:node runner/tsconfig.json ./
 
 # 編譯 TypeScript

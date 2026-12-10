@@ -6,7 +6,7 @@
 
 ## Pi SDK 提供什麼
 
-0.79.10 的 `SessionManager` 有分支樹與 `forkFrom()`，`AgentSession.navigateTree()` 可在目前歷史檔切換有效分支；替換整個 Session 的 `fork()` 位於 `AgentSessionRuntime`。這些是歷史管理 API，不會自動替產品建立受管子工作、A2A Task 或快取命中保證。[SDK 使用](00-sdk-usage.md)說明 API 層級。
+`SessionManager` 有分支樹與 `forkFrom()`，`AgentSession.navigateTree()` 可在目前歷史檔切換有效分支；替換整個 Session 的 `fork()` 位於 `AgentSessionRuntime`。這些是歷史管理 API，不會自動替產品建立受管子工作、A2A Task 或快取命中保證。[SDK 使用](00-sdk-usage.md)說明 API 層級。
 
 ## 本平台怎麼用
 

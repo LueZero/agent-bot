@@ -9,6 +9,7 @@ import { SessionManager } from '@earendil-works/pi-coding-agent';
 import {
   CONTEXT_OVERFLOW_ROLLBACK_LABEL,
   checkPromptCapacity,
+  estimateConversationTokens,
   estimateFixedOverhead,
   estimateTextTokens,
   isFinalContextOverflow,
@@ -50,6 +51,11 @@ test('a single message must leave room for overhead and one full response', () =
   // An inflated overhead estimate cannot reject everything.
   assert.equal(checkPromptCapacity('x'.repeat(4000), { ...limits, overheadTokens: 999999 }).fits, true);
   assert.equal(checkPromptCapacity('x', { contextWindow: 0 }), undefined);
+});
+
+test('Pi system and tool updates do not consume the conversation budget twice', () => {
+  const system = { role: 'system', content: '', sections: { instructions: 'x'.repeat(1024) }, toolsAdded: [{ name: 'read' }] };
+  assert.equal(estimateConversationTokens([system, user('abcd'), { ...system, content: 'changed scope' }]), 1);
 });
 
 test('only a final provider overflow error triggers rollback', () => {
@@ -122,9 +128,12 @@ async function runPrompt(sessionId, message, turn) {
       promptCalls++;
       entry.promptRun.response.displayableFinalObserved = true;
       manager.appendMessage(user(text));
-      for (const message of turn) {
+      for (const [index, message] of turn.entries()) {
         manager.appendMessage(message);
         emit({ type: 'message_end', message });
+        if (message.role === 'assistant' && (message.stopReason === 'error' || index === turn.length - 1)) {
+          emit({ type: 'agent_end', messages: [message], willRetry: index < turn.length - 1 });
+        }
       }
     },
     abortCompaction: () => {}, abort: async () => {},
@@ -170,10 +179,13 @@ test('route rolls back a turn whose final model error is a context overflow', as
   assert.equal(manager.getLeafEntry().type, 'label');
 });
 
-test('a later successful attempt supersedes an earlier retried or compacted error', async () => {
+test('a later successful attempt supersedes an earlier error without losing or double-counting Run usage', async () => {
   const failed = assistant('', { stopReason: 'error', errorMessage: OVERFLOW });
-  const { events, terminal, manager } = await runPrompt('ctx-guard-recovered', 'short', [failed, assistant('recovered')]);
+  const tool = { role: 'toolResult', toolCallId: 'child', toolName: 'subagent', content: [{ type: 'text', text: 'report' }],
+    usage: { ...usage, cacheRead: 3, totalTokens: 18, cost: { ...usage.cost, total: 0.003 } }, isError: false, timestamp: Date.now() };
+  const { events, terminal, manager } = await runPrompt('ctx-guard-recovered', 'short', [failed, tool, assistant('recovered')]);
   assert.equal(terminal.type, 'done');
+  assert.deepEqual(terminal.usage, { inputTokens: 30, outputTokens: 15, cacheReadTokens: 3, cacheWriteTokens: 0, totalCostUsd: 0.003 });
   assert.ok(!events.some(event => event.type === 'agent_error'));
   assert.equal(manager.getLeafEntry().type, 'message');
 });

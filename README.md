@@ -21,7 +21,7 @@
 - **跨主機部署** — 透過統一 Orchestrator 代理，使用者感受不到代理人部署位置的差異
 - **即時串流（SSE）** — 思考過程與工具呼叫即時顯示，不需等全部完成
 - **即時語音** — 可選的獨立語音服務，連結目前聊天室代理人並支援插話
-- **檔案管理** — 同一 SMB 使用者目錄，上傳與產出共用，本機／跨主機 A2A 傳遞檔案參照
+- **檔案管理** — 受管 Runner 共用同一 SMB 使用者目錄；獨立 A2A 代理人以標準檔案 Part 收發檔案，不必掛載平台 SMB。
 - **對話壓縮** — 自動 / 手動壓縮長對話 context，兼容各模型視窗限制
 - **對話分析與排程** — 工作區內查看分析進度、結果與公開設定，並建立排程及檢視執行記錄
 - **多 LLM Provider** — GitHub Copilot、OpenAI、Anthropic、Gemini、Groq、DeepSeek、xAI，以及 Ollama / vLLM / LM Studio 地端模型
@@ -43,6 +43,8 @@ Web  :5174
 ```
 
 聊天工作區整合 [agegr/pi-web](https://github.com/agegr/pi-web)，平台由 Orchestrator 管理使用者、Session、Run、A2A 與 SMB 檔案。代理人選擇、對話分析及排程位於聊天工具列，平台導覽與帳號設定使用同一入口；委派子對話為唯讀，可返回父對話繼續。整合範圍與來源授權見 [聊天工作區文件](web/src/components/bot/pi-chat/README.md)。
+
+本機對話使用 Runner Prompt SSE；遠端對話與委派由中央經 Agent Card 選用 A2A 1.0 HTTP+JSON。Pi SDK 負責模型、對話及工具執行。詳見 [A2A 協定](orchestration/docs/A2A.md)及 [SDK 使用指南](orchestration/docs/pi-agent-design/00-sdk-usage.md)。
 
 每個 Agent Runner 以 `pi` SDK 運行，Orchestrator 透過 `agents/` 目錄自動掃描並載入所有代理人，無需額外設定。詳見 [orchestration/docs/ARCHITECTURE.md](orchestration/docs/ARCHITECTURE.md)。
 
@@ -88,10 +90,10 @@ cd ../web && npm install
 
 先將 `orchestration/.env` 的 `ORCHESTRATOR_URL` 設為 `http://host.docker.internal:9000`、`CONTAINER_FILE_ROOT=/agent-data`，讓容器內 Runner 連回主機 Orchestrator。Linux 的連線方式見部署文件。
 
-分三個終端分別執行：
+首次使用新的資料目錄時，請先依 [SMB 維運指南](orchestration/docs/SMB.md)完成初始化。接著在三個終端分別執行：
 
 ```bash
-cd orchestration && npm run storage:init -- --root ./data/agent-data --domain shared-main && npm run dev   # Orchestrator :9000
+cd orchestration && npm run dev   # Orchestrator :9000
 cd api && npm run dev             # Member API :8000
 cd web && npm run dev             # Web :5174
 ```
@@ -102,14 +104,13 @@ cd web && npm run dev             # Web :5174
 
 ### Docker Compose
 
+儲存目錄初始化、遠端 SMB 掛載與更新方式見 [SMB 維運指南](orchestration/docs/SMB.md)。
+
 ```bash
 cd orchestration
 
 # 建置共用基礎映像（首次或 Dockerfile 變更後執行）
 npm run build:agent-base
-
-# 新的共用目錄初始化一次；既有分享及遠端節點不必重做
-npm run storage:init -- --root ./data/agent-data --domain shared-main
 
 # 啟動所有服務（ORCHESTRATOR_URL 使用 .env.example 的容器預設值）
 docker compose up -d
@@ -165,7 +166,8 @@ docker compose down
 | [web/src/components/bot/pi-chat/README.md](web/src/components/bot/pi-chat/README.md) | 聊天工作區、分析／排程視窗、檔案預覽與維護方式 |
 | [orchestration/docs/ARCHITECTURE.md](orchestration/docs/ARCHITECTURE.md) | 對話流程、檔案與對話管理、日誌 |
 | [voice/README.md](voice/README.md) | 即時語音服務、模型介面與設定 |
-| [orchestration/docs/DEPLOYMENT.md](orchestration/docs/DEPLOYMENT.md) | 本機／遠端 SMB 配置與部署 |
+| [orchestration/docs/DEPLOYMENT.md](orchestration/docs/DEPLOYMENT.md) | 服務部署、環境設定與驗證 |
+| [orchestration/docs/SMB.md](orchestration/docs/SMB.md) | 共用儲存初始化、掛載、更新與排錯 |
 | [orchestration/docs/A2A.md](orchestration/docs/A2A.md) | Card、Task、遠端對話及委派 |
 | [orchestration/docs/pi-agent-design/README.md](orchestration/docs/pi-agent-design/README.md) | SDK 使用、教材對照與後續設計 |
 | [orchestration/docs/AGENT.md](orchestration/docs/AGENT.md) | 代理人配置、模型設定、自訂工具與技能 |

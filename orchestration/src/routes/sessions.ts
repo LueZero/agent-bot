@@ -14,25 +14,22 @@ import { z } from 'zod';
 import { singleFileUpload } from '../utils/upload.js';
 import fetch from 'node-fetch';
 import { getUserAccount, getUserId } from '../middleware/auth.js';
-import { MAX_FILE_SIZE_BYTES, SESSION_MAX_AGE_DAYS } from '../config.js';
+import { MAX_FILE_SIZE_BYTES, STORAGE_DOMAIN_ID } from '../config.js';
 import { eventLog } from '../logger.js';
 import { isSessionClosed, type SessionStore } from '../session/session-store.js';
-import { askParentLiveness, type ParentLiveness } from '../orchestrator/session-liveness.js';
-import { FilePolicyError, resolveUploadType } from '../files/file-policy.js';
+import { FilePolicyError } from '../files/file-policy.js';
+import { validateFileRef } from '../files/shared-storage.js';
 import type { SessionRecord } from '../types.js';
 import type { ExecutionPolicy } from '../utils/execution-policy.js';
 import type { FileService } from '../files/file-service.js';
-import {
-  isValidSessionId,
-  issueDelegationCapability,
-} from '../orchestrator/delegation-capability.js';
+import { issueDelegationCapability } from '../orchestrator/delegation-capability.js';
 import { runnerAuthHeaders } from '../utils/runner-auth.js';
-import { failureCode, fetchWithHeaderTimeout, forwardDownload, requestLifecycle, RUN_ID_PATTERN } from '../utils/request-lifecycle.js';
+import { failureCode, fetchWithHeaderTimeout, requestLifecycle, RUN_ID_PATTERN } from '../utils/request-lifecycle.js';
 import { nanoid } from 'nanoid';
 import { workspaceUiStore, retainWorkspaceSession, workspaceSessionId } from '../workspace/ui-store.js';
 import { withExecutionPolicy, requestPolicy, readNodePolicy, policyForRun } from '../orchestrator/execution-policy.js';
 import { abortTimeoutMs, failureMessage } from '../utils/execution-policy.js';
-import { consumeSSE, StreamFailure } from '../utils/sse.js';
+import { consumeSSE, isUnconfirmedRunEvent, StreamFailure } from '../utils/sse.js';
 import { a2aSessionStats, a2aTranscript, directA2AClient, ensureRemoteContext, resolveSessionBinding, sessionManagement, sessionBindingFromCard } from '../a2a/session-client.js';
 import { fetchAgentCard } from '../a2a/card.js';
 
@@ -53,11 +50,6 @@ function isReadOnlySession(session: { mode: string; legacySharedSession?: boolea
   return session.mode !== 'direct' || session.legacySharedSession === true;
 }
 
-/** A record served by another host; only A2A-bound Sessions can still reach it. */
-function isRemoteRecord(session: SessionRecord): boolean {
-  return !session.agentEndpoint;
-}
-
 /** Rejects new work on a session that is archived or whose deletion was accepted. */
 export function rejectClosedSession(session: SessionRecord, res: import('express').Response): boolean {
   if (!isSessionClosed(session)) return false;
@@ -70,7 +62,7 @@ export function rejectClosedSession(session: SessionRecord, res: import('express
 
 const CreateSessionSchema = z.object({
   agentId: z.string().min(1),
-  sessionId: z.string().optional(), // 跨主機時可由呼叫方指定（統一 ID）
+  sessionId: z.never({ invalid_type_error: 'Session IDs are assigned by the Orchestrator' }).optional(),
 });
 
 /**
@@ -90,7 +82,7 @@ export function discardUncertainSession(url: string, headers: Record<string, str
 
 /**
  * Accepts the deletion durably (the tree turns 'deleting' and stops taking work), then notifies every
- * Runner and remote Orchestrator in the tree and drops the records once all of them confirmed.
+ * managed Runner in the tree and drops the records once all required cleanups are confirmed.
  * Returns the targets that could not confirm yet; those trees are retried by retryPendingDeletions.
  */
 const inFlightDeletions = new Map<string, Promise<string[]>>();
@@ -121,6 +113,9 @@ async function removeSessionTreeOnce(
   }
   for (const r of allRecords) {
     if (r.voiceContext) continue;
+    if (r.a2a?.profile === 'standard') directA2AClient(sessionStore).detachStandardSession(r.sessionId);
+    // Core A2A does not define remote data deletion. Only the platform's own records are removed.
+    if (r.a2a?.profile === 'standard' || (!r.a2aCleanup && (r.standardPeer || r.a2aPublicPeer))) continue;
     if (!r.agentEndpoint && !r.a2a && !r.a2aCleanup) {
       try {
         if (!r.a2aCardUrl) throw new Error('No remote deletion endpoint was recorded');
@@ -190,56 +185,12 @@ export async function retryPendingDeletions(
   return completed;
 }
 
-/**
- * A delegated child whose parent is not on this node was started by another Orchestrator. It is removed
- * after SESSION_MAX_AGE_DAYS idle only when its recorded source node explicitly confirms the parent is gone
- * or being deleted; an unreachable source, or a child without a recorded source, is kept.
- */
-export async function purgeOrphanedDelegations(
-  sessionStore: SessionStore, fileService: FileService | undefined,
-): Promise<number> {
-  const cutoff = Date.now() - SESSION_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
-  const candidates = sessionStore.orphanedDelegations(cutoff);
-  if (!candidates.length) return 0;
-  const timeoutMs = readNodePolicy().connectTimeoutMs;
-  const silentOrigins = new Set<string>();
-  const answers = new Map<string, ParentLiveness>();
-  const ask = async (origin: string, parentSessionId: string, userId: string): Promise<ParentLiveness> => {
-    if (silentOrigins.has(origin)) return 'unknown';
-    const key = `${origin}\n${parentSessionId}\n${userId}`;
-    let answer = answers.get(key);
-    if (!answer) {
-      answer = await askParentLiveness(origin, parentSessionId, userId, timeoutMs);
-      answers.set(key, answer);
-      // One silent source is not asked again in this pass, so an outage cannot stall housekeeping.
-      if (answer === 'unknown') silentOrigins.add(origin);
-    }
-    return answer;
-  };
-  let removed = 0;
-  let kept = 0;
-  for (const record of candidates) {
-    const origins = record.originOrchestrator ? [record.originOrchestrator] : [];
-    // Without any node to ask (e.g. a child recorded before sources were tracked) nothing can confirm the parent is gone.
-    let verdict: ParentLiveness = origins.length ? 'absent' : 'unknown';
-    for (const origin of origins) {
-      const answer = await ask(origin, record.parentSessionId!, record.userId);
-      if (answer !== 'absent') { verdict = answer; break; }
-    }
-    if (verdict !== 'absent') { kept++; continue; }
-    if (!(await removeSessionTree(sessionStore, fileService, record.sessionId, record.userId)).length) removed++;
-  }
-  if (kept) console.log(`[sessions] Kept ${kept} idle delegated session(s): the source node still has the parent or did not confirm its removal`);
-  if (removed) console.log(`[sessions] Removed ${removed} delegated session(s) whose parent no longer exists`);
-  return removed;
-}
-
 const RUNNER_FAILURE_CODES: Record<string, string> = {
   failed: 'TARGET_ERROR', cancelled: 'CANCELLED', timed_out: 'TIMEOUT', interrupted: 'INTERRUPTED',
 };
 
 /**
- * Maps what a Runner (succeeded/failed/...) or a remote Orchestrator (done/error) reports onto the one vocabulary
+ * Maps Runner states (succeeded/failed/...) and local ledger states (done/error) onto the one vocabulary
  * the Run API exposes: running | cancelling | done | error (+ errorCode), the same as a stored Run record.
  */
 export function normalizeRunState(state: Record<string, unknown>): Record<string, unknown> {
@@ -284,7 +235,8 @@ async function fetchRunState(session: SessionRecord, runId: string, timeoutMs: n
  * Brings Run records that nothing will finish any more to a terminal state, without guessing outcomes:
  * - a delegation is executed inside the Orchestrator, so one left by an earlier process (or past its deadline)
  *   can no longer deliver its result and is INTERRUPTED;
- * - a direct conversation whose stream broke is asked of its target once the deadline has passed; a target
+ * - an ordinary A2A turn left by an earlier process is interrupted locally and is never resubmitted;
+ * - a managed direct conversation whose stream broke is asked of its target once the deadline has passed; a target
  *   with no record of the run means it was lost (INTERRUPTED), an unreachable target is retried next pass.
  */
 export async function reconcileRuns(sessionStore: SessionStore, processStartedAt: number): Promise<number> {
@@ -302,14 +254,18 @@ export async function reconcileRuns(sessionStore: SessionStore, processStartedAt
         settled++;
         continue;
       }
-      if (!expired) continue;
       const session = (typeof record.agentId === 'string' && sessionStore.getByAgent(sessionId, record.agentId)) || sessionStore.get(sessionId);
       if (!session) continue;
+      const standardOrphan = session.a2a?.profile === 'standard' && Number(record.startedAt) < processStartedAt;
+      if (!expired && !standardOrphan) continue;
       if (session.a2a && record.transport === 'a2a' && typeof record.message === 'string') {
         await directA2AClient(sessionStore).send(session, record.message, runId, Number(record.deadlineAt), policy, () => {}, -1, {
           kind: record.kind === 'compaction' ? 'compaction' : 'prompt',
           ...(typeof record.customInstructions === 'string' ? { customInstructions: record.customInstructions } : {}),
+          ...(Array.isArray(record.fileRefs) ? { fileRefs: record.fileRefs.map(ref => validateFileRef(ref, STORAGE_DOMAIN_ID)) } : {}),
+          ...(typeof record.userAccount === 'string' ? { userAccount: record.userAccount } : {}),
         });
+        if ((await sessionStore.readRun(sessionId, runId)).status !== 'running') settled++;
         continue;
       }
       if (!session.agentEndpoint) {
@@ -352,32 +308,6 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     }
 
     const { agentId } = parsed.data;
-    if (parsed.data.sessionId && !isValidSessionId(parsed.data.sessionId)) {
-      return res.status(400).json({ error: 'Invalid sessionId' });
-    }
-    if (parsed.data.sessionId) {
-      const roles = ((req as any).auth?.roles ?? []) as string[];
-      if (!roles.includes('service')) {
-        return res.status(403).json({ error: 'Only trusted orchestrators may provide a sessionId' });
-      }
-      if (sessionStore.wasDeleted(parsed.data.sessionId)) {
-        return res.status(409).json({ error: 'Session was deleted before it was created', code: 'SESSION_DELETED' });
-      }
-      const existing = sessionStore.getAllBySessionId(parsed.data.sessionId);
-      if (existing.length > 0) {
-        const matching = sessionStore.getByAgent(parsed.data.sessionId, agentId);
-        if (
-          matching
-          && matching.userId === userId
-          && matching.mode === 'direct'
-          && !isSessionClosed(matching)
-          && existing.every(record => record.userId === userId && !isReadOnlySession(record))
-        ) {
-          return res.status(200).json(matching);
-        }
-        return res.status(409).json({ error: 'Session ID is already in use' });
-      }
-    }
     const agentRegistry = (req.app as any)._agentRegistry as AgentRegistry | undefined;
     const agentDef = agentRegistry?.get(agentId);
 
@@ -388,13 +318,13 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     if (agentDef.a2a?.cardUrl && !agentDef.endpoint) {
       let created: SessionRecord | undefined;
       try {
-        const sessionId = parsed.data.sessionId ?? nanoid(16);
+        const sessionId = nanoid(16);
         const binding = await resolveSessionBinding(agentDef, sessionId, AbortSignal.timeout(readNodePolicy().connectTimeoutMs));
         created = await sessionStore.create({
-          sessionId, userId, agentId, mode: 'direct', status: 'creating',
+          sessionId, userId, agentId, mode: 'direct', status: binding.profile === 'standard' ? 'active' : 'creating',
           a2a: binding, a2aCardUrl: binding.cardUrl,
         });
-        await ensureRemoteContext(sessionStore, created, readNodePolicy().connectTimeoutMs);
+        if (binding.profile !== 'standard') await ensureRemoteContext(sessionStore, created, readNodePolicy().connectTimeoutMs);
         return res.status(201).json(created);
       } catch (error) {
         eventLog.error('a2a:context-create', String(error));
@@ -411,9 +341,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     if (agentDef.endpoint) {
       let createdSessionId: string | undefined;
       try {
-        // 先建立本地 session record（取得 sessionId）；跨主機時呼叫方帶入統一 ID
         const session = await sessionStore.create({
-          sessionId: parsed.data.sessionId,  // 若呼叫方指定則沿用（跨主機統一 ID）
           userId,
           agentId,
           agentEndpoint: agentDef.endpoint,
@@ -496,27 +424,15 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     res.json(session);
   });
 
-  // 刪除 session（通知本機 runner 或遠端 orchestrator 清理，再從 index 移除）
+  // 由中央協調者刪除自己持有的對話樹；有受管 Runner 的節點須確認清理。
   router.delete('/:id', async (req, res) => {
     const userId = getUserId(req);
     // 取得所有共用此 sessionId 的記錄（主記錄 + 委派建立的子記錄）
     const allRecords = sessionStore.getTree(req.params.id, userId);
-    const service = ((req as import('express').Request & { auth?: { roles?: string[] } }).auth?.roles ?? []).includes('service');
-    if (allRecords.length === 0 && service && isValidSessionId(req.params.id)) {
-      try {
-        await sessionStore.markDeleted(req.params.id);
-      } catch (error) {
-        console.error('[sessions] Could not persist Session tombstone:', error);
-        return res.status(500).json({ error: 'Unable to persist Session deletion state', code: 'TOMBSTONE_UNAVAILABLE' });
-      }
-    }
     if (allRecords.length === 0 || !allRecords.every(r => sessionBelongsTo(r.userId, userId))) {
       return res.status(404).json({ error: 'Session not found' });
     }
-    const parent = req.get('x-delegation-parent');
-    const trustedCascade = service && parent && allRecords.some(record =>
-      record.sessionId === req.params.id && record.mode === 'delegated' && record.parentSessionId === parent);
-    if (allRecords.every(isReadOnlySession) && !trustedCascade) {
+    if (allRecords.every(isReadOnlySession)) {
       return res.status(403).json({ error: 'Delete the parent session to remove delegated history' });
     }
 
@@ -583,7 +499,8 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
     let recordedCallId: unknown;
     try {
       const recorded = await sessionStore.readRun(session.sessionId, req.params.runId);
-      if (session.a2a && recorded.transport === 'a2a') return res.json(recorded);
+      if (session.a2a && recorded.transport === 'a2a') return res.json({ ...recorded,
+        ...(Array.isArray(recorded.fileRefs) ? { fileRefs: recorded.fileRefs.map(ref => validateFileRef(ref, STORAGE_DOMAIN_ID)) } : {}) });
       if (recorded.status === 'done' || recorded.status === 'error') return res.json(recorded);
       recordedCallId = recorded.callId;
     } catch (error) {
@@ -592,6 +509,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
         return res.status(500).json({ error: 'Unable to read run state' });
       }
     }
+    if (session.a2a) return res.status(404).json({ error: 'Run not found' });
     if (!session.agentEndpoint) return res.status(503).json({ error: 'Run target unavailable' });
     try {
       const response = await fetchRunState(
@@ -635,7 +553,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
         let terminal: Record<string, unknown> | undefined;
         await directA2AClient(sessionStore).send(session, content, runId, deadlineAt, policy, event => {
           if (event.type === 'done' || event.type === 'error') terminal = event;
-        }, -1, { userAccount: getUserAccount(req) });
+        }, -1, { userAccount: getUserAccount(req), files: fileService });
         if (terminal?.type !== 'done') return res.status(502).json({ error: terminal?.message ?? 'A2A Run result is unconfirmed', code: terminal?.code ?? 'STATE_UNAVAILABLE', runId });
         return res.json({ success: true, runId });
       } catch (error) {
@@ -674,7 +592,7 @@ export function buildSessionsRouter(sessionStore: SessionStore, fileService?: Fi
         }
         if (event.type === 'error') {
           dispatched = false;
-          targetFailure = true;
+          targetFailure = !isUnconfirmedRunEvent(event);
           throw new StreamFailure(String(event.code ?? 'MODEL_ERROR'), String(event.message ?? 'Prompt failed'));
         }
       });

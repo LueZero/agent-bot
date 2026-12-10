@@ -25,10 +25,11 @@ import { AgentRegistry } from './orchestrator/agent-registry.js';
 import { A2AClient } from './a2a/client.js';
 import { SessionStore } from './session/session-store.js';
 import { FileService } from './files/file-service.js';
+import { DOWNLOAD_PATH, externalDownloadRouter } from './files/external-download.js';
 import { assertStorageRoot } from './files/shared-storage.js';
 import { STORAGE_DOMAIN_ID } from './config.js';
 import { buildAgentsRouter } from './routes/agents.js';
-import { buildSessionsRouter, purgeOrphanedDelegations, reconcileRuns, retryPendingDeletions } from './routes/sessions.js';
+import { buildSessionsRouter, reconcileRuns, retryPendingDeletions } from './routes/sessions.js';
 import { storageProbe } from './utils/storage-probe.js';
 import { buildMessagesRouter } from './routes/messages.js';
 import { buildFilesRouter } from './routes/files.js';
@@ -90,7 +91,6 @@ async function bootstrap() {
         const cleaned = await workspaceUiStore.sweep(id => retainWorkspaceSession(sessionStore, id));
         if (cleaned.errors.length) console.warn('[maintenance] Workspace presentation cleanup incomplete:', cleaned.errors);
         await retryPendingDeletions(sessionStore, fileService);
-        await purgeOrphanedDelegations(sessionStore, fileService);
       }
     } catch (error) {
       console.warn('[maintenance] Session housekeeping failed:', error);
@@ -147,7 +147,7 @@ async function bootstrap() {
   //             上限 1000/15min ≈ 1.1 req/s，正常監控頁重整不受影響
   //
   // 舊設定 300/15min 全 IP 共用會導致：多位使用者 + A2A 內部呼叫 + 監控頁重整
-  // 短時間打爆限制 → 前端全部變「載入中」，Agent 收到 429 無法執行委派任務
+  // 前端並行查詢不應耗盡受管 Runner 的委派控制請求額度。
 
   /** 從 Authorization header 安全解析 JWT sub/id（失敗回退 IP） */
   function extractRateLimitKey(req: import('express').Request): string {
@@ -170,7 +170,9 @@ async function bootstrap() {
     const originalUrl = req.originalUrl;
     const requestPath = req.path;
     res.on('finish', () => {
-      httpLog.request(req.method, res.statusCode === 429 ? requestPath : originalUrl, res.statusCode, Date.now() - start);
+      const loggedUrl = requestPath.toLowerCase().startsWith(DOWNLOAD_PATH) ? DOWNLOAD_PATH
+        : res.statusCode === 429 ? requestPath : originalUrl;
+      httpLog.request(req.method, loggedUrl, res.statusCode, Date.now() - start);
     });
     next();
   });
@@ -215,6 +217,7 @@ async function bootstrap() {
   app.use('/api/sessions', authMiddleware, buildSessionsRouter(sessionStore, fileService));
   app.use('/api/messages', authMiddleware, buildMessagesRouter(sessionStore, fileService));
   app.use('/api/voice', authMiddleware, voiceGateway.router());
+  app.use(DOWNLOAD_PATH, externalDownloadRouter(fileService.downloads));
   app.use('/api/files', authMiddleware, buildFilesRouter(fileService));
   app.use('/api/workspace/ui', authMiddleware, buildWorkspaceUiRouter(sessionStore));
   // A2A 路由（不使用 JWT，使用 X-A2A-Secret）

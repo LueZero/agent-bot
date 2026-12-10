@@ -2,7 +2,7 @@
 set -e
 
 # 允許 subagent 工具 spawn 子進程時找到 pi CLI
-export PATH="/app/node_modules/.bin:${PATH}"
+export PATH="/app/bin:/app/node_modules/.bin:${PATH}"
 
 # pi-subagents 找子代理人定義檔的根目錄，跟 runner 共用同一個 AGENT_DIR
 export PI_CODING_AGENT_DIR="${AGENT_DIR:-/agent-config}"

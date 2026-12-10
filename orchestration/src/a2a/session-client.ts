@@ -1,67 +1,29 @@
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Role, TaskState } from '@a2a-js/sdk';
 import { a2aAddress, fetchAgentCard, pinnedCard } from './card.js';
 import { ClientFactory, RestTransportFactory } from '@a2a-js/sdk/client';
 import { A2A_SHARED_SECRET, ORCHESTRATOR_BASE_URL, SESSION_ROOT, STORAGE_DOMAIN_ID } from '../config.js';
-import { SHARED_FILES_EXTENSION, type FileReference, type StorageBinding } from '../files/shared-storage.js';
+import { SHARED_FILES_EXTENSION, type FileReference } from '../files/shared-storage.js';
+import type { FileService } from '../files/file-service.js';
+import { artifactCard } from '../orchestrator/delegation-artifacts.js';
+import { issueDelegationCapability } from '../orchestrator/delegation-capability.js';
+import { sendStandardMessage, validateStandardCard } from './standard-message.js';
 import type { AgentDefinition, SessionA2ABinding, SessionRecord, TokenUsage } from '../types.js';
 import { isSessionClosed, type SessionStore } from '../session/session-store.js';
 import type { ExecutionPolicy } from '../utils/execution-policy.js';
 import { StreamFailure } from '../utils/sse.js';
 import { RUN_ID_PATTERN } from '../utils/request-lifecycle.js';
 import { eventLog } from '../logger.js';
-import { clientBudgets } from '../utils/execution-policy.js';
+import { abortTimeoutMs, clientBudgets } from '../utils/execution-policy.js';
 
 export const SESSION_EXTENSION = 'urn:agent-bot:session:v1';
 type Event = Record<string, unknown>;
 type Send = (event: Event, sequence: number) => void;
 
-export interface SessionGrant {
-  mode?: 'delegated';
-  storageBinding?: StorageBinding;
-  issuer: string;
-  subject: string;
-  userAccount?: string;
-  audience: string;
-  contextId: string;
-  scope: string;
-  expiresAt: number;
-}
-
-export function verifySessionGrant(token: string, audience: string, contextId?: string, scope?: string): SessionGrant {
-  const [payload, signature, extra] = token.split('.');
-  if (!payload || !signature || extra || token.length > 4096) throw new StreamFailure('GRANT_INVALID', 'Invalid Session grant');
-  const actual = Buffer.from(signature, 'base64url');
-  const expected = createHmac('sha256', A2A_SHARED_SECRET).update(payload).digest();
-  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) throw new StreamFailure('GRANT_INVALID', 'Invalid Session grant signature');
-  let value: unknown;
-  try { value = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')); }
-  catch { throw new StreamFailure('GRANT_INVALID', 'Invalid Session grant payload'); }
-  const grant = value as SessionGrant | null;
-  if (!grant || typeof grant !== 'object'
-    || typeof grant.issuer !== 'string' || !grant.issuer
-    || typeof grant.subject !== 'string' || !grant.subject
-    || (grant.userAccount !== undefined && (grant.scope !== 'send' || typeof grant.userAccount !== 'string'
-      || !grant.userAccount || grant.userAccount.length > 200 || grant.userAccount.trim() !== grant.userAccount
-      || /[\x00-\x1f\x7f]/.test(grant.userAccount)))
-    || (grant.mode !== undefined && grant.mode !== 'delegated')
-    || grant.audience !== audience
-    || typeof grant.contextId !== 'string' || (contextId !== undefined && grant.contextId !== contextId)
-    || typeof grant.scope !== 'string' || (scope !== undefined && grant.scope !== scope)
-    || !Number.isSafeInteger(grant.expiresAt) || grant.expiresAt <= Date.now() || grant.expiresAt > Date.now() + 300_000) {
-    throw new StreamFailure('GRANT_INVALID', 'Session grant does not authorize this operation');
-  }
-  if (grant.storageBinding && (grant.storageBinding.storageDomainId !== STORAGE_DOMAIN_ID || typeof grant.storageBinding.storageUserId !== 'string' || !grant.storageBinding.storageUserId)) throw new StreamFailure('GRANT_INVALID', 'Storage binding does not match this node');
-  return grant;
-}
-
-export function managedOwnerId(issuer: string, subject: string): string {
-  return `a2a-${createHash('sha256').update(`${issuer}\0${subject}`).digest('base64url')}`;
-}
-
 interface DirectRun extends Event {
+  standardContext?: { contextId?: string; inputTaskId?: string };
   fileRefs?: FileReference[];
   transport: 'a2a';
   runId: string;
@@ -86,6 +48,16 @@ interface DirectRun extends Event {
   remoteTerminal?: Event;
 }
 
+interface DirectSendOptions {
+  files?: FileService;
+  kind?: 'prompt' | 'compaction';
+  customInstructions?: string;
+  subscriberSignal?: AbortSignal;
+  fileRefs?: FileReference[];
+  userAccount?: string;
+  authorizeToolInputs?: (refs: FileReference[]) => FileReference[];
+}
+
 export function sessionGrant(binding: SessionA2ABinding, userId: string, scope: string, storageUserId = userId, userAccount?: string): string {
   const payload = Buffer.from(JSON.stringify({
     ...(binding.mode ? { mode: binding.mode } : {}),
@@ -101,9 +73,15 @@ export function sessionGrant(binding: SessionA2ABinding, userId: string, scope: 
   return `${payload}.${createHmac('sha256', A2A_SHARED_SECRET).update(payload).digest('base64url')}`;
 }
 
-export async function resolveSessionBinding(agent: AgentDefinition, contextId: string, signal: AbortSignal): Promise<SessionA2ABinding> {
+export async function resolveSessionBinding(agent: AgentDefinition, contextId: string, signal: AbortSignal): Promise<NonNullable<SessionRecord['a2a']>> {
   if (!agent.a2a?.cardUrl) throw new StreamFailure('TARGET_INCOMPATIBLE', 'Agent has no a2a.cardUrl');
-  return sessionBindingFromCard(await fetchAgentCard(agent.a2a.cardUrl, signal), contextId);
+  const anonymous = agent.a2a.auth === 'none';
+  const target = await fetchAgentCard(agent.a2a.cardUrl, signal, anonymous ? {} : undefined);
+  if (!anonymous && target.card.capabilities?.extensions.some(extension => extension.uri === SESSION_EXTENSION)) {
+    return { ...sessionBindingFromCard(target, contextId), ...(agent.delegation?.enabled ? { delegationEnabled: true } : {}) };
+  }
+  validateStandardCard(target.card, anonymous);
+  return { profile: 'standard', cardUrl: target.cardUrl, interfaceUrl: target.interfaceUrl, anonymous };
 }
 
 export function sessionBindingFromCard(
@@ -123,7 +101,8 @@ export function sessionBindingFromCard(
     throw new StreamFailure('TARGET_INCOMPATIBLE', 'Remote Agent does not support delegated context deletion');
   }
   const security = card.securitySchemes.runnerService?.scheme;
-  if (security?.$case !== 'apiKeySecurityScheme' || security.value.name.toLowerCase() !== 'x-a2a-secret' || security.value.location !== 'header') {
+  if (security?.$case !== 'apiKeySecurityScheme' || security.value.name.toLowerCase() !== 'x-a2a-secret' || security.value.location !== 'header'
+    || (card.securityRequirements.length && !card.securityRequirements.some(option => Object.keys(option.schemes).every(key => key === 'runnerService')))) {
     throw new StreamFailure('TARGET_INCOMPATIBLE', 'Agent authentication scheme is not supported by this credential provider');
   }
   return {
@@ -148,7 +127,7 @@ export async function sessionManagement(
   timeoutMs = 10_000,
 ): Promise<Response> {
   const binding = session.a2a ?? session.a2aCleanup;
-  if (!binding) throw new Error('Session has no A2A binding');
+  if (binding?.profile !== 'agent-bot-session-v1') throw new StreamFailure('CONTROL_UNSUPPORTED', 'Agent has no managed Session interface');
   return fetch(`${binding.managementUrl}/contexts/${encodeURIComponent(binding.contextId)}${suffix}`, {
     method,
     headers: {
@@ -175,8 +154,13 @@ export async function ensureRemoteContext(store: SessionStore, session: SessionR
 
 export class DirectA2AClient {
   private readonly jobs = new Map<string, { requestKey: string; listeners: Set<Send>; run?: DirectRun; done: Promise<void> }>();
+  private readonly standardRuns = new Map<string, { runId: string; controller: AbortController }>();
 
   constructor(private readonly store: SessionStore) {}
+
+  detachStandardSession(sessionId: string): void {
+    this.standardRuns.get(sessionId)?.controller.abort(new StreamFailure('SESSION_CLOSED', 'Session was deleted'));
+  }
 
   async send(
     session: SessionRecord,
@@ -186,9 +170,10 @@ export class DirectA2AClient {
     policy: ExecutionPolicy,
     send: Send,
     after = -1,
-    options: { kind?: 'prompt' | 'compaction'; customInstructions?: string; subscriberSignal?: AbortSignal; fileRefs?: FileReference[]; userAccount?: string } = {},
+    options: DirectSendOptions = {},
   ): Promise<void> {
     if (!RUN_ID_PATTERN.test(runId)) throw new StreamFailure('INVALID_RUN', 'Invalid run ID');
+    if (session.a2a?.profile === 'standard' && options.kind === 'compaction') throw new StreamFailure('CONTROL_UNSUPPORTED', 'Standard A2A has no compaction operation');
     const key = `${session.sessionId}:${runId}`;
     const request = { message, kind: options.kind ?? 'prompt', customInstructions: options.customInstructions, ...(options.fileRefs?.length ? { fileRefs: options.fileRefs } : {}) };
     const legacyRequestKey = createHash('sha256').update(JSON.stringify(request)).digest('hex');
@@ -203,7 +188,10 @@ export class DirectA2AClient {
       job.done = this.execute(session, message, runId, requestKey, legacyRequestKey, deadlineAt, policy, options, (event, sequence) => {
         for (const listener of listeners) listener(event, sequence);
       }, run => { job!.run = run; })
-        .finally(() => { this.jobs.delete(key); });
+        .finally(() => {
+          this.jobs.delete(key);
+          if (this.standardRuns.get(session.sessionId)?.runId === runId) this.standardRuns.delete(session.sessionId);
+        });
       void job.done.catch(error => eventLog.error('a2a:direct-run', `${key}: ${String(error)}`));
     } else if (job.requestKey !== requestKey && job.requestKey !== legacyRequestKey) {
       throw new StreamFailure('RUN_CONFLICT', 'Run ID was already used for a different message');
@@ -241,11 +229,14 @@ export class DirectA2AClient {
     legacyRequestKey: string,
     deadlineAt: number,
     policy: ExecutionPolicy,
-    options: { kind?: 'prompt' | 'compaction'; customInstructions?: string; fileRefs?: FileReference[]; userAccount?: string },
+    options: DirectSendOptions,
     send: Send,
     admitted: (run: DirectRun) => void,
   ): Promise<void> {
+    const binding = session.a2a;
+    if (!binding || isSessionClosed(session)) throw new StreamFailure('SESSION_CLOSED', 'Session has no active A2A binding');
     let run: DirectRun;
+    let fresh = false;
     try {
       run = await this.store.readRun(session.sessionId, runId) as DirectRun;
       if (run.transport !== 'a2a' || run.userId !== session.userId || run.agentId !== session.agentId
@@ -254,14 +245,25 @@ export class DirectA2AClient {
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      if (binding.profile === 'standard') {
+        // Different Run IDs cannot race to advance the same peer-assigned context.
+        if (this.standardRuns.has(session.sessionId)) throw new StreamFailure('SESSION_BUSY', 'Another turn is active in this Session');
+        this.standardRuns.set(session.sessionId, { runId, controller: new AbortController() });
+        if ((await this.store.pendingSessionRuns(session.sessionId, session.agentId)).length) {
+          throw new StreamFailure('SESSION_BUSY', 'A previous turn has not been reconciled');
+        }
+      }
+      const refs = options.fileRefs ?? [];
+      const inputs = binding.profile !== 'standard' && refs.length && options.authorizeToolInputs ? options.authorizeToolInputs(refs) : refs;
       run = {
-        transport: 'a2a', runId, operationId: runId, agentId: session.agentId, userId: session.userId,
+        transport: 'a2a', runId, operationId: binding.profile === 'standard' ? randomUUID() : runId, agentId: session.agentId, userId: session.userId,
         message, requestKey, deadlineAt, policy, status: 'running', startedAt: Date.now(), events: [], lastRemoteSequence: -1,
         kind: options.kind ?? 'prompt', customInstructions: options.customInstructions,
         ...(options.userAccount ? { userAccount: options.userAccount } : {}),
-        ...(options.fileRefs?.length ? { fileRefs: options.fileRefs } : {}),
+        ...(inputs.length ? { fileRefs: inputs } : {}),
       };
       await this.store.recordRun(session.sessionId, runId, run);
+      fresh = true;
     }
     admitted(run);
     run.events.forEach(send);
@@ -275,15 +277,55 @@ export class DirectA2AClient {
       }
       return this.store.recordRun(session.sessionId, runId, run);
     };
-    const publish = async (event: Event) => {
-      run.events.push({ ...event, sessionId: session.sessionId, agentId: session.agentId, runId });
+    const publish = async (...events: Event[]) => {
+      const first = run.events.length;
+      for (const event of events) run.events.push({ ...event, sessionId: session.sessionId, agentId: session.agentId, runId });
       await persist();
-      if (event.type === 'done') await this.updateUsage(session);
-      send(run.events.at(-1)!, run.events.length - 1);
+      if (events.some(event => event.type === 'done')) await this.updateUsage(session);
+      for (let i = first; i < run.events.length; i++) send(run.events[i], i);
     };
+    if (binding.profile === 'standard') {
+      try {
+        // A persisted running operation without its live job is ambiguous. A2A does not promise deduplication.
+        if (!fresh) throw new StreamFailure('INTERRUPTED', 'The previous turn has no confirmed result and was not sent again');
+        if (run.deadlineAt <= Date.now()) throw new StreamFailure('TIMEOUT', 'The A2A turn deadline has expired');
+        const signal = AbortSignal.any([AbortSignal.timeout(run.deadlineAt - Date.now()), this.standardRuns.get(session.sessionId)!.controller.signal]);
+        const headers: Record<string, string> = binding.anonymous ? {} : { 'X-A2A-Secret': A2A_SHARED_SECRET };
+        const target = await fetchAgentCard(binding.cardUrl, AbortSignal.any([signal, AbortSignal.timeout(policy.connectTimeoutMs)]), headers);
+        if (target.interfaceUrl !== binding.interfaceUrl ||
+            (!binding.anonymous && target.card.capabilities?.extensions.some(extension => extension.uri === SESSION_EXTENSION))) {
+          throw new StreamFailure('TARGET_INCOMPATIBLE', 'The pinned Agent interface or Session profile changed');
+        }
+        validateStandardCard(target.card, binding.anonymous);
+        const previous = (await readSessionRuns(session)).filter(record => record.runId !== runId).reverse();
+        const contextId = previous.find(record => record.status === 'done' && record.standardContext)?.standardContext?.contextId;
+        // A failed/interrupted turn may already have consumed the peer's input request.
+        const taskId = previous[0]?.status === 'done' ? previous[0].standardContext?.inputTaskId : undefined;
+        await publish({ type: 'session_start', policy: run.policy, client: clientBudgets(run.policy), kind: 'prompt', deadlineAt: run.deadlineAt });
+        const result = await sendStandardMessage(target, {
+          messageId: run.operationId, contextId, taskId, prompt: run.message,
+          fileRefs: run.fileRefs, files: options.files, owner: session.storageUserId ?? session.userId, deadlineAt: run.deadlineAt,
+          signal, headers: binding.anonymous ? {} : { ...headers, 'X-Forwarded-User': session.userId },
+          anonymous: binding.anonymous, cancelTimeoutMs: abortTimeoutMs(policy), direct: true,
+        });
+        const text = [result.text, ...result.artifacts.map(artifactCard)].filter(Boolean).join('\n\n');
+        run.standardContext = { contextId: result.contextId, inputTaskId: result.inputTaskId };
+        run.status = 'done';
+        run.finishedAt = Date.now();
+        await publish(...(text ? [{ type: 'text_delta', delta: text }] : []), { type: 'done' });
+      } catch (error) {
+        if (run.status !== 'running' || this.store.wasDeleted(session.sessionId)) throw error;
+        run.errorCode = error instanceof StreamFailure ? error.code : Date.now() >= run.deadlineAt ? 'TIMEOUT' : 'A2A_TRANSPORT_FAILED';
+        run.errorMessage = error instanceof StreamFailure ? error.message : 'The A2A turn has no confirmed result; it was not retried';
+        eventLog.error('a2a:direct', `${session.sessionId}/${runId}: ${String(error)}`);
+        run.status = 'error';
+        run.finishedAt = Date.now();
+        await publish({ type: 'error', code: run.errorCode, message: run.errorMessage });
+      }
+      return;
+    }
     try {
       await ensureRemoteContext(this.store, session, policy.connectTimeoutMs);
-      const binding = session.a2a!;
       const client = await new ClientFactory({
         transports: [new RestTransportFactory({
           fetchImpl: (input, init) => fetch(input, { ...init, redirect: 'error' }),
@@ -296,6 +338,10 @@ export class DirectA2AClient {
       const headers = {
         'X-A2A-Secret': A2A_SHARED_SECRET,
         'X-Agent-Bot-Grant': sessionGrant(binding, session.userId, 'send', session.storageUserId ?? session.userId, run.userAccount),
+        ...(binding.delegationEnabled && run.kind === 'prompt' && remaining > 0 ? {
+          'X-Delegation-Capability': issueDelegationCapability({ sessionId: session.sessionId, agentId: session.agentId,
+            userId: session.userId, userAccount: run.userAccount, runId, deadlineAt: run.deadlineAt }),
+        } : {}),
         'X-Forwarded-User': session.userId,
         'A2A-Extensions': SESSION_EXTENSION,
       };
@@ -323,6 +369,8 @@ export class DirectA2AClient {
           const events = extension && typeof extension === 'object' && !Array.isArray(extension)
             ? (extension as Record<string, unknown>).events : undefined;
           if (Array.isArray(events)) {
+            const visible: Event[] = [];
+            let receivedTerminal = false;
             for (const raw of events) {
               if (!raw || typeof raw !== 'object') continue;
               const event = raw as Event;
@@ -331,13 +379,15 @@ export class DirectA2AClient {
               run.lastRemoteSequence = sequence;
               // Terminal events are delivered only after the A2A Task itself confirms its terminal state.
               if (event.type !== 'done' && event.type !== 'error') {
-                await publish(event.type === 'session_start' ? { ...event, client: clientBudgets(run.policy) } : event);
+                visible.push(event.type === 'session_start' ? { ...event, client: clientBudgets(run.policy) } : event);
               }
               else {
                 run.remoteTerminal = event;
-                await persist();
+                receivedTerminal = true;
               }
             }
+            if (visible.length) await publish(...visible);
+            else if (receivedTerminal) await persist();
           }
           const state = payload.value.status?.state;
           if ([TaskState.TASK_STATE_COMPLETED, TaskState.TASK_STATE_FAILED, TaskState.TASK_STATE_CANCELED, TaskState.TASK_STATE_REJECTED].includes(state ?? 0)) {
@@ -346,12 +396,15 @@ export class DirectA2AClient {
             const reported = run.remoteTerminal;
             run.finishedAt = Date.now();
             if (run.status === 'error') {
-              run.errorCode = state === TaskState.TASK_STATE_CANCELED ? 'CANCELLED' : 'REMOTE_ERROR';
-              run.errorMessage = payload.value.status?.message?.parts.map(part => part.content?.$case === 'text' ? part.content.value : '').join('') || 'Remote A2A Task failed';
+              const errorEvent = reported?.type === 'error' ? reported : undefined;
+              run.errorCode = state === TaskState.TASK_STATE_CANCELED ? 'CANCELLED'
+                : typeof errorEvent?.code === 'string' ? errorEvent.code : 'REMOTE_ERROR';
+              run.errorMessage = typeof errorEvent?.message === 'string' ? errorEvent.message
+                : payload.value.status?.message?.parts.map(part => part.content?.$case === 'text' ? part.content.value : '').join('') || 'Remote A2A Task failed';
             }
             await publish(run.status === 'done'
               ? { ...reported, type: 'done' }
-              : { type: 'error', code: reported?.code ?? run.errorCode, message: reported?.message ?? run.errorMessage });
+              : { type: 'error', code: run.errorCode, message: run.errorMessage });
           }
         }
         // A core-compliant peer may stream only Artifacts; the Session profile also carries progress events.
@@ -454,14 +507,22 @@ export async function a2aTranscript(session: SessionRecord): Promise<Event[]> {
         flush('commentary');
       }
       if (event.type === 'tool_end') {
-        const content = typeof event.result === 'string' ? event.result : JSON.stringify(event.result ?? '');
+        const result = event.result;
+        const content = typeof result === 'string' ? result
+          : Array.isArray(result) && result.length > 0 && result.every(block => block?.type === 'text' && typeof block.text === 'string')
+            ? result.map(block => block.text).join('\n')
+            : JSON.stringify(result ?? '');
         const cards = Array.isArray(event.presentations) ? event.presentations.slice(0, 8) : [];
+        const files = Array.isArray(event.fileArtifacts) ? event.fileArtifacts : [];
         append({
           role: 'toolResult', content, toolCallId: event.toolCallId, toolName: event.toolName, isError: event.isError,
           blocks: [
             { id: `${run.runId}-${history.length}-result`, type: 'text', text: content, contentIndex: 0 },
             ...cards.map((card, index) => ({
               id: `${run.runId}-${history.length}-card-${index}`, type: 'toolPresentation', card, contentIndex: index + 1,
+            })),
+            ...files.map((card, index) => ({
+              id: `${run.runId}-${history.length}-file-${index}`, type: 'fileArtifact', card, contentIndex: cards.length + index + 1,
             })),
           ],
         });

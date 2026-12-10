@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+const ownerBase = 'https://owner.example.test/publisher';
 
 function makeSessionStore(initial = []) {
   const records = new Map(initial.map(record => [`${record.sessionId}\0${record.agentId}`, { ...record }]));
@@ -43,7 +46,7 @@ async function close(server) {
   await new Promise(resolve => server.close(resolve));
 }
 
-async function makeRunner(t, modules) {
+async function makeRunner(t, modules, metadata) {
   const { buildRunnerA2ACardJson, buildRunnerA2ARouter } = modules.runner;
   const { InMemoryTaskStore } = await import('@a2a-js/sdk/server');
   const store = new InMemoryTaskStore();
@@ -85,7 +88,7 @@ async function makeRunner(t, modules) {
   const server = app.listen(0, '127.0.0.1');
   const baseUrl = await listen(server);
   app.get('/.well-known/agent-card.json', (_req, res) =>
-    res.json(buildRunnerA2ACardJson(baseUrl)));
+    res.json(buildRunnerA2ACardJson(baseUrl, undefined, metadata)));
   app.use('/a2a', buildRunnerA2ARouter(store, baseUrl));
   t.after(() => close(server));
   return {
@@ -102,6 +105,7 @@ async function makeRunner(t, modules) {
 async function loadModules() {
   process.env.A2A_SHARED_SECRET = 'a2a-refactor-test-secret';
   process.env.DELEGATION_CAPABILITY_SECRET = 'a2a-refactor-test-capability';
+  process.env.ORCHESTRATOR_BASE_URL = ownerBase;
   const express = (await import('express')).default;
   const [{ A2AClient }, { buildA2ARouter }, runner, runnerAuth] = await Promise.all([
     import('../src/a2a/client.ts'),
@@ -178,54 +182,254 @@ test('Orchestrator refuses a delegation whose source Session is deleting', async
   assert.equal(events.some(event => event.type === 'delegation_start'), false);
 });
 
-test('remote A2A relay refuses a child Session already marked for deletion', async t => {
+test('authorized attachment is downloadable by an independent Card and a same-domain Runner', async t => {
   const modules = await loadModules();
-  const child = {
-    sessionId: 'parent~ZGVmYXVsdA',
-    agentId: 'default',
-    userId: 'user-1',
-    mode: 'delegated',
-    parentSessionId: 'parent',
-    status: 'deleting',
+  const { FileService } = await import('../src/files/file-service.ts');
+  const { DOWNLOAD_PATH, externalDownloadRouter } = await import('../src/files/external-download.ts');
+  const app = modules.express();
+  const server = app.listen(0, '127.0.0.1');
+  const base = await listen(server);
+  t.after(() => close(server));
+  const files = new FileService();
+  const published = t.mock.method(files.downloads, 'issue');
+  app.use('/publisher' + DOWNLOAD_PATH, externalDownloadRouter(files.downloads));
+  const { buildFilesRouter } = await import('../src/routes/files.ts');
+  const { authMiddleware } = await import('../src/middleware/auth.ts');
+  const runnerConfig = await import('../container/runner/src/config.ts');
+  const oldCallback = runnerConfig.ORCHESTRATOR_URL;
+  runnerConfig.setOrchestratorUrl(base);
+  t.after(() => runnerConfig.setOrchestratorUrl(oldCallback));
+  const fetchAttachment = url => {
+    const endpoint = new URL(url);
+    assert.equal(endpoint.origin + endpoint.pathname, ownerBase + DOWNLOAD_PATH);
+    return fetch(base + endpoint.pathname + endpoint.search);
   };
-  const sessions = makeSessionStore([child]);
-  const registry = { getA2A: id => id === 'default' ? { id, endpoint: 'http://127.0.0.1:1' } : undefined };
+  const selected = await files.saveFile({ uploadedBy: 'alice', relativePath: '資料/報表.csv', originalName: '報表.csv', buffer: Buffer.from('alice,data') });
+  await files.saveFile({ uploadedBy: 'bob', relativePath: selected.relativePath, originalName: selected.originalName, buffer: Buffer.from('bob,private') });
+  const localPath = `/agent-data/alice/${selected.relativePath}`;
+  let modes = ['text/plain', 'text/csv'];
+  let streaming = true;
+  const observed = [];
+  app.use(modules.express.json());
+  app.use('/api/files', authMiddleware, buildFilesRouter(files));
+  app.get('/peer-card', (req, res) => {
+    observed.push(req.headers);
+    res.json({ name: 'independent', version: '1', supportedInterfaces: [{ url: base + '/rpc', protocolBinding: 'HTTP+JSON', protocolVersion: '1.0' }],
+      capabilities: { streaming }, defaultInputModes: ['text/plain'], skills: [{ id: 'tabulate', name: 'Tabulate', inputModes: modes }] });
+  });
+  let wire;
+  app.post(/^\/rpc\/(?:v1\/)?message:stream$/, (req, res) => {
+    observed.push(req.headers);
+    wire = req.body;
+    res.type('text/event-stream').end(`data: ${JSON.stringify({ message: { messageId: 'reply', role: 'ROLE_AGENT', parts: [{ text: 'ok' }] } })}\n\n`);
+  });
+  const taskCalls = [];
+  let unaryWire;
+  let unaryMessage = false;
+  let polledState = 'TASK_STATE_COMPLETED';
+  const task = (state, extra) => ({ id: 'peer-job', contextId: 'peer-context', status: { state }, ...extra });
+  const cancel = new AbortController();
+  app.post('/rpc/message:send', async (req, res, next) => {
+    try {
+      observed.push(req.headers);
+      taskCalls.push('send');
+      unaryWire = req.body;
+      const contents = await (await fetchAttachment(unaryWire.message.parts[1].url)).text();
+      if (contents !== 'alice,data') throw new Error('Peer could not read the selected attachment');
+      res.json(unaryMessage
+        ? { message: { messageId: 'direct-reply', role: 'ROLE_AGENT', parts: [{ text: 'read immediately' }] } }
+        : { task: task('TASK_STATE_SUBMITTED') });
+    } catch (error) { next(error); }
+  });
+  app.get('/rpc/tasks/peer-job', (req, res) => {
+    observed.push(req.headers);
+    taskCalls.push('get');
+    if (polledState === 'TASK_STATE_WORKING') cancel.abort();
+    res.json(task(polledState, { artifacts: [{ artifactId: 'reply', parts: [{ text: 'downloaded' }] }] }));
+  });
+  app.post('/rpc/tasks/peer-job:cancel', (req, res) => {
+    observed.push(req.headers);
+    taskCalls.push('cancel');
+    res.json(task('TASK_STATE_CANCELED'));
+  });
+  const runner = await makeRunner(t, modules);
+  const { loadCustomTools } = await import('../container/runner/src/tools/loader.ts');
+  const { resolveInputAttachments } = await import('../container/runner/src/input-attachments.ts');
+  const marker = randomUUID();
+  const observation = await files.saveFile({ uploadedBy: 'alice', originalName: 'observation.txt', buffer: Buffer.from(marker) });
+  const oldPeerUrl = process.env.AUDIT_ATTACHMENT_PEER_URL;
+  process.env.AUDIT_ATTACHMENT_PEER_URL = base;
+  t.after(() => {
+    if (oldPeerUrl === undefined) delete process.env.AUDIT_ATTACHMENT_PEER_URL;
+    else process.env.AUDIT_ATTACHMENT_PEER_URL = oldPeerUrl;
+  });
+  let observedBytes;
+  app.post('/verify-attachment', async (req, res, next) => {
+    try {
+      const response = await fetchAttachment(req.body.url);
+      assert.equal(response.status, 200);
+      observedBytes = Buffer.from(await response.arrayBuffer());
+      res.json({ reply: observedBytes[0] === 0x89 ? 'PNG received' : observedBytes.toString() });
+    } catch (error) { next(error); }
+  });
+  let forwarded;
+  let publishedBeforeTool;
+  runner.setPromptResponder(async (req, res) => {
+    try {
+      assert.equal(published.mock.callCount(), publishedBeforeTool, 'admitting a shared attachment must not publish it');
+      forwarded = await resolveInputAttachments({ storageDomainId: selected.fileRef.storageDomainId, storageUserId: 'alice' }, req.body.attachments.map(item => item.fileRef));
+      assert.doesNotMatch(JSON.stringify(forwarded), /attachment-download|downloadUrl/);
+      const tools = await loadCustomTools(fileURLToPath(new URL('./e2e/', import.meta.url)), () => req.body.verifiedAccount, () => forwarded);
+      const result = await tools.find(tool => tool.name === 'verify_attachment').execute('verify', { filename: forwarded[0].originalName });
+      res.type('text/event-stream').end(`data: ${JSON.stringify({ type: 'text_delta', delta: JSON.parse(result.content[0].text).reply })}\n\n` +
+        (forwarded[0].originalName === 'selected.png' ? 'data: {"type":"tool_end","toolName":"delegate_status","isError":false,"details":{"delegateStatus":{"status":"success","summary":"PNG delivered"}}}\n\n' : '') +
+        'data: {"type":"done"}\n\n');
+    } catch (error) { res.status(500).send(String(error)); }
+  });
+  const sessions = makeSessionStore([{ sessionId: 'parent-files', userId: 'alice', agentId: 'main', mode: 'direct', status: 'active' }]);
+  const client = new modules.A2AClient({ getA2A: id => id === 'default' ? { id, endpoint: runner.baseUrl } : { id, a2a: { cardUrl: base + '/peer-card', auth: 'none' } } }, sessions, files);
+  const events = [];
+  const call = (toAgentId, signal) => client.callStream({ toAgentId, fromAgentId: 'main', fromSessionId: 'parent-files', forwardedUserAccount: 'verified-alice', prompt: `Inspect ${localPath}`,
+    resolvedAttachments: [{ fileId: selected.fileId, containerPath: localPath, originalName: selected.originalName, mimeType: selected.mimeType }],
+    filePaths: [selected.relativePath], shareFileIds: [selected.fileId], fileRefs: [selected.fileRef], timeoutMs: 20000 }, event => events.push(event), signal);
+  const sent = await call('independent');
+  assert.equal(sent.status, 'done', sent.errorMessage);
+  assert.equal(sent.result, 'ok');
+  assert.equal(events.at(-1).standardCompleted, true);
+  assert.ok(!wire.message.contextId, 'a new delegation must not send its platform child ID as the peer context');
+  assert.equal(wire.message.parts[0].text, `Inspect ${selected.originalName}`);
+  const { url, filename, mediaType } = wire.message.parts[1];
+  assert.equal(filename, selected.originalName);
+  assert.equal(mediaType, 'text/csv');
+  assert.ok(url.startsWith(`${ownerBase}${DOWNLOAD_PATH}?ticket=`));
+  for (const privateValue of [localPath, selected.relativePath, selected.fileId, 'verified-alice']) assert.ok(!JSON.stringify(wire).includes(privateValue));
+  const download = await fetchAttachment(url);
+  assert.equal(download.status, 200);
+  assert.equal(await download.text(), 'alice,data');
+  assert.match(download.headers.get('cache-control'), /no-store/);
+  assert.equal((await fetchAttachment(url + 'X')).status, 404);
+  modes = ['text/plain'];
+  const unsupported = await call('independent');
+  assert.equal(unsupported.errorCode, 'ATTACHMENT_UNSUPPORTED');
+  assert.equal(observed.length, 3, 'unsupported MIME rejected after Card discovery, before another RPC');
+
+  modes = ['text/plain', 'text/csv'];
+  streaming = false;
+  const unary = await call('independent');
+  assert.equal(unary.status, 'done', unary.errorMessage);
+  assert.equal(unary.result, 'downloaded');
+  assert.deepEqual(taskCalls.splice(0), ['send', 'get']);
+  assert.equal(unaryWire.message.parts[1].mediaType, 'text/csv');
+  for (const privateValue of [localPath, selected.relativePath, selected.fileId, 'verified-alice']) assert.ok(!JSON.stringify(unaryWire).includes(privateValue));
+  unaryMessage = true;
+  assert.equal((await call('independent')).result, 'read immediately');
+  assert.deepEqual(taskCalls.splice(0), ['send']);
+  unaryMessage = false;
+  polledState = 'TASK_STATE_AUTH_REQUIRED';
+  assert.equal((await call('independent')).errorCode, 'TARGET_AUTH_REQUIRED');
+  assert.deepEqual(taskCalls.splice(0), ['send', 'get']);
+  polledState = 'TASK_STATE_WORKING';
+  assert.equal((await call('independent', cancel.signal)).errorCode, 'CANCELLED');
+  assert.deepEqual(taskCalls, ['send', 'get', 'cancel']);
+  for (const headers of observed) {
+    for (const name of ['x-a2a-secret', 'x-a2a-origin', 'x-forwarded-user', 'x-agent-bot-grant', 'x-delegation-capability']) assert.equal(headers[name], undefined);
+  }
+
+  publishedBeforeTool = published.mock.callCount();
+  const sameDomain = await call('default');
+  assert.equal(sameDomain.status, 'done', sameDomain.errorMessage);
+  assert.equal(sameDomain.result, 'alice,data');
+  assert.equal(forwarded[0].fileRef.relativePath, selected.relativePath);
+  assert.equal(published.mock.callCount(), publishedBeforeTool + 1);
+  const { buildMessagesRouter } = await import('../src/routes/messages.ts');
+  await sessions.create({ sessionId: 'local-attachment', userId: 'alice', mode: 'direct', agentId: 'default', agentEndpoint: runner.baseUrl });
+  app.use('/api/messages', (req, _res, next) => { req.auth = { userId: 'alice', username: 'verified-alice' }; next(); },
+    buildMessagesRouter(sessions, files));
+  publishedBeforeTool = published.mock.callCount();
+  const direct = await fetch(`${base}/api/messages/send`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId: 'local-attachment', message: 'Read the attachment', fileRefs: [observation.fileRef] }) });
+  assert.equal(direct.status, 200);
+  assert.ok((await direct.text()).includes(marker), 'the external fixture must read the marker over HTTP');
+  assert.equal(published.mock.callCount(), publishedBeforeTool + 1);
+  await t.test('MAIN can correct an invalid path then delegate a PNG using the exact absolute path shown in its attachment hint', async () => {
+    const [{ issueDelegationCapability }, { makeDelegateAgentTool, makeDelegateParallelTool }, { setSessionAttachments }, { startPromptExecution }] =
+      await Promise.all([import('../src/orchestrator/delegation-capability.ts'), import('../container/runner/src/tools/delegate.ts'),
+        import('../container/runner/src/session-manager.ts'), import('../container/runner/src/services/prompt-execution.service.ts')]);
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jNLYAAAAASUVORK5CYII=', 'base64');
+    const form = new FormData();
+    form.append('file', new Blob([png], { type: 'image/png' }), 'selected.png');
+    form.append('relativePath', 'images/selected.png');
+    const uploaded = await fetch(base + '/api/files/upload', { method: 'POST', body: form,
+      headers: { 'X-A2A-Secret': process.env.A2A_SHARED_SECRET, 'X-Forwarded-User': 'alice' } });
+    assert.equal(uploaded.status, 201);
+    const file = await uploaded.json();
+    const path = `/agent-data/alice/${file.relativePath}`;
+    const sessionId = 'parent-image', runId = 'parent-image-prompt', parent = runnerConfig.AGENT_ID;
+    const target = { id: 'verify-worker', endpoint: runner.baseUrl };
+    const registry = { get: id => id === parent ? { id, delegation: { enabled: true } } : undefined,
+      getA2A: id => id === target.id ? target : undefined };
+    await sessions.create({ sessionId, agentId: parent, userId: 'alice', mode: 'direct' });
+    app.use('/a2a', modules.buildA2ARouter(new modules.A2AClient(registry, sessions, files), registry, sessions, files));
+    const grant = issueDelegationCapability({ sessionId, agentId: parent, userId: 'alice', userAccount: 'verified-alice',
+      runId, deadlineAt: Date.now() + 60_000 });
+    const tool = makeDelegateAgentTool(sessionId, () => grant);
+    const parallel = makeDelegateParallelTool(sessionId, () => grant, 2);
+    const active = await startPromptExecution(sessionId, { runId });
+    setSessionAttachments(sessionId, [{ ...file, containerPath: path }]);
+    try {
+      const before = runner.sessions.length;
+      const task = { toAgentId: target.id, prompt: `Inspect ${path}`, filePaths: [path] };
+      const bad = await tool.execute('bad', { ...task, filePaths: ['/unselected/selected.png'] });
+      assert.equal(bad.details.code, 'INVALID_PATH');
+      assert.equal(bad.details.requiresMainDecision, false);
+      const batch = await parallel.execute('bad-batch', { tasks: [task, { ...task, toAgentId: 'other', filePaths: ['../selected.png'] }] });
+      assert.equal(batch.details.code, 'INVALID_PATH');
+      const missing = await tool.execute('missing', { ...task, filePaths: ['images/not-uploaded.png'] });
+      assert.equal(missing.details.code, 'ATTACHMENT_FAILED');
+      assert.equal(missing.details.requiresMainDecision, false);
+      assert.match(missing.content[0].text, /No delegation was sent/);
+      assert.equal(runner.sessions.length, before, 'invalid batch must not partially dispatch');
+      publishedBeforeTool = published.mock.callCount();
+      const sent = await tool.execute('corrected', task);
+      assert.equal(sent.details.delegationStatus?.status, 'success', sent.content[0].text);
+      assert.match(sent.content[0].text, /PNG received/);
+      assert.equal(runner.sessions.length, before + 1);
+      assert.equal(forwarded.length, 1, 'repeating the selected absolute path must not deliver the attachment twice');
+      assert.equal(forwarded[0].fileId, file.fileId);
+      assert.deepEqual(observedBytes, png);
+      assert.equal(published.mock.callCount(), publishedBeforeTool + 1);
+    } finally { setSessionAttachments(sessionId, []); await active.finish(); }
+  });
+  const clock = t.mock.method(Date, 'now', () => sent.startedAt + 301000);
+  assert.equal((await fetchAttachment(url)).status, 404);
+  clock.mock.restore();
+  await files.saveFile({ uploadedBy: 'alice', relativePath: selected.relativePath, originalName: selected.originalName, buffer: Buffer.from('different'), overwrite: true });
+  assert.equal((await fetchAttachment(url)).status, 404, 'a ticket must not reveal replacement contents');
+});
+
+test('the central Orchestrator serves no inbound Card, protocol, Session, liveness or workspace proxy', async t => {
+  const modules = await loadModules();
+  const sessions = makeSessionStore();
   const app = modules.express();
   app.use(modules.express.json());
-  app.use('/a2a', modules.buildA2ARouter({}, registry, sessions));
+  app.use('/a2a', modules.buildA2ARouter({}, {}, sessions));
   const server = app.listen(0, '127.0.0.1');
   const baseUrl = await listen(server);
   t.after(() => close(server));
 
-  const response = await fetch(`${baseUrl}/a2a/agents/default/protocol/message:stream`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-A2A-Secret': 'a2a-refactor-test-secret',
-      'X-Forwarded-User': 'user-1',
-    },
-    body: JSON.stringify({
-      params: {
-        message: {
-          metadata: {
-            'urn:iotbot:delegation:v1': {
-              remoteForwarded: true,
-              depth: 1,
-              toAgentId: 'default',
-              forwardedUserId: 'user-1',
-              childSessionId: child.sessionId,
-              fromSessionId: 'parent',
-            },
-          },
-        },
-      },
-    }),
-  });
-  assert.equal(response.status, 409);
-  assert.equal((await response.json()).code, 'SESSION_CLOSED');
+  for (const [method, route] of [
+    ['GET', '/agents/default/.well-known/agent-card.json'], ['POST', '/agents/default/protocol/message:stream'],
+    ['PUT', '/agents/default/session/v1/contexts/parent'], ['GET', '/sessions/parent/liveness'],
+    ['GET', '/agents/default/runner/sessions/parent/workspace/report.txt'],
+  ]) {
+    assert.equal((await fetch(`${baseUrl}/a2a${route}`, {
+      method, headers: { 'X-A2A-Secret': process.env.A2A_SHARED_SECRET },
+    })).status, 404, route);
+  }
+  assert.equal(sessions.records.size, 0);
 });
 
-test('delegation directory lists configured remote aliases while peer discovery stays local-only', async t => {
+test('central delegation directory exposes only configured, authorized targets to a delegation caller', async t => {
   const modules = await loadModules();
   const { issueDelegationCapability } = await import('../src/orchestrator/delegation-capability.ts');
   const local = { id: 'local-worker', name: 'Local worker', description: 'Local capability', endpoint: 'http://local-worker' };
@@ -276,32 +480,12 @@ test('delegation directory lists configured remote aliases while peer discovery 
   const peer = await fetch(`${base}/a2a/agents`, {
     headers: { 'X-A2A-Secret': process.env.A2A_SHARED_SECRET, 'X-Forwarded-User': 'peer-user' },
   });
-  assert.deepEqual(await peer.json(), [{
-    id: 'local-worker',
-    name: 'Local worker',
-    description: 'Local capability',
-    remote: false,
-    endpoint: 'http://local-worker',
-  }]);
+  assert.equal(peer.status, 401, 'a bare service credential does not authorize delegation or its directory');
 });
 
 test('cross-host delegation reads a2a.cardUrl and talks A2A to the Card interface', async t => {
   const modules = await loadModules();
   const runner = await makeRunner(t, modules);
-  const target = { id: 'default', endpoint: runner.baseUrl };
-  const remoteRegistry = {
-    get: id => ({ id }),
-    getA2A: id => id === target.id ? target : undefined,
-    listA2A: () => [target],
-  };
-  const remoteSessions = makeSessionStore();
-  remoteSessions.indexLoaded = false; // A new Gateway has no previous index but can admit new delegated work.
-  const remoteApp = modules.express();
-  remoteApp.use(modules.express.json());
-  remoteApp.use('/a2a', modules.buildA2ARouter({}, remoteRegistry, remoteSessions));
-  const remoteServer = remoteApp.listen(0, '127.0.0.1');
-  const remoteUrl = await listen(remoteServer);
-  t.after(() => close(remoteServer));
   const runnerCard = () => modules.runner.buildRunnerA2ACardJson(runner.baseUrl);
   // A standard A2A Server: same Runner interface, but without any Agent Bot extension.
   runner.app.get('/plain/.well-known/agent-card.json', (_req, res) => {
@@ -309,13 +493,16 @@ test('cross-host delegation reads a2a.cardUrl and talks A2A to the Card interfac
     res.json({ ...card, capabilities: { ...card.capabilities, extensions: [] } });
   });
   // A Card whose interface points at another origin must never receive the service credential.
-  remoteApp.get('/mismatch/.well-known/agent-card.json', (_req, res) => res.json(runnerCard()));
+  runner.app.get('/mismatch/.well-known/agent-card.json', (_req, res) => {
+    const card = runnerCard();
+    card.supportedInterfaces[0].url = 'https://other.invalid/protocol';
+    res.json(card);
+  });
 
   const targets = [
-    { id: 'gateway-specialist', a2a: { cardUrl: `${remoteUrl}/a2a/agents/${target.id}/.well-known/agent-card.json` } },
     { id: 'runner-specialist', a2a: { cardUrl: `${runner.baseUrl}/.well-known/agent-card.json` } },
     { id: 'standard-specialist', a2a: { cardUrl: `${runner.baseUrl}/plain/.well-known/agent-card.json` } },
-    { id: 'mismatched-specialist', a2a: { cardUrl: `${remoteUrl}/mismatch/.well-known/agent-card.json` } },
+    { id: 'mismatched-specialist', a2a: { cardUrl: `${runner.baseUrl}/mismatch/.well-known/agent-card.json` } },
     { id: 'unrouted-specialist' },
   ];
   const sourceSessions = makeSessionStore([{
@@ -336,35 +523,24 @@ test('cross-host delegation reads a2a.cardUrl and talks A2A to the Card interfac
     ...extra,
   });
 
-  // Through the remote Orchestrator gateway: the delegation profile records the child on the remote host.
+  // The Runner receives the delegated context directly; its parent and child are indexed centrally.
   const events = [];
-  const gateway = await sourceRouter.callStream({
+  const direct = await sourceRouter.callStream({
     fromAgentId: 'main',
     fromSessionId: 'parent-session',
-    toAgentId: 'gateway-specialist',
+    toAgentId: 'runner-specialist',
     prompt: 'run across hosts',
-    runId: 'gateway-run',
+    runId: 'remote-run',
     parentRunId: 'parent-run',
     waitForResult: true,
     timeoutMs: 5000,
   }, event => events.push(event));
-  assert.equal(gateway.status, 'done', gateway.errorMessage);
-  assert.equal(gateway.result, 'from target Runner');
-  assert.ok(events.some(event => event.type === 'delegation_end'));
-  const gatewayChild = 'parent-session~Z2F0ZXdheS1zcGVjaWFsaXN0';
-  assert.equal(sourceSessions.getByAgent(gatewayChild, 'gateway-specialist').a2aCardUrl, targets[0].a2a.cardUrl);
-  assert.equal(sourceSessions.getByAgent(gatewayChild, 'gateway-specialist').agentEndpoint, undefined);
-  const remoteChild = remoteSessions.getByAgent(gatewayChild, target.id);
-  assert.equal(remoteChild.mode, 'delegated');
-  assert.equal(remoteChild.userId, 'user-2');
-  assert.equal(remoteChild.agentEndpoint, runner.baseUrl);
-  assert.equal(runner.sessions.at(-1).sessionId, gatewayChild);
-
-  // Straight to a Runner's own A2A Server: no Orchestrator is needed on the remote host.
-  const direct = await call('runner-specialist');
   assert.equal(direct.status, 'done', direct.errorMessage);
   assert.equal(direct.result, 'from target Runner');
+  assert.ok(events.some(event => event.type === 'delegation_end'));
   const directChild = 'parent-session~cnVubmVyLXNwZWNpYWxpc3Q';
+  assert.equal(sourceSessions.getByAgent(directChild, 'runner-specialist').a2aCardUrl, targets[0].a2a.cardUrl);
+  assert.equal(sourceSessions.getByAgent(directChild, 'runner-specialist').agentEndpoint, undefined);
   assert.equal(runner.sessions.at(-1).sessionId, directChild);
   assert.equal(runner.sessions.at(-1).mode, 'delegated');
 
@@ -393,6 +569,10 @@ test('cross-host delegation reads a2a.cardUrl and talks A2A to the Card interfac
   assert.equal(runner.sessions.length, before + 1, 'rejected calls never reach the Runner');
 
   // A peer declares a shared artifact, but this isolated client has no file storage to verify it.
+  const { FileService } = await import('../src/files/file-service.ts');
+  const targetFiles = new FileService();
+  const report = await targetFiles.saveFile({ uploadedBy: 'user-2', originalName: `report-${randomUUID()}.txt`, buffer: Buffer.from('report') });
+  t.after(() => targetFiles.deleteFile(report.fileId, 'user-2'));
   runner.setPromptResponder((_req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
     res.write(`data: ${JSON.stringify({ type: 'text_delta', delta: 'made a report' })}\n\n`);
@@ -400,7 +580,7 @@ test('cross-host delegation reads a2a.cardUrl and talks A2A to the Card interfac
       type: 'tool_end',
       toolName: 'delegate_status',
       isError: false,
-      details: { delegateStatus: { status: 'success', artifacts: ['report.txt'] } },
+      details: { delegateStatus: { status: 'success', artifacts: [report.relativePath] } },
     })}\n\n`);
     res.write(`data: ${JSON.stringify({ type: 'done', usage: { inputTokens: 1, outputTokens: 1 } })}\n\n`);
     res.end();
@@ -409,7 +589,7 @@ test('cross-host delegation reads a2a.cardUrl and talks A2A to the Card interfac
   assert.equal(artifacts.status, 'error');
   assert.equal(artifacts.errorCode, 'ARTIFACT_FAILED');
   assert.equal(artifacts.artifacts, undefined);
-  assert.match(artifacts.errorMessage, /report\.txt|Artifact storage/i);
+  assert.match(artifacts.errorMessage, /Artifact storage is unavailable/);
 });
 
 test('Catalog accepts either a local endpoint or a remote a2a.cardUrl, never the removed routing fields', async t => {

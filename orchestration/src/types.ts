@@ -25,6 +25,7 @@ export interface AgentCardProviderConfig {
 }
 
 export interface AgentA2AConfig {
+  auth?: 'none';
   cardUrl?: string;
   version?: string;
   provider?: AgentCardProviderConfig;
@@ -81,6 +82,8 @@ export interface AgentDefinition {
 export type SessionStatus = 'creating' | 'active' | 'idle' | 'archived' | 'deleting';
 
 export interface SessionA2ABinding {
+  /** Central catalog policy for direct managed Runs. Admission also checks the current policy. */
+  delegationEnabled?: true;
   /** Optional read-only runtime view, pinned when the context is created. */
   observationVersion?: 1;
   /** Scoped cleanup of a delegated context; direct contexts omit this field. */
@@ -92,6 +95,13 @@ export interface SessionA2ABinding {
   managementUrl: string;
   contextId: string;
   agentId: string;
+}
+
+export interface StandardA2ABinding {
+  profile: 'standard';
+  cardUrl: string;
+  interfaceUrl: string;
+  anonymous: boolean;
 }
 
 /** Pending cleanup of a session tree; kept on the deleted root until every Runner and remote node confirms. */
@@ -127,22 +137,22 @@ export interface SessionRecord {
   agentEndpoint?: string;
   /**
    * 遠端代理人的 Agent Card URL（跨主機 Session 與跨主機委派子記錄）。
-   * 遠端委派以 `a2aCleanup` 保存已驗證的刪除介面；不支援時保留待清理狀態。
+   * 受管委派以 `a2aCleanup` 保存已驗證的刪除介面；標準 A2A 僅管理本平台的記錄。
    */
   a2aCardUrl?: string;
+  a2aPublicPeer?: boolean;
+  /** The delegated peer negotiated standard A2A without managed remote cleanup. */
+  standardPeer?: true;
+  /** Only a context returned by this peer may be used for subsequent delegations. */
+  standardPeerContext?: { interfaceUrl: string; contextId: string };
   /** Pinned remote endpoints and context; never re-resolved from a changed Catalog for an existing Session. */
-  a2a?: SessionA2ABinding;
+  a2a?: SessionA2ABinding | StandardA2ABinding;
   /** Pinned remote deletion capability; does not change delegated chat/history routing. */
   a2aCleanup?: SessionA2ABinding;
-  /** Target-side admission index for a managed remote context, not a second user-facing Session. */
+  /** Internal execution record; never listed as a user conversation. */
   executionContext?: boolean;
   /** Locally managed voice source; it has no separate Runner to delete. */
   voiceContext?: boolean;
-  /**
-   * 跨主機委派子 Session：發起委派的來源 Orchestrator。
-   * 閒置清理前向它確認父 Session 是否仍存在。
-   */
-  originOrchestrator?: string;
   /** 刪除清理進度（只記錄在被刪除的根記錄上）。 */
   deletion?: SessionDeletion;
 }
@@ -342,14 +352,10 @@ export interface A2ARequest {
   fromAgentId: string;
   /** 來源代理人的父 Session ID。 */
   fromSessionId: string;
-  /** 由來源 Orchestrator 建立並沿跨主機路由固定傳遞的子 Session ID。 */
+  /** 由中央協調者建立，傳給目標 Runner 的子 Session ID。 */
   childSessionId?: string;
   /** 父 Session 的 Agent ID。 */
   parentAgentId?: string;
-  /** 跨主機只允許轉送一次，接收端不得再次轉送。 */
-  remoteForwarded?: boolean;
-  /** 跨主機轉送時，來源 Orchestrator 的 base URL（由已驗證的 X-A2A-Origin 取得）。 */
-  originOrchestrator?: string;
   /** 目標代理人 ID */
   toAgentId: string;
   /** 任務提示 */
@@ -363,7 +369,7 @@ export interface A2ARequest {
   forwardedUserAccount?: string;
   /**
    * 委派時要同步給目標代理人的附件 fileId 陣列（Pi 端的 localFileId）。
-   * 本機目標由 A2AClient 解析成容器路徑後帶入；跨主機目標帶附件會回 ATTACHMENT_UNSUPPORTED。
+   * 准入端依已驗證的使用者解析；只在同域傳參照，標準 A2A 則傳 URL Part。
    */
   shareFileIds?: string[];
   /**

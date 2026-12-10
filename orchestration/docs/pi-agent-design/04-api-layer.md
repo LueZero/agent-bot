@@ -9,11 +9,11 @@
 
 ## 教材對照
 
-[教材第 04 章](https://github.com/alejandrobalderas/claude-code-from-source/blob/a6d5e452a8e0dd925c22c407c84611b1994562eb/book/ch04-api-layer.md)：教材比較 Provider 封裝、串流看門狗及穩定提示前綴。本平台採 Pi ModelRegistry／Provider，外加期限、閒置監控與有限重試；沒有據此完成跨 Provider 的統一 Prompt Cache 策略。
+[教材第 04 章](https://github.com/alejandrobalderas/claude-code-from-source/blob/a6d5e452a8e0dd925c22c407c84611b1994562eb/book/ch04-api-layer.md)：教材比較 Provider 封裝、串流看門狗及穩定提示前綴。本平台採 Pi ModelRuntime／Provider，外加期限、閒置監控與有限重試；沒有據此完成跨 Provider 的統一 Prompt Cache 策略。
 
 ## pi 框架提供什麼
 
-- `AuthStorage`／`ModelRegistry`：管理 Provider 登入與模型定義。
+- `ModelRuntime`：管理 Provider 登入、模型定義與請求認證。
 - 相容 OpenAI 的 completion 模型，可指定 `baseUrl` 連地端伺服器。
 - `SettingsManager`：模型請求逾時與重試次數。
 - 事件：`before_provider_request`、訊息更新、工具、壓縮、用量等，平台可訂閱。
@@ -23,7 +23,7 @@
 ### 模型設定
 
 - `agent.json` 定義 `provider`、`model`、`baseUrl`、`apiKey`、`contextWindow`、`maxTokens`、`temperature`、`topP`。
-- [`model-loader.ts`](../../container/runner/src/model-loader.ts) 使用 pi 的 `AuthStorage`／`ModelRegistry`；有 `baseUrl` 時直接建立相容 OpenAI 的模型。
+- [`model-loader.ts`](../../container/runner/src/model-loader.ts) 從 `ModelRuntime.getModel()` 選取模型；有 `baseUrl` 時先在該 runtime 註冊相容 OpenAI 的 provider。
 - 地端模型的有效 context 取 `agent.json` 宣告值與模型伺服器實際載入值的較小者（細節見 [模型容量](17-performance.md)）。
 
 ### 逾時政策（`agents/runtime-policy.json`）
@@ -42,6 +42,12 @@
 - 重試時送出 `model_retry` 事件，前端顯示「模型重試 N/M」。
 - 委派遇到目標忙碌或傳輸結果不明時，不自動重送，避免重複副作用。
 - 同步 prompt、SSE prompt、自動與手動壓縮共用同一套期限與監控。
+
+### Run 結果與計量
+
+- Pi 1.8 的 `agent_end` 可在同一個 Prompt 出現多次；Runner 等 `prompt()` 結束並保存 Run 結果，不以單次事件或 Token 數判定成功。Runner 仍會區分模型錯誤及沒有可顯示回覆。
+- Prompt Run 用量累加 `message_end` 的模型及工具結果用量、壓縮結果及 SDK 獨立用量事件，不重複讀取 `agent_end` 的訊息快照。此計量不是目前 Context 大小，也未改動既有本機 Session 的歷史用量儲存規則。
+- 本機 Run 的 `STOP_UNCONFIRMED` 只代表串流收束但取消尚未確認；不將它持久化成最終失敗，後續以同一 Run ID 向 Runner 核對。
 
 ### 除錯紀錄
 

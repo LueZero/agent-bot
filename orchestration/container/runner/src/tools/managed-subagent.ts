@@ -5,6 +5,10 @@ import { getPromptExecution } from '../services/prompt-execution.service.js';
 import { SESSIONS_DIR } from '../config.js';
 import { agentLog } from '../logger.js';
 
+function isNonNegative(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
 export function managedSubagentTool(tool: ToolDefinition, sessionId: string, maxParallel: number, delegated = true): ToolDefinition {
   return {
     ...tool,
@@ -57,6 +61,25 @@ export function managedSubagentTool(tool: ToolDefinition, sessionId: string, max
         sessionDir: path.join(SESSIONS_DIR, sessionId, 'subagent-runs', execution.record.runId),
       }, signal, update, pluginContext);
       agentLog('INFO', sessionId, `subagent:end parentRunId=${execution.record.runId} toolCallId=${callId}`);
+      const details = result.details;
+      if (result.usage || !details || typeof details !== 'object' || !('totalChildUsage' in details)
+        || details.totalChildUsage === undefined) return result;
+      const childUsage = details.totalChildUsage;
+      if (childUsage && typeof childUsage === 'object'
+        && 'input' in childUsage && isNonNegative(childUsage.input)
+        && 'output' in childUsage && isNonNegative(childUsage.output)
+        && 'cacheRead' in childUsage && isNonNegative(childUsage.cacheRead)
+        && 'cacheWrite' in childUsage && isNonNegative(childUsage.cacheWrite)
+        && 'cost' in childUsage && isNonNegative(childUsage.cost)) {
+        const { input, output, cacheRead, cacheWrite, cost } = childUsage;
+        const totalTokens = input + output + cacheRead + cacheWrite;
+        if ((totalTokens || cost) && Number.isFinite(totalTokens)) {
+          return { ...result, usage: { input, output, cacheRead, cacheWrite, totalTokens,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: cost } } };
+        }
+        if (!totalTokens && !cost) return result;
+      }
+      agentLog('WARN', sessionId, `subagent:invalid_usage toolCallId=${callId}`);
       return result;
     },
   };

@@ -2,7 +2,7 @@
 
 Browser components in `src/vendor/pi-web/chat` are derived from [agegr/pi-web](https://github.com/agegr/pi-web), v0.20.0, commit `ef517d7c86c6f2fbc66a901d6ff2f2215f905116`, MIT, Copyright (c) 2026 agegr. The complete upstream license is preserved at `src/vendor/pi-web/chat/LICENSE`; original file hashes are in `UPSTREAM.json` alongside it. Local adaptations are reproducible through `tools/import-pi-chat.cjs`. Public assets under `public/pi-chat` retain the upstream asset license files.
 
-`json-parse.js` is copied from `@earendil-works/pi-ai` 0.79.10, `dist/utils/json-parse.js`, Copyright (c) 2026 Earendil Inc., with its source-map reference omitted. Its MIT license follows:
+`json-parse.js` is copied from `@earendil-works/pi-ai` 1.9.0, `dist/utils/json-parse.js`, Copyright (c) 2026 Earendil Inc., with its source-map reference omitted. Its MIT license follows:
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

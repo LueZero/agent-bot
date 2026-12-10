@@ -109,7 +109,9 @@ test('Runner A2A Server owns delegated Tasks and refuses a second delegation hop
   assert.deepEqual(configuredCard.skills.map(skill => skill.id), ['reference-search', 'summary']);
   assert.deepEqual(configuredCard.skills[0].tags, ['research', 'references']);
   assert.deepEqual(configuredCard.skills[0].inputModes, ['text/plain']);
-  assert.deepEqual(configuredCard.skills[1].inputModes, ['text/plain']);
+  assert.deepEqual(configuredCard.skills[1].inputModes, descriptiveCard.defaultInputModes);
+  assert.ok(descriptiveCard.defaultInputModes.includes('application/pdf'));
+  assert.deepEqual(card.defaultInputModes, ['text/plain'], 'a text-only skill must not advertise file modes it does not accept');
   assert.deepEqual(configuredCard.skills[1].securityRequirements, [{ schemes: { runnerService: {} } }]);
   const client = await new ClientFactory({
     transports: [new RestTransportFactory()],

@@ -29,11 +29,14 @@ export function rewriteArtifactCards(text: string, _req: A2ARequest, artifacts: 
     } catch { return block; }
   });
 }
+export function artifactCard(file: DelegationArtifact): string {
+  return '```file-card\n' + JSON.stringify({
+    name: file.originalName, relativePath: file.sourcePath, mimeType: file.mimeType,
+    sizeBytes: file.sizeBytes, downloadPath: '/api/files/' + file.fileId,
+  }) + '\n```';
+}
 export function artifactHandoff(_req: A2ARequest, artifacts: DelegationArtifact[]): string {
   if (!artifacts.length) return '';
-  return '\n\n[Delivered artifacts]\n' + artifacts.map(file =>
-    file.originalName + ': path=' + file.containerPath + '; sha256=' + file.sha256 + '\n```file-card\n' + JSON.stringify({
-      name: file.originalName, relativePath: file.sourcePath, mimeType: file.mimeType,
-      sizeBytes: file.sizeBytes, downloadPath: '/api/files/' + file.fileId,
-    }) + '\n```').join('\n');
+  return '\n\n[Delivered artifacts]\nUse the returned file cards to present the files. For file tools, use relativePath from the card.\n'
+    + artifacts.map(file => file.originalName + ': sha256=' + file.sha256 + '\n' + artifactCard(file)).join('\n');
 }

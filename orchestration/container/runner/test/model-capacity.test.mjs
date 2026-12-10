@@ -46,7 +46,7 @@ function failingStream(errorMessage) {
 const piRetryable = message => !isContextOverflow(message, 32768) && /overloaded/i.test(message.errorMessage);
 
 test('shared KV exhaustion becomes a delayed retryable overload; real overflow stays an overflow', async () => {
-  const wrapped = withSharedContextBackoff(async (_m, _c, o) => failingStream(o.text), { minDelayMs: 30, maxDelayMs: 31 });
+  const wrapped = withSharedContextBackoff((_m, _c, o) => failingStream(o.text), { minDelayMs: 30, maxDelayMs: 31 });
   const started = Date.now();
   const contention = await wrapped({}, {}, { text: 'Context size has been exceeded.' });
   const events = [];
@@ -62,7 +62,7 @@ test('shared KV exhaustion becomes a delayed retryable overload; real overflow s
 });
 
 test('abort cancels the capacity backoff wait', async () => {
-  const wrapped = withSharedContextBackoff(async (_m, _c, o) => failingStream('Context size has been exceeded.'), { minDelayMs: 60_000, maxDelayMs: 60_001 });
+  const wrapped = withSharedContextBackoff(() => failingStream('Context size has been exceeded.'), { minDelayMs: 60_000, maxDelayMs: 60_001 });
   const controller = new AbortController();
   const started = Date.now();
   const stream = await wrapped({}, {}, { signal: controller.signal });

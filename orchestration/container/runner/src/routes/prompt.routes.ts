@@ -12,10 +12,11 @@ import express from 'express';
 import { observeUserControl } from '../services/session-observation.service.js';
 import { cleanupSessionResources } from '@earendil-works/pi-ai';
 import type { AgentSessionEvent } from '@earendil-works/pi-coding-agent';
-import { calculateContextTokens, estimateTokens } from '@earendil-works/pi-coding-agent';
+import { calculateContextTokens } from '@earendil-works/pi-coding-agent';
 
 import { AGENT_ID, FILE_ROOT, STORAGE_DOMAIN_ID } from '../config.js';
-import { assertStorageRoot, resolveFileReferences, StorageError } from '../shared-storage.js';
+import { assertStorageRoot, StorageError } from '../shared-storage.js';
+import { resolveInputAttachments, type ToolAttachment } from '../input-attachments.js';
 import { ExecutionFailure, heartbeatMs, waitForStop } from '../utils/execution-policy.js';
 import { agentLog } from '../logger.js';
 import type { AgentConfig } from '../agent-config.js';
@@ -32,8 +33,8 @@ import {
 } from '../session-manager.js';
 import { promptProcessingLock, promptAborters } from '../services/prompt-lock.service.js';
 import { startPromptExecution, getPromptExecution, RUN_ID_PATTERN, type PromptExecution } from '../services/prompt-execution.service.js';
-import { handleEvent } from '../controllers/prompt.controller.js';
-import { sumUsage, appendAttachmentHint } from '../utils/content.js';
+import { handleEvent, type PromptModelError } from '../controllers/prompt.controller.js';
+import { emptyRunUsage, appendAttachmentHint } from '../utils/content.js';
 import { beginDelegationTurn } from '../tools/delegate.js';
 import { emptyFinalFailure } from '../response-policy/response-finalizer.js';
 import { loadSessionActivity } from '../services/session-activity.service.js';
@@ -45,6 +46,7 @@ import {
   activeLeafId,
   checkPromptCapacity,
   contextExceededMessage,
+  estimateConversationTokens,
   estimateFixedOverhead,
   isFinalContextOverflow,
   rollbackFailedTurn,
@@ -96,14 +98,13 @@ function rollbackOverflowedTurn(entry: SessionEntry, agentConfig: AgentConfig, s
  *
  * overhead 優先用 entry.toolsAndSysOverhead（從實際 provider prompt usage 反推），
  * 首次（尚無 overhead 紀錄）才 fallback 到 system prompt＋tool definitions 的估算。
- * tool definitions 本身不在 session.messages 中，但每次 LLM call 都會送入，
- * 不計入會讓估算比實際低 5000+ tokens。
+ * 1.8 的 system 訊息可包含工具宣告；固定開銷已另計，不重複估算。
  */
 function estimatePostCompactionTokens(session: any, entry?: SessionEntry): number | undefined {
   try {
     const msgs: any[] = session.messages ?? [];
     if (msgs.length === 0) return undefined;
-    const msgTokens = msgs.reduce((acc: number, m: any) => acc + estimateTokens(m), 0);
+    const msgTokens = estimateConversationTokens(msgs);
     const overhead = entry?.toolsAndSysOverhead ?? estimateFixedOverhead(session);
     return msgTokens + overhead;
   } catch { return undefined; }
@@ -162,7 +163,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
 
     const { message } = req.body as { message: string };
     let attachments;
-    try { attachments = await resolveFileReferences(FILE_ROOT, STORAGE_DOMAIN_ID, { storageDomainId: STORAGE_DOMAIN_ID, storageUserId: entry.storageUserId ?? entry.userId }, (req.body.attachments ?? []).map((file: any) => file.fileRef)); }
+    try { attachments = await resolveInputAttachments({ storageDomainId: STORAGE_DOMAIN_ID, storageUserId: entry.storageUserId ?? entry.userId }, (req.body.attachments ?? []).map((file: ToolAttachment) => file.fileRef)); }
     catch (error: any) { return res.status(error.status ?? 400).json({ error: error.message, code: error.code ?? 'ATTACHMENT_FAILED' }); }
     if (!message) return res.status(400).json({ error: 'message required' });
 
@@ -192,8 +193,8 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
     };
     const toolNames = new Map<string, string>();
     const turnIdx   = { v: 0 };
-    const usageRef  = { v: sumUsage([]) };
-    const errorRef  = { v: undefined as any };
+    const usage = emptyRunUsage();
+    const errorRef: { v?: PromptModelError } = {};
     const runId = execution.record.runId;
     // 追蹤本輪是否發生過壓縮，壓縮後的估算 context 大小
     // 用於 done 事件的 contextInputTokens（threshold 壓縮後 lastAsst.usage 是壓縮前的舊值）
@@ -244,7 +245,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
         return;
       }
 
-      handleEvent(event, sessionId, turnIdx, toolNames, usageRef, errorRef, send, runId);
+      handleEvent(event, sessionId, turnIdx, toolNames, usage, errorRef, send, runId);
     });
 
     setSessionAttachments(sessionId, attachments);
@@ -275,7 +276,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
       } else if (errorRef.v && entry.promptRun?.abortReason) {
         const run = entry.promptRun;
         send({
-          type: 'done', sessionId, agentId: AGENT_ID, usage: usageRef.v, paused: true,
+          type: 'done', sessionId, agentId: AGENT_ID, usage, paused: true,
           taskBudget: {
             mode: run.taskMode,
             turns: run.turnCount,
@@ -348,9 +349,9 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
         } : {};
         if (wasTruncated) {
           agentLog('WARN', sessionId, `response:truncated contextFill=${contextInputTokens ?? '?'}/${contextWindow ?? '?'} — output limit or context headroom may have been reached`);
-          send({ type: 'done', sessionId, agentId: AGENT_ID, usage: usageRef.v, contextInputTokens, contextWindow, truncated: true, ...budgetInfo });
+          send({ type: 'done', sessionId, agentId: AGENT_ID, usage, contextInputTokens, contextWindow, truncated: true, ...budgetInfo });
         } else {
-          send({ type: 'done', sessionId, agentId: AGENT_ID, usage: usageRef.v, contextInputTokens, contextWindow, ...budgetInfo });
+          send({ type: 'done', sessionId, agentId: AGENT_ID, usage, contextInputTokens, contextWindow, ...budgetInfo });
         }
       }
     } catch (err: any) {
@@ -361,6 +362,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
     } finally {
       finished = true;
       clearInterval(heartbeat);
+      setSessionAttachments(sessionId, []);
       if (execution.abortReason) {
         terminalEvent = {
           type: 'error',
@@ -395,7 +397,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
 
     const { message } = req.body as { message: string };
     let attachments;
-    try { attachments = await resolveFileReferences(FILE_ROOT, STORAGE_DOMAIN_ID, { storageDomainId: STORAGE_DOMAIN_ID, storageUserId: entry.storageUserId ?? entry.userId }, (req.body.attachments ?? []).map((file: any) => file.fileRef)); }
+    try { attachments = await resolveInputAttachments({ storageDomainId: STORAGE_DOMAIN_ID, storageUserId: entry.storageUserId ?? entry.userId }, (req.body.attachments ?? []).map((file: ToolAttachment) => file.fileRef)); }
     catch (error: any) { return res.status(error.status ?? 400).json({ error: error.message, code: error.code ?? 'ATTACHMENT_FAILED' }); }
     if (!message) return res.status(400).json({ error: 'message required' });
 
@@ -415,8 +417,8 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
     const textParts = [] as string[];
     const toolNames = new Map<string, string>();
     const turnIdx   = { v: 0 };
-    const usageRef  = { v: sumUsage([]) };
-    const errorRef  = { v: undefined as any };
+    const usage = emptyRunUsage();
+    const errorRef: { v?: PromptModelError } = {};
 
     let delegateStatus: unknown;
     const unsubscribe = entry.session.subscribe((event: AgentSessionEvent) => {
@@ -426,7 +428,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
       }
       if (event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta')
         textParts.push(event.assistantMessageEvent.delta);
-      handleEvent(event, sessionId, turnIdx, toolNames, usageRef, errorRef);
+      handleEvent(event, sessionId, turnIdx, toolNames, usage, errorRef);
     });
 
     setSessionAttachments(sessionId, attachments);
@@ -461,7 +463,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
       if (!execution.abortReason && rollbackOverflowedTurn(entry, ctx.agentConfig, sessionId, errorRef.v, leafBefore)) {
         resultCode = 'CONTEXT_EXCEEDED';
         responseStatus = 413;
-        responseBody = { error: OVERFLOW_ROLLED_BACK_MESSAGE, code: resultCode, runId: execution.record.runId, usage: usageRef.v };
+        responseBody = { error: OVERFLOW_ROLLED_BACK_MESSAGE, code: resultCode, runId: execution.record.runId, usage };
         return;
       }
       const finalFailure = !errorRef.v ? emptyFinalFailure(entry.promptRun) : undefined;
@@ -470,7 +472,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
         responseStatus = 502;
         responseBody = {
           error: errorRef.v?.errorMessage ?? execution.abortReason,
-          code: resultCode, runId: execution.record.runId, usage: usageRef.v,
+          code: resultCode, runId: execution.record.runId, usage,
         };
         return;
       }
@@ -479,18 +481,18 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
         agentLog('ERROR', sessionId,
           `model:empty_final_response finalizationAttempted=${finalFailure.finalization.attempted}`);
         responseStatus = 502;
-        responseBody = { error: finalFailure.message, ...finalFailure, usage: usageRef.v };
+        responseBody = { error: finalFailure.message, ...finalFailure, usage };
         return;
       }
-      if (usageRef.v.inputTokens === 0 && usageRef.v.outputTokens === 0 && textParts.join('').trim().length === 0) {
+      if (usage.inputTokens === 0 && usage.outputTokens === 0 && textParts.join('').trim().length === 0) {
         resultCode = 'LLM_UNAVAILABLE';
         const errMsg = 'AI service returned no usable response. Check model service connectivity and provider logs.';
         agentLog('ERROR', sessionId, `model:empty_response ${errMsg}`);
         responseStatus = 502;
-        responseBody = { error: errMsg, code: 'LLM_UNAVAILABLE', usage: usageRef.v };
+        responseBody = { error: errMsg, code: 'LLM_UNAVAILABLE', usage };
         return;
       }
-      responseBody = { result: textParts.join(''), usage: usageRef.v, runId: execution.record.runId, delegateStatus };
+      responseBody = { result: textParts.join(''), usage, runId: execution.record.runId, delegateStatus };
     } catch (err: any) {
       resultCode = 'MODEL_ERROR';
       agentLog('ERROR', sessionId, `prompt:error ${err.message}`);
@@ -498,6 +500,7 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
       responseBody = { error: err.message, code: resultCode };
     } finally {
       finished = true;
+      setSessionAttachments(sessionId, []);
       try { await execution.finish(resultCode); }
       catch (error) {
         agentLog('ERROR', sessionId, `prompt:record_failed ${error}`);
@@ -645,10 +648,10 @@ export function createPromptRouter(ctx: { agentConfig: AgentConfig }): express.R
       // B 的情境就是「重整後、已繼續對話」，這時 provider usage 已是 post-compaction 值，
       // 不應再用估算（否則會顯示比真實值低很多）。
       const msgs: any[] = session.messages ?? [];
-      const isCompacted = msgs[0]?.role === 'compactionSummary';
+      const compaction = msgs.find(m => m.role === 'compactionSummary');
       let inputTokens: number | null;
-      if (isCompacted) {
-        const compactionTs: number = msgs[0]?.timestamp ?? 0;
+      if (compaction) {
+        const compactionTs: number = compaction.timestamp ?? 0;
         // 找壓縮後產生的第一筆（最新的）assistant message
         const postCompactionAsst = msgs
           .filter((m: any) => m.role === 'assistant' && (m.timestamp ?? 0) > compactionTs)

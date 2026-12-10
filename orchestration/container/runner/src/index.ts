@@ -7,7 +7,7 @@
  *   config.ts                        基礎架構 env 常數
  *   logger.ts                        agentLog
  *   agent-config.ts                  AgentConfig（由 agent.json 驅動）
- *   model-loader.ts                  buildAuthStorage / loadModel
+ *   model-loader.ts                  buildModelRuntime / loadModel
  *   session-manager.ts               Session 生命週期
  *   utils/content.ts                 extractText / sumUsage 等純函式
  *   services/prompt-lock.service.ts  Session 並發保護狀態
@@ -42,7 +42,7 @@ import {
   setOrchestratorUrl,
 } from './config.js';
 import { loadAgentConfig } from './agent-config.js';
-import { buildAuthStorage, buildModelRegistry, loadModel, PI_AUTH_PATH } from './model-loader.js';
+import { buildModelRuntime, loadModel, PI_AUTH_PATH } from './model-loader.js';
 import { makeDelegateAgentTool, makeDelegateParallelTool } from './tools/delegate.js';
 import { makeListAgentsTool } from './tools/list-agents.js';
 import { makeDelegateStatusTool } from './tools/delegate-status.js';
@@ -74,19 +74,14 @@ const agentConfig = await loadAgentConfig();
   }
 }
 
-// 3. Model / Auth / Registry（供 SessionManager fallback 使用；實際每個 session 會重新從磁碟載入）
-const authStorage   = buildAuthStorage(agentConfig);
-const modelRegistry = buildModelRegistry(authStorage);
-const model         = loadModel(agentConfig, modelRegistry);
+// 3. 啟動時驗證模型；每個 Session 仍重新載入自己的配置。
+const modelRuntime = await buildModelRuntime(agentConfig);
+loadModel(agentConfig, modelRuntime);
 
 // 4. Session Manager 注入依賴
 // globalTools 已移至 session-manager.ts createSession() 內每次重新載入，
 // 所以這裡只注入不需要重載的 per-session 基礎工具。
 initSessionManager({
-  agentConfig,
-  model,
-  authStorage,
-  modelRegistry,
   sourceAgentDir: AGENT_DIR,
   makeToolsForSession: (sessionId, userId, mode, delegation) => [
     ...(mode === 'delegated'
@@ -145,7 +140,7 @@ app.listen(PORT, () => {
   const authLine = agentConfig.baseUrl
     ? '✓ local model (provider auth not required)'
     : (() => {
-        const auth = authStorage.getAuthStatus(agentConfig.provider);
+        const auth = modelRuntime.getProviderAuthStatus(agentConfig.provider);
         return auth.configured ? `✓ ${auth.source}` : `✗ not configured (run pi login for ${agentConfig.provider})`;
       })();
   console.log(`[runner:${AGENT_ID}] listening :${PORT}`);

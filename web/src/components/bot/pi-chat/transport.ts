@@ -1,5 +1,5 @@
 import { ApiError, core, encodedPath, escapeHtml, json, nativeId, relativePath, workspaceContext, type Row, type WorkspaceContext } from './context';
-import { activeRun, controlRun, detachRun, startRun, subscribeRun, restoreRun, observeRun, runtimeSnapshot, waitForRun } from './runtime';
+import { activeRun, controlRun, detachRun, startRun, subscribeRun, restoreRun, observeRun, runtimeSnapshot, runtimeStatus, updateRuntimeStatus, waitForRun } from './runtime';
 import { nativeMessage } from './wire';
 import { contextUsage, nativeSessionStats } from './usage';
 import { clearDraft, pruneWorkspaceDrafts } from '../../../vendor/pi-web/chat/lib/draft-store';
@@ -87,7 +87,7 @@ async function state(context: WorkspaceContext, row: Row) {
     const stats = await requestJson(context, `/api/sessions/${encodeURIComponent(row.platformSessionId)}/stats?agentId=${encodeURIComponent(row.platformAgentId)}&live=${live ? 1 : 0}`).catch(() => null);
     const busy = hasRunEvidence(snapshot) || !!activeRun(context.userId, row.id);
     return { isStreaming: busy, isPromptRunning: busy, isCompacting: busy && snapshot.activeRun?.kind === 'compaction', isRunning: busy,
-        model: snapshot.model ?? model(effective), thinkingLevel: snapshot.thinkingLevel ?? effective.agent.thinkingLevel ?? 'off',
+        model: snapshot.model === undefined ? model(effective) : snapshot.model, thinkingLevel: snapshot.thinkingLevel ?? effective.agent.thinkingLevel ?? 'off',
         tools: snapshot.capabilities?.tools?.map((tool: Row) => tool.name) ?? [], toolsResolved: snapshot.capabilities?.resolved === true,
         queuedMessages: snapshot.queues?.supported ? { steering: snapshot.queues.steering, followUp: snapshot.queues.followUp } : null,
         queueSnapshotAvailable: snapshot.queues?.supported === true, platformRuntime: snapshot,
@@ -101,6 +101,7 @@ async function runningSessions(context: WorkspaceContext, rows: Row[]) {
         const result = await requestJson(context, '/api/sessions/runtime', { method: 'POST', body: JSON.stringify({ sessions: batch.map(row => ({ sessionId: row.platformSessionId, agentId: row.platformAgentId })) }) });
         for (const snapshot of result.sessions) {
             const row = batch.find(row => row.platformSessionId === snapshot.sessionId && row.platformAgentId === snapshot.agentId);
+            if (row && runtimeStatus(context.userId, row.id)) updateRuntimeStatus(context, row, snapshot);
             if (row && hasRunEvidence(snapshot)) { observeRun(context, row, snapshot); running.add(row.id); }
         }
     }

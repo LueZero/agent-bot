@@ -6,11 +6,11 @@
 
 ## Pi SDK 提供什麼
 
-目前使用的 Pi 0.79.10 沒有內建 MCP client；可透過 extension／custom tool 加入。`ToolDefinition` 與 `customTools` 是平台可能使用的轉接點，但並未自動處理 MCP 的連線、認證或重連。[SDK 使用](00-sdk-usage.md)說明工具註冊位置。
+Pi 內建 MCP extension。CLI 可從 Agent 的 `mcp.json` 及受信任專案的 `.pi/mcp.json` 探索伺服器。僅提供一般工具白名單並不能禁止 MCP 工具註冊；詳見[官方文件](https://github.com/earendil-works/pi/blob/v1.9.0/packages/coding-agent/docs/mcp.md)。
 
 ## 本平台怎麼用
 
-目前工具來自 Pi 內建、平台工具、可信任來源的 `tools/` 與 pi-subagents。平台尚無 MCP server 設定格式、client／transport 管理、`tools/list` 同步或 MCP 認證流程；此能力**待設計**。
+Runner 的 `DefaultResourceLoader` 明確指定 `disabledBuiltinExtensions: ['mcp']`；容器中的子代理人 CLI 也經 `--no-mcp` 啟動。上傳 MCP 配置不會啟用伺服器或新增工具。平台目前只提供白名單內的內建、平台、自訂與 pi-subagents 工具；租戶的 MCP 授權與管理流程**待設計**。
 
 A2A 的 `list_agents` 是代理人 Catalog，`delegate_agent` 交付代理人工作；MCP 則提供外部工具／資源。兩者可以互補，不能把 A2A Card 或一般 HTTP 自訂工具當成已完成的 MCP 支援。
 

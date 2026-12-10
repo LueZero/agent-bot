@@ -13,7 +13,7 @@
 
 ## pi 框架提供什麼
 
-- `AuthStorage`、`ModelRegistry`：Provider 登入狀態與模型清單。
+- `ModelRuntime`：Provider 登入狀態、模型清單與請求認證。
 - `SettingsManager`：壓縮、重試、傳輸等設定。
 - `createAgentSession()`：組合 ResourceLoader、模型、工具與 Session 管理。
 - pi 不負責 HTTP 服務、秘密檢查或容器生命週期，這些都由平台處理。
@@ -26,7 +26,7 @@
 2. 建立 Session 與 log 目錄，驗證共用儲存識別與可用性。
 3. 載入 Agent 登錄表並監看 `agent.json` 變更（自動熱重載）。
 4. 初始化 SessionStore 與 FileService。
-5. 啟動背景維護（不阻塞啟動）：對帳中斷的 Run、重試待刪除的 Session、清除孤兒委派子 Session。之後每小時執行一次，待刪除項另外每 5 分鐘重試。
+5. 啟動背景維護（不阻塞啟動）：對帳中斷的 Run、重試待刪除的 Session。之後每小時執行維護，待刪除項另外每 5 分鐘重試。
 6. 有資料庫設定時建立排程（`PgTaskStore`／`TaskScheduler`）與對話洞察。
 7. 掛載限流、`/health`、登入、API、`/a2a`、靜態檔案與 WebSocket（`/api/ws`），最後開始監聽。
 
@@ -34,7 +34,7 @@
 
 1. 讀取 `agent.json`。
 2. 在 Docker 內自動把 Orchestrator 位址中的 `localhost` 改成 `host.docker.internal`。
-3. 建立 `AuthStorage`、`ModelRegistry` 與預設模型。
+3. 等待 `ModelRuntime.create()`、套用執行期金鑰並驗證所選模型。
 4. 初始化 Session 管理器與每個 Session 的平台工具工廠。
 5. 初始化持久 A2A TaskStore 與 Session journal，掛載 Runner 認證、Prompt Guard、Session／工作區／Prompt 路由、Agent Card、A2A protocol 與 Session v1 路由，開始監聽。
 

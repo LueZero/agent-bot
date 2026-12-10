@@ -5,37 +5,45 @@
  * 實際平行上限由 Orchestrator 依 agent.json 的 delegation.maxParallel 強制執行。
  */
 import { nanoid } from 'nanoid';
-import { Type } from '@earendil-works/pi-ai';
+import { Type } from 'typebox';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { ORCHESTRATOR_URL, AGENT_ID } from '../config.js';
 import { abortTimeoutMs, failureCode, failureMessage, timeoutSignal } from '../utils/execution-policy.js';
 import { agentLog } from '../logger.js';
 import { getSessionAttachments, setSessionAttachments } from '../session-manager.js';
+import { relativeFilePath, StorageError } from '../shared-storage.js';
 import { getPromptExecution } from '../services/prompt-execution.service.js';
 import { normalizeDelegateStatusReport, type DelegateStatusReport } from './delegate-status.js';
 import { MAX_TOOL_PRESENTATIONS, readToolPresentations, type ToolPresentation } from '../utils/tool-presentation.js';
 
-// 需要使用者決定時，本回合不得再委派；下一則使用者訊息進入時重置。
-const _delegationTurnGates = new Map<string, { agentId: string; report: DelegateStatusReport }>();
+type VerifiedArtifact = {
+  fileId: string; originalName: string; sourcePath: string; mimeType: string; sizeBytes: number; containerPath: string;
+};
+
+const _delegationTurnGates = new Map<string, Map<string, DelegateStatusReport>>();
 
 export function beginDelegationTurn(sessionId: string): void {
   _delegationTurnGates.delete(sessionId);
 }
 
-function buildDelegationPrompt(taskPrompt: string): string {
-  // Child sessions are reused per parent+target, so an interrupted earlier task may still be in history.
-  return `[New delegated task — supersedes any earlier unfinished or interrupted task in this session; do not resume earlier work unless asked below]\n\n` +
-    `${taskPrompt}\n\n` +
-    `[Delegation handoff protocol]\n` +
-    `This transport protocol is not part of the task. When work ends, call delegate_status exactly once; a valid report immediately terminates this delegated run:\n` +
-    `- success: delegated work is fully complete.\n` +
-    `- needs_confirmation: work, a blocker, or a decision remains; explain it in remaining.\n` +
-    `Write deliverables into the current user's shared file root. List completed relative paths in delegate_status.artifacts so the caller receives their handoff references; other files remain available in that same user's file management.\n` +
-    `Do not report status only in ordinary response text, and do not emit more output or call another tool after delegate_status.`;
-}
-
 const text = (msg: string) => [{ type: 'text' as const, text: msg }];
 const taskPromptDescription = 'Self-contained request for this target. Include the relevant original intent and confirmed details from this conversation (subject, time and timezone, observed symptom, evidence source and requested output). Do not invent missing details or include unrelated history.';
+const filePathsDescription = 'Current attachments are forwarded automatically; omit filePaths for them. For additional workspace files use exact paths relative to the current user file root.';
+
+function prepareFilePaths<T extends { filePaths?: string[] }>(sessionId: string, tasks: T[]) {
+  const selected = new Set(getSessionAttachments(sessionId).filter(file => file.fileId).map(file => file.containerPath));
+  try {
+    return { tasks: tasks.map(task => ({
+      ...task, filePaths: task.filePaths?.filter(value => !selected.has(value)).map(relativeFilePath),
+    })) };
+  } catch (error) {
+    if (!(error instanceof StorageError) || error.code !== 'INVALID_PATH') throw error;
+    return { rejection: {
+      content: text('No delegation was sent. ' + error.message + '. ' + filePathsDescription + ' Correct the arguments and try again.'),
+      details: { isError: true, code: error.code, requiresMainDecision: false },
+    } };
+  }
+}
 
 async function* readDelegationEvents(response: Response): AsyncGenerator<Record<string, unknown>> {
   if (!response.body) throw new Error('Delegation response has no event stream');
@@ -56,27 +64,36 @@ async function* readDelegationEvents(response: Response): AsyncGenerator<Record<
   }
 }
 
-function blockedByTurnGate(fromSessionId: string, nextTarget: string) {
-  const gate = _delegationTurnGates.get(fromSessionId);
-  if (!gate) return undefined;
+function rememberPendingTarget(sessionId: string, target: string, report: DelegateStatusReport) {
+  let pending = _delegationTurnGates.get(sessionId);
+  if (!pending) _delegationTurnGates.set(sessionId, pending = new Map());
+  pending.set(target.toLowerCase(), report);
+}
+
+function blockedByTurnGate(fromSessionId: string, targets: string[]) {
+  const pending = _delegationTurnGates.get(fromSessionId);
+  const blocked = targets.flatMap(agentId => {
+    const report = pending?.get(agentId.toLowerCase());
+    return report ? [{ agentId, report }] : [];
+  });
+  if (!blocked.length) return undefined;
+  const [first] = blocked;
   agentLog('WARN', fromSessionId,
-    `delegate:blocked_by_status previous=${gate.agentId} status=${gate.report.status} next=${nextTarget}`);
+    `delegate:blocked_by_status targets=${blocked.map(item => item.agentId).join(',')}`);
   return {
     content: text(
-      `No further delegation is allowed in this user turn, including to ${nextTarget}. ` +
-      `The previous agent ${gate.agentId} reported ${gate.report.status}: ` +
-      `${gate.report.remaining ?? gate.report.summary}. ` +
-      'This block does not indicate whether the requested target is available. ' +
-      'A new user turn clears this block; check the current directory before delegating.'
+      `No new delegation was sent. These targets already have work that needs confirmation in this turn:\n` +
+      blocked.map(({ agentId, report }) => `- ${agentId}: ${report.summary} ${report.remaining ?? ''}`.trimEnd()).join('\n') +
+      '\nDo not retry or reassign the pending work before the user responds. Unrelated work the user already requested may continue with other targets.'
     ),
-    details: { isError: true, blockedByDelegateStatus: gate.report },
+    details: { isError: true, blockedByDelegateStatus: first.report, blockedTargets: blocked.map(item => item.agentId) },
   };
 }
 
 type DelegationOutcome =
-  | { kind: 'error'; toAgentId: string; message: string }
+  | { kind: 'error'; toAgentId: string; message: string; code?: string; notDispatched?: boolean }
   | { kind: 'empty'; toAgentId: string }
-  | { kind: 'completed'; toAgentId: string; result: string; report: DelegateStatusReport };
+  | { kind: 'completed'; toAgentId: string; result: string; report: DelegateStatusReport; artifacts?: VerifiedArtifact[] };
 
 interface DelegationRequest {
   fromSessionId: string;
@@ -97,19 +114,23 @@ async function runDelegation(req: DelegationRequest): Promise<DelegationOutcome>
   // 每次委派生成唯一 traceId，串接 orchestrator 全鏈 log
   const traceId = nanoid(8);
   const parentExecution = getPromptExecution(fromSessionId);
-  if (!parentExecution || parentExecution.abortReason) return { kind: 'error', toAgentId, message: 'Delegation requires an active owning Run.' };
+  if (!parentExecution || parentExecution.abortReason) return { kind: 'error', toAgentId, notDispatched: true, message: 'Delegation requires an active owning Run.' };
   const policy = parentExecution.record.policy;
   const effectiveTimeout = Math.min(timeoutMs ?? policy.delegationTimeoutMs, policy.delegationTimeoutMs, parentExecution.record.deadlineAt - Date.now() - abortTimeoutMs(policy, 2));
   if (!Number.isInteger(effectiveTimeout) || effectiveTimeout < 1) {
-    return { kind: 'error', toAgentId, message: 'Delegation has no remaining execution budget, or timeoutMs is invalid.' };
+    return { kind: 'error', toAgentId, notDispatched: true, message: 'Delegation has no remaining execution budget, or timeoutMs is invalid.' };
   }
   const runId = nanoid();
   const deadlineAt = Date.now() + effectiveTimeout;
-  const prompt = buildDelegationPrompt(req.prompt);
+  const currentFiles = getSessionAttachments(fromSessionId);
+  let taskText = req.prompt;
+  for (const file of currentFiles) {
+    if (file.containerPath) taskText = taskText.replaceAll(file.containerPath, () => file.originalName);
+  }
   agentLog('INFO', fromSessionId, `delegate:start to=${toAgentId} traceId=${traceId} prompt="${preview}"`);
 
   // 自動帶入當前 session 的附件 fileId
-  const storedFileIds = getSessionAttachments(fromSessionId).map(a => a.fileId).filter(Boolean);
+  const storedFileIds = currentFiles.map(a => a.fileId).filter(Boolean);
   const mergedFileIds = [...new Set([...(req.shareFileIds ?? []), ...storedFileIds])];
 
   const lifetime = timeoutSignal(effectiveTimeout, req.signal, 'TIMEOUT');
@@ -122,7 +143,7 @@ async function runDelegation(req: DelegationRequest): Promise<DelegationOutcome>
       fromAgentId: AGENT_ID,
       fromSessionId,
       toAgentId,
-      prompt,
+      prompt: taskText,
       filePaths: req.filePaths,
       shareFileIds: mergedFileIds.length > 0 ? mergedFileIds : undefined,
       timeoutMs: effectiveTimeout,
@@ -141,10 +162,14 @@ async function runDelegation(req: DelegationRequest): Promise<DelegationOutcome>
     let usageData: any;
     let delegationPaused: { reason: string; instruction?: string } | null = null;
     let delegationError: string | null = null; // 記錄 delegation_error/error 訊息
+    let errorCode: string | undefined;
+    let notDispatched = false;
     let delegateStatus: DelegateStatusReport | null = null;
     let toolCallAfterDelegateStatus = false;
     let terminalReceived = false;
+    let standardCompleted = false;
     let undeliveredFiles: string[] = [];
+    let artifacts: VerifiedArtifact[] = [];
     const seenEventSequences = new Set<number>();
 
     const processEvent = (evt: Record<string, unknown>) => {
@@ -154,8 +179,9 @@ async function runDelegation(req: DelegationRequest): Promise<DelegationOutcome>
       }
       if (evt.type === 'delegation_end') {
         terminalReceived = true;
+        standardCompleted = evt.standardCompleted === true;
         if (Array.isArray(evt.artifacts)) {
-          const artifacts = evt.artifacts as Array<{ fileId: string; containerPath: string; originalName: string; mimeType: string }>;
+          artifacts = evt.artifacts as VerifiedArtifact[];
           setSessionAttachments(fromSessionId, [...getSessionAttachments(fromSessionId), ...artifacts]);
         }
         if (Array.isArray(evt.undeliveredFiles)) {
@@ -185,9 +211,13 @@ async function runDelegation(req: DelegationRequest): Promise<DelegationOutcome>
         }
       }
       if (evt.type === 'delegation_error' || evt.type === 'error') {
-        if (evt.type === 'delegation_error') terminalReceived = true;
+        if (evt.type === 'delegation_error') {
+          terminalReceived = true;
+          notDispatched = evt.notDispatched === true;
+        }
         const message = String(evt.message ?? evt.errorMessage ?? 'Unknown error');
         const code = evt.code ?? evt.errorCode;
+        errorCode = typeof code === 'string' ? code : undefined;
         delegationError = typeof code === 'string' && code && !message.startsWith(code) ? `${code}: ${message}` : message;
       }
     };
@@ -213,7 +243,8 @@ async function runDelegation(req: DelegationRequest): Promise<DelegationOutcome>
           const message = `${code}: ${body || response.statusText}`;
           if (response.status >= 400 && response.status < 500 && response.status !== 408 && response.status !== 429) {
             agentLog('WARN', fromSessionId, `delegate:rejected to=${toAgentId} traceId=${traceId} http=${response.status}`);
-            return { kind: 'error', toAgentId, message: `Delegation failed: ${message}` };
+            return { kind: 'error', toAgentId, code, notDispatched: reconnectAttempts === 0,
+              message: `Delegation failed: ${message}` };
           }
           throw new Error(message);
         }
@@ -241,7 +272,8 @@ async function runDelegation(req: DelegationRequest): Promise<DelegationOutcome>
     if (delegationError !== null) {
       agentLog('ERROR', fromSessionId, `delegate:error to=${toAgentId} traceId=${traceId} error="${delegationError}"`);
       const partialNote = result.trim() ? `\n\nPartial result: ${result}` : '';
-      return { kind: 'error', toAgentId, message: `Delegation failed: ${delegationError}${partialNote}` };
+      return { kind: 'error', toAgentId, code: errorCode, notDispatched,
+        message: `Delegation failed: ${delegationError}${partialNote}` };
     }
     if (!terminalReceived) {
       return { kind: 'error', toAgentId, message: 'STREAM_INCOMPLETE: delegation stream ended before its final handoff. Check run state before continuing.' };
@@ -255,7 +287,9 @@ async function runDelegation(req: DelegationRequest): Promise<DelegationOutcome>
     }
     // delegateStatus 在 SSE data callback 中賦值；建立明確快照供 TS 控制流分析。
     const pausedSnapshot = delegationPaused as { reason: string; instruction?: string } | null;
-    const report = normalizeDelegateStatusReport((delegateStatus ?? (pausedSnapshot ? {
+    const report = normalizeDelegateStatusReport((delegateStatus ?? (standardCompleted && result.trim() ? {
+      status: 'success', summary: 'The external A2A agent returned its final response.',
+    } : pausedSnapshot ? {
       status: 'needs_confirmation',
       summary: `${toAgentId} saved its current progress and paused due to execution policy.`,
       remaining: `Resume the original delegated work in the same session (reason: ${pausedSnapshot.reason}).`,
@@ -285,7 +319,7 @@ async function runDelegation(req: DelegationRequest): Promise<DelegationOutcome>
       ? `\n\n[Not delivered] ${toAgentId} changed these workspace files but did not list them in delegate_status.artifacts, `
         + `so they were not delivered to you: ${undeliveredFiles.join(', ')}. If you need them, delegate again and ask it to list them as artifacts.`
       : '';
-    return { kind: 'completed', toAgentId, result: handoff + undeliveredNote, report };
+    return { kind: 'completed', toAgentId, result: handoff + undeliveredNote, report, artifacts };
   } catch (err: any) {
     if (lifetime.signal.aborted) {
       try {
@@ -306,11 +340,21 @@ async function runDelegation(req: DelegationRequest): Promise<DelegationOutcome>
     const code = failureCode(err, lifetime.signal);
     const message = /^STREAM_[A-Z_]+:/.test(String(err?.message)) ? String(err.message) : `${code}: ${failureMessage(code, err)}`;
     agentLog('ERROR', fromSessionId, `delegate:exception to=${toAgentId} traceId=${traceId} code=${code} err=${err?.message}`);
-    return { kind: 'error', toAgentId, message: `Delegation failed: ${message}` };
+    return { kind: 'error', toAgentId, code, message: `Delegation failed: ${message}` };
   } finally {
     lifetime.dispose();
   }
 }
+
+function pendingReport(outcome: DelegationOutcome): DelegateStatusReport | undefined {
+  if (outcome.kind === 'completed' && outcome.report.status === 'needs_confirmation') return outcome.report;
+  if (outcome.kind === 'error' && !outcome.notDispatched) return {
+    status: 'needs_confirmation', summary: outcome.message,
+    remaining: 'Prior side effects may already have occurred. Check the run state before repeating this work.',
+  };
+}
+
+const pendingInstruction = 'Ask the user about the pending work. Do not retry or reassign that work before the user responds. Unrelated work the user already requested may continue with other targets.';
 
 export function makeDelegateAgentTool(
   fromSessionId: string,
@@ -327,27 +371,29 @@ export function makeDelegateAgentTool(
       }),
       prompt: Type.String({ description: taskPromptDescription }),
       filePaths: Type.Optional(Type.Array(Type.String(), {
-        description: 'Optional exact file paths relative to the current user shared file root.',
+        description: filePathsDescription,
       })),
       timeoutMs: Type.Optional(Type.Number({ description: 'Optional shorter timeout in milliseconds; bounded by the active execution policy and parent deadline.' })),
     }),
     async execute(_toolCallId, params, signal, onUpdate) {
       const p = params as { toAgentId: string; prompt: string; filePaths?: string[]; shareFileIds?: string[]; timeoutMs?: number };
 
-      const blocked = blockedByTurnGate(fromSessionId, p.toAgentId);
+      const blocked = blockedByTurnGate(fromSessionId, [p.toAgentId]);
       if (blocked) return blocked;
       const capability = getCapability();
       if (!capability) {
         return { content: text('Delegation is unavailable for this session.'), details: { isError: true } };
       }
 
+      const prepared = prepareFilePaths(fromSessionId, [p]);
+      if (prepared.rejection) return prepared.rejection;
       const presentations: ToolPresentation[] = [];
       const outcome = await runDelegation({
         fromSessionId,
         capability,
         toAgentId: p.toAgentId,
         prompt: p.prompt,
-        filePaths: p.filePaths,
+        filePaths: prepared.tasks[0].filePaths,
         shareFileIds: p.shareFileIds,
         timeoutMs: p.timeoutMs,
         signal,
@@ -355,34 +401,34 @@ export function makeDelegateAgentTool(
         onPresentations: cards => presentations.push(...cards.slice(0, MAX_TOOL_PRESENTATIONS - presentations.length)),
       });
       const display = presentations.length ? { presentations } : {};
+      const pending = pendingReport(outcome);
+      if (pending) rememberPendingTarget(fromSessionId, p.toAgentId, pending);
 
       if (outcome.kind === 'error') {
-        _delegationTurnGates.set(fromSessionId, { agentId: p.toAgentId, report: {
-          status: 'needs_confirmation', summary: outcome.message,
-          remaining: 'Confirm the failed run state with the user before retrying; prior side effects may already have occurred.',
-        } });
-        return { content: text(outcome.message), details: { isError: true, requiresMainDecision: true, ...display } };
+        const advice = pending ? `${pending.remaining} ${pendingInstruction}` : 'No delegation was sent. Correct the cause before trying again.';
+        return { content: text(`${outcome.message}\n\n${advice}`),
+          details: { isError: true, code: outcome.code, requiresMainDecision: Boolean(pending), ...display } };
       }
       if (outcome.kind === 'empty') {
         return { content: text('(The delegated agent returned no response content.)'), details: { isError: false, ...display } };
       }
       const { result, report } = outcome;
       if (report.status === 'needs_confirmation') {
-        _delegationTurnGates.set(fromSessionId, { agentId: p.toAgentId, report });
         return {
           content: text(
             `${result}\n\n---\n` +
             `[Delegation status: confirmation required]\n` +
             `Completed: ${report.summary}\n` +
             `Remaining: ${report.remaining ?? 'Not provided'}\n` +
-            `Ask the user whether to continue with this agent, move to another agent, or stop. Do not delegate again in this turn.`
+            pendingInstruction
           ),
           details: { delegationStatus: report, requiresMainDecision: true, ...display },
         };
       }
       return {
         content: text(result),
-        details: { delegationStatus: report, requiresMainDecision: false, ...display },
+        details: { delegationStatus: report, requiresMainDecision: false, ...display,
+          ...(outcome.artifacts?.length ? { verifiedDelegationArtifacts: outcome.artifacts } : {}) },
       };
     },
   };
@@ -429,7 +475,7 @@ export function makeDelegateParallelTool(
         }),
         prompt: Type.String({ description: taskPromptDescription }),
         filePaths: Type.Optional(Type.Array(Type.String(), {
-          description: 'Optional exact file paths relative to the current user shared file root.',
+          description: filePathsDescription,
         })),
       }), {
         minItems: 2,
@@ -445,7 +491,7 @@ export function makeDelegateParallelTool(
       const tasks = Array.isArray(p.tasks) ? p.tasks : [];
       const targets = tasks.map(task => task.toAgentId).join(', ');
 
-      const blocked = blockedByTurnGate(fromSessionId, targets);
+      const blocked = blockedByTurnGate(fromSessionId, tasks.map(task => task.toAgentId));
       if (blocked) return blocked;
       if (tasks.length < 2 || tasks.length > maxParallel) {
         return {
@@ -469,6 +515,9 @@ export function makeDelegateParallelTool(
         return { content: text('Delegation is unavailable for this session.'), details: { isError: true } };
       }
 
+      // Validate the entire batch before any target can start.
+      const prepared = prepareFilePaths(fromSessionId, tasks);
+      if (prepared.rejection) return prepared.rejection;
       agentLog('INFO', fromSessionId, `delegate_parallel:start targets=${targets}`);
       const progress = new Map<string, string>(tasks.map(task => [task.toAgentId, 'Starting...']));
       const emitProgress = () => onUpdate?.({
@@ -479,7 +528,7 @@ export function makeDelegateParallelTool(
 
       const timeoutMs = p.timeoutMs;
       const presentations: ToolPresentation[] = [];
-      const outcomes = await Promise.all(tasks.map(async task => {
+      const outcomes = await Promise.all(prepared.tasks.map(async task => {
         const outcome = await runDelegation({
           fromSessionId,
           capability,
@@ -503,41 +552,37 @@ export function makeDelegateParallelTool(
 
       const sections = outcomes.map(outcome => {
         const heading = `## ${outcome.toAgentId} — ${PARALLEL_STATUS_LABEL[parallelStatus(outcome)]}`;
-        if (outcome.kind === 'error') return `${heading}\n${outcome.message}`;
+        if (outcome.kind === 'error') return `${heading}\n${outcome.message}${outcome.notDispatched ? '\nNo delegation was sent. Correct the cause before trying again.' : ''}`;
         if (outcome.kind === 'empty') return `${heading}\n(The delegated agent returned no response content.)`;
         return `${heading}\n${outcome.result}`;
       });
 
-      const pending = outcomes.filter(
-        (outcome): outcome is Extract<DelegationOutcome, { kind: 'completed' }> =>
-          outcome.kind === 'completed' && outcome.report.status === 'needs_confirmation',
-      );
+      const pending = outcomes.flatMap(outcome => {
+        const report = pendingReport(outcome);
+        if (!report) return [];
+        rememberPendingTarget(fromSessionId, outcome.toAgentId, report);
+        return [{ toAgentId: outcome.toAgentId, report }];
+      });
       let body = `[Parallel delegation: ${tasks.length} tasks]\n\n${sections.join('\n\n')}`;
       if (pending.length > 0) {
-        _delegationTurnGates.set(fromSessionId, { agentId: pending[0].toAgentId, report: pending[0].report });
         body += '\n\n---\n[Delegation status: confirmation required]\n' +
           pending.map(outcome =>
             `- ${outcome.toAgentId}: Completed: ${outcome.report.summary} | Remaining: ${outcome.report.remaining ?? 'Not provided'}`,
           ).join('\n') +
-          '\nAsk the user how to proceed for these agents. Do not delegate again in this turn.';
+          '\n' + pendingInstruction;
       }
 
       const failed = outcomes.filter(outcome => outcome.kind === 'error').length;
-      if (failed > 0 && pending.length === 0) {
-        _delegationTurnGates.set(fromSessionId, { agentId: targets, report: {
-          status: 'needs_confirmation', summary: `${failed} delegated task(s) failed.`,
-          remaining: 'Check run state and ask the user before retrying failed work.',
-        } });
-        body += '\n\nSome tasks failed. Do not delegate again in this turn; ask the user before retrying.';
-      }
+      const artifacts = outcomes.flatMap(outcome => outcome.kind === 'completed' && outcome.report.status === 'success' ? outcome.artifacts ?? [] : []);
       agentLog(failed === outcomes.length ? 'ERROR' : 'INFO', fromSessionId,
         `delegate_parallel:done targets=${targets} failed=${failed} needs_confirmation=${pending.length}`);
       return {
         content: text(body),
         details: {
           isError: failed === outcomes.length,
-          requiresMainDecision: pending.length > 0 || failed > 0,
+          requiresMainDecision: pending.length > 0,
           ...(presentations.length ? { presentations } : {}),
+          ...(artifacts.length ? { verifiedDelegationArtifacts: artifacts } : {}),
           parallel: outcomes.map(outcome => ({
             toAgentId: outcome.toAgentId,
             status: parallelStatus(outcome),

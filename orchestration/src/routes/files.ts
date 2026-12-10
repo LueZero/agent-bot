@@ -27,6 +27,18 @@ const ShareSchema = z.object({
 export function buildFilesRouter(fileService: FileService) {
   const router = Router();
 
+  router.post('/:id/tool-download', async (req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      const result = await fileService.downloads.issueForTool(getUserId(req), req.params.id, req.body?.grant);
+      return res.json({ url: result.url });
+    } catch (error) {
+      if (error instanceof StorageError || error instanceof FilePolicyError)
+        return res.status(error instanceof StorageError ? error.status : 415).json({ code: error.code, error: error.message });
+      return next(error);
+    }
+  });
+
   // 上傳檔案
   router.post('/upload', upload, async (req, res) => {
     const userId = getUserId(req);

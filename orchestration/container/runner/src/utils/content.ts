@@ -2,6 +2,9 @@
  * 純文字工具函式（無副作用，不依賴任何模組狀態）
  */
 
+import type { AgentMessage } from '@earendil-works/pi-agent-core';
+import type { AssistantMessage, Usage } from '@earendil-works/pi-ai';
+
 /** 從 AgentSession message content（string | ContentBlock[]）取純文字。 */
 export function extractText(content: unknown): string {
   if (typeof content === 'string') return content;
@@ -10,35 +13,29 @@ export function extractText(content: unknown): string {
   return String(content ?? '');
 }
 
-/** 從 agent_end 事件的 messages 累加 usage。 */
-export function sumUsage(msgs: any[]) {
-  const u = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalCostUsd: 0 };
-  for (const m of msgs) {
-    if (m.role === 'assistant' && m.usage) {
-      u.inputTokens      += m.usage.input      ?? 0;
-      u.outputTokens     += m.usage.output     ?? 0;
-      u.cacheReadTokens  += m.usage.cacheRead  ?? 0;
-      u.cacheWriteTokens += m.usage.cacheWrite ?? 0;
-      u.totalCostUsd     += m.usage.cost?.total ?? 0;
-    }
-  }
-  return u;
+export function emptyRunUsage() {
+  return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalCostUsd: 0 };
 }
 
-export function lastAssistantMessage(msgs: any[]): any | undefined {
+export function addUsage(total: ReturnType<typeof emptyRunUsage>, usage: Usage | undefined): void {
+  if (!usage) return;
+  total.inputTokens += usage.input;
+  total.outputTokens += usage.output;
+  total.cacheReadTokens += usage.cacheRead;
+  total.cacheWriteTokens += usage.cacheWrite;
+  total.totalCostUsd += usage.cost.total;
+}
+
+export function lastAssistantMessage(msgs: AgentMessage[]): AssistantMessage | undefined {
   for (let i = msgs.length - 1; i >= 0; i--) {
-    if (msgs[i]?.role === 'assistant') return msgs[i];
+    const message = msgs[i];
+    if (message.role === 'assistant') return message;
   }
   return undefined;
 }
 
-export function hasAssistantText(msg: any): boolean {
-  return extractText(msg?.content).trim().length > 0;
-}
-
 /**
- * 若有附件，在訊息後附加路徑提示，讓 AI 以 read 或專業工具讀取已驗證的共用檔案。
- * （委派時 shareFileIds 已由 delegate tool 自動帶入，不需提醒 AI 手動處理）
+ * 附件路徑供本代理人直接處理時使用；委派時由 Runtime 自動傳遞本輪附件。
  */
 export function appendAttachmentHint(message: string, attachments: any[]): string {
   if (!attachments || attachments.length === 0) return message;
@@ -47,5 +44,5 @@ export function appendAttachmentHint(message: string, attachments: any[]): strin
   const list = attachments
     .map((a: any) => `  • ${a.originalName}  路徑：${a.containerPath}  MIME：${a.mimeType}`)
     .join('\n');
-  return `${message}\n\n[附件] 以下使用者共用檔案已就緒，以 read 或對應專業工具讀取；產出直接寫入 Runtime 綁定的使用者目錄：\n${list}`;
+  return `${message}\n\n[附件] 以下本輪授權的使用者共用檔案已就緒。若由你直接處理，使用 read 或對應專業工具；若由子代理人處理，委派工具會自動傳遞本輪附件，不要先讀取或抄入路徑。產出直接寫入 Runtime 綁定的使用者目錄：\n${list}`;
 }
