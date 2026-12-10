@@ -10,6 +10,7 @@ test('Session discovery rejects untrusted endpoints and incompatible authenticat
   let interfaceUrl;
   let managementUrl;
   let credential = 'X-A2A-Secret';
+  let requiredScheme = 'agentService';
   const app = express();
   app.get('/card', (_req, res) => res.json({
     name: 'External Agent', description: 'Text service', version: '1',
@@ -20,7 +21,8 @@ test('Session discovery rejects untrusted endpoints and incompatible authenticat
         profile: 'agent-bot-session-v1', baseUrl: managementUrl, agentId: 'target',
       } }],
     },
-    securitySchemes: { runnerService: { apiKeySecurityScheme: { location: 'header', name: credential } } },
+    securitySchemes: { agentService: { apiKeySecurityScheme: { location: 'header', name: credential } } },
+    securityRequirements: [{ schemes: { [requiredScheme]: { list: [] } } }],
     defaultInputModes: ['text/plain'], defaultOutputModes: ['text/plain'], skills: [],
   }));
   const server = app.listen(0, '127.0.0.1');
@@ -32,6 +34,7 @@ test('Session discovery rejects untrusted endpoints and incompatible authenticat
   managementUrl = `${base}/a2a/session/v1`;
   const valid = await resolveSessionBinding(agent, 'context', AbortSignal.timeout(3000));
   assert.equal(valid.interfaceUrl, interfaceUrl);
+  assert.equal(valid.managementUrl, managementUrl);
   assert.equal(valid.agentId, 'target');
   managementUrl = 'https://other.example/session';
   await assert.rejects(resolveSessionBinding(agent, 'context', AbortSignal.timeout(3000)), /outside the configured Agent Card origin/);
@@ -39,6 +42,9 @@ test('Session discovery rejects untrusted endpoints and incompatible authenticat
   interfaceUrl = 'https://other.example/protocol';
   await assert.rejects(resolveSessionBinding(agent, 'context', AbortSignal.timeout(3000)), /outside the configured Agent Card origin/);
   interfaceUrl = `${base}/a2a/protocol`;
+  requiredScheme = 'undeclaredScheme';
+  await assert.rejects(resolveSessionBinding(agent, 'context', AbortSignal.timeout(3000)), /authentication scheme is not supported/);
+  requiredScheme = 'agentService';
   credential = 'Authorization';
   await assert.rejects(resolveSessionBinding(agent, 'context', AbortSignal.timeout(3000)), /authentication scheme is not supported/);
 });

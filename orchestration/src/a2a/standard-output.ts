@@ -23,12 +23,15 @@ function matchesMode(mode: string, type: string): boolean {
   return value === type || value === '*/*' || value === type.split('/')[0] + '/*';
 }
 
+export function isServiceCredential(card: AgentCard, name: string): boolean {
+  const scheme = card.securitySchemes[name]?.scheme;
+  return scheme?.$case === 'apiKeySecurityScheme' && scheme.value.location === 'header'
+    && scheme.value.name.toLowerCase() === 'x-a2a-secret';
+}
+
 export function supportsSecurity(card: AgentCard, requirements: AgentCard['securityRequirements'], anonymous: boolean): boolean {
-  return !requirements.length || requirements.some(option => Object.entries(option.schemes).every(([name, scopes]) => {
-    const scheme = card.securitySchemes[name]?.scheme;
-    return !anonymous && scheme?.$case === 'apiKeySecurityScheme' && scheme.value.location === 'header'
-      && scheme.value.name.toLowerCase() === 'x-a2a-secret' && !scopes.list.length;
-  }));
+  return !requirements.length || requirements.some(option => Object.entries(option.schemes).every(([name, scopes]) =>
+    !anonymous && isServiceCredential(card, name) && !scopes.list.length));
 }
 
 export function standardOutputModes(card: AgentCard, files: boolean, inputTypes: string[], anonymous: boolean): string[] {

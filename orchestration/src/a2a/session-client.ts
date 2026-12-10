@@ -10,6 +10,7 @@ import type { FileService } from '../files/file-service.js';
 import { artifactCard } from '../orchestrator/delegation-artifacts.js';
 import { issueDelegationCapability } from '../orchestrator/delegation-capability.js';
 import { sendStandardMessage, validateStandardCard } from './standard-message.js';
+import { isServiceCredential, supportsSecurity } from './standard-output.js';
 import type { AgentDefinition, SessionA2ABinding, SessionRecord, TokenUsage } from '../types.js';
 import { isSessionClosed, type SessionStore } from '../session/session-store.js';
 import type { ExecutionPolicy } from '../utils/execution-policy.js';
@@ -100,9 +101,8 @@ export function sessionBindingFromCard(
   if (mode === 'delegated' && params.delegatedDeletion !== true) {
     throw new StreamFailure('TARGET_INCOMPATIBLE', 'Remote Agent does not support delegated context deletion');
   }
-  const security = card.securitySchemes.runnerService?.scheme;
-  if (security?.$case !== 'apiKeySecurityScheme' || security.value.name.toLowerCase() !== 'x-a2a-secret' || security.value.location !== 'header'
-    || (card.securityRequirements.length && !card.securityRequirements.some(option => Object.keys(option.schemes).every(key => key === 'runnerService')))) {
+  if (!Object.keys(card.securitySchemes).some(name => isServiceCredential(card, name))
+    || !supportsSecurity(card, card.securityRequirements, false)) {
     throw new StreamFailure('TARGET_INCOMPATIBLE', 'Agent authentication scheme is not supported by this credential provider');
   }
   return {

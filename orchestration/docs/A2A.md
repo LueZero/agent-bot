@@ -151,7 +151,7 @@ Session 刪除與 Task 取消是不同操作。受管 Runner 的 `params.delegat
 
 Session grant 使用 HMAC-SHA256；入口簽發兩分鐘有效的 grant，接收端拒絕超過五分鐘的有效期。owner 依已驗證的 issuer／subject 決定，不能以 body 中的 userId 取代。中央的 `ORCHESTRATOR_BASE_URL` 同時作 issuer，應設定為穩定的對外地址。
 
-Card 與 RPC 不跟隨 redirect；`HTTP+JSON` interface 必須宣告 A2A 1.0，且與 Card 同 origin。Session 管理 URL 也受同 origin 限制；不相容的認證或 required extension 會被拒絕。受管 Session v1 另要求 streaming、相容 profile 與服務認證，不能將有問題的受管設定降級為匿名。
+Card 與 RPC 不跟隨 redirect；`HTTP+JSON` interface 必須宣告 A2A 1.0，且與 Card 同 origin。Session 管理 URL 也受同 origin 限制；不相容的認證或 required extension 會被拒絕。受管 Session v1 另要求 streaming、相容 profile 與服務認證。Card 的服務認證方案名稱不限，但必須宣告 `X-A2A-Secret` header API key，且其認證要求須相容；不能將有問題的受管設定降級為匿名。
 
 省略 `a2a.auth` 時，Client 會把共用服務密鑰送到 Card URL，只能用於同一信任域。**接受匿名請求的獨立代理人**請登錄為 `{"id":"partner","a2a":{"cardUrl":"https://partner.example/.well-known/agent-card.json","auth":"none"}}`。標準直聊與委派都不向它提供服務密鑰、會員標頭、Session grant、委派 capability 或工具／儲存 grant。需要 OAuth、自訂 API key 等憑證的外部服務目前不支援；不要以平台共用密鑰代替。見 [SECURITY.md](SECURITY.md)。
 
